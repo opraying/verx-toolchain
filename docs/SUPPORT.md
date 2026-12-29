@@ -6,15 +6,15 @@ Only what was seen gets into this table, with a line below that says how. The ap
 
 | Target | on macOS (Apple Silicon) | on Linux | on Windows | What it makes |
 | --- | --- | --- | --- | --- |
-| macos-arm64 | built | ran | no | .app, .dmg |
+| macos-arm64 | ran | ran | no | .app, .dmg, .pkg |
+| macos-x64 | ran, under Rosetta | open | no | .app, .dmg, .pkg |
 | ios-arm64 | open | built | no | .app, .ipa |
 | ios-sim-arm64 | built | ran | no | .app |
-| android-arm64 | open | open | open | .apk, .aab |
-| linux-x64 | built, without windows | built on x64, without windows | open | .tar.gz, .deb |
-| linux-arm64 | open | built on arm64 | open | .tar.gz, .deb |
-| windows-x64 | open | open | built, without windows | .zip |
-| windows-arm64 | open | open | open | .zip |
-| macos-x64 | only servers | only servers | no | |
+| android-arm64 | built | open | open | .apk, .aab |
+| linux-x64 | built, without windows | ran on x64, without windows | open | .tar.gz, .deb, .rpm, .AppImage |
+| linux-arm64 | built, without windows | ran on arm64 | open | .tar.gz, .deb, .rpm, .AppImage |
+| windows-x64 | built | open | ran, without windows | .zip, .msix |
+| windows-arm64 | built | open | open | .zip, .msix |
 | android-x64 | no: Blood has no such target | no | no | |
 
 ## What each needs
@@ -35,6 +35,11 @@ An app for Linux with windows needs a Linux at least as new as the one it was bu
 
 | When | What | How |
 | --- | --- | --- |
+| 2026-12-29 | macos-x64 on macOS | Gallery with `--release`, opened under Rosetta on macOS 27.2: its first page was right on a screenshot. Not on a Mac with Intel |
+| 2026-12-29 | what `verx new` makes | on macOS built for macos-arm64, macos-x64, ios-sim-arm64, android-arm64, windows-x64 and windows-arm64, and only looked at as files; on Linux arm64 as .tar.gz and .AppImage, and its window was right on a screenshot |
+| 2026-12-29 | .pkg | `trial/ci` on GitHub's macos-15: `installer` put it into /Applications, `codesign` accepted it and it ran. A signed one with a certificate of our own: `pkgutil` reads the signature. It has no time stamp of Apple, so notarization may refuse it: not tried |
+| 2026-12-29 | .rpm, .AppImage, .deb | `trial/ci`: the .rpm installed, verified and ran on Fedora 41 arm64; the .AppImage ran on Ubuntu 24.04, unpacked, as a container and GitHub's machines are asked to |
+| 2026-12-29 | .msix | `trial/ci` on GitHub's windows-2025: `makeappx` unpacked it, `signtool` signed it, Windows installed it and took it away. verx does not sign it |
 | 2026-12-29 | macos-arm64 on Linux arm64 | Ubuntu 24.04 in a container, LLVM 20, SDKs of Xcode 26.6. On macOS 27.2 `codesign --verify --deep --strict` accepted the .app and it stayed open for 6 s; its window was not looked at |
 | 2026-12-29 | ios-sim-arm64 on Linux arm64 | the same container. Installed and started in the simulator of iOS 27.2, and its first page was right on a screenshot |
 | 2026-12-29 | ios-arm64 on Linux arm64 | the same container. `codesign --verify --strict` accepted it, signed ad hoc; not on a device |

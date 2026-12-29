@@ -3,6 +3,7 @@ name: gallery
 on:
   workflow_dispatch:
     inputs:
+      app: { description: "gallery, or trial for the small app in this repository", type: choice, options: [gallery, trial], default: gallery }
       ref: { description: "The branch, tag or commit of verx", default: main }
       targets: { description: "With commas between", default: "macos-arm64,macos-x64,ios-arm64,ios-sim-arm64,linux-x64,linux-arm64,windows-x64,windows-arm64,android-arm64" }
       apple-on-linux: { description: "Build for macOS and iOS on Linux", type: boolean, default: false }
@@ -19,15 +20,16 @@ jobs:
     uses: ./.github/workflows/app.yml
     permissions: { contents: write }
     with:
-      repository: opraying/verx
-      ref: ${{ inputs.ref }}
-      project: apps/gallery
+      repository: ${{ inputs.app == 'gallery' && 'opraying/verx' || '' }}
+      ref: ${{ inputs.app == 'gallery' && inputs.ref || '' }}
+      project: ${{ inputs.app == 'gallery' && 'apps/gallery' || 'trial/ci' }}
       targets: ${{ inputs.targets }}
       made-here: true
       # The owner of this repository has accepted Google's and Microsoft's licenses.
       accept-licenses: true
-      winappsdk: true
+      winappsdk: ${{ inputs.app == 'gallery' }}
       apple-sdks: ${{ inputs.apple-on-linux && 'opraying/darwin-sdk-cache@xcode-26.6' || '' }}
     secrets:
-      CHECKOUT_TOKEN: ${{ secrets.MBT_WORKSPACE_TOKEN }}
+      # May read verx, which is private for now.
+      CHECKOUT_TOKEN: ${{ inputs.app == 'gallery' && secrets.MBT_WORKSPACE_TOKEN || '' }}
       VERX_DARWIN_SDK_TOKEN: ${{ secrets.MX_DARWIN_SDK_TOKEN }}
