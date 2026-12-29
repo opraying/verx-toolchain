@@ -18,6 +18,15 @@ pub fn run(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Troubl
 
 /// Writes the files of a plan and makes what has to be there before Blood starts.
 pub fn Plan.prepare(p: Plan) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    // The same as the last time in this folder: then it is all there, which saves seconds in each round of `verx dev`.
+    let said: Vec<str> = ["${f.path}\n${f.text}" for f in p.files]
+    for argv in p.first { said.push(std.text.join(argv, "\n")) }
+    let sum = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(std.text.join(said, "\0"))))
+    let mark: Option<str> = if p.files.is_empty() { .None } else { .Some("${above(p.files[0].path)}/prepared") }
+    if mark is .Some(at) {
+        if (try std.sys.Fs.read_text(at)).ok() is .Some(before) && before == sum { return }
+        let _ = try std.sys.Fs.remove(at)
+    }
     for f in p.files {
         try {
             std.sys.Fs.make_dir_all(above(f.path))?
@@ -30,6 +39,7 @@ pub fn Plan.prepare(p: Plan) needs { std.sys.Fs, std.sys.Process } fails { Troub
         } catch { e => fail unwritable(e) }
     }
     for argv in p.first { let _ = run(command_of(argv))? }
+    if mark is .Some(at) { std.sys.Fs.write_atomic(at, sum) catch { e => fail unwritable(e) } }
 }
 
 /// What is built: a package of the workspace in a folder, and the file that Blood writes.

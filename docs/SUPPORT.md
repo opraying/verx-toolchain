@@ -11,7 +11,7 @@ Only what was seen gets into this table, with a line below that says how. The ap
 | ios-arm64 | built | built | no | .app, .ipa |
 | ios-sim-arm64 | built | ran | no | .app |
 | android-arm64 | built | built on x64 | open | .apk, .aab |
-| linux-x64 | built | ran on x64 | open | .tar.gz, .deb, .rpm, .AppImage |
+| linux-x64 | built | ran on x64 | ran | .tar.gz, .deb, .rpm, .AppImage |
 | linux-arm64 | ran | ran on arm64 | open | .tar.gz, .deb, .rpm, .AppImage |
 | windows-x64 | built | built on arm64 | ran | .zip, .msix |
 | windows-arm64 | built | built on arm64 | built on x64 | .zip, .msix |
@@ -35,6 +35,8 @@ For Linux verx uses zig, which has the C library of every Linux in it. What an a
 | When | What | How |
 | --- | --- | --- |
 | 2026-12-29 | linux-arm64, linux-x64 on macOS | what `verx new` makes, with zig and no library of GTK. The one for arm64 was opened on Ubuntu 24.04 and on Debian 12, and its window was right on screenshots |
+| 2026-12-29 | linux-x64 on Windows x64 | what `verx new` makes, on GitHub's windows-2025 with zig; opened on Debian 12, its window was right on a screenshot |
+| 2026-12-29 | linux-arm64 on macOS | Gallery with `--release`; opened on Debian 12, its first page was right on a screenshot |
 | 2026-12-29 | `verx new` and `verx dev` | `new.yml` on GitHub's ubuntu-24.04 and windows-2025: installed verx, made an app, worked on it, changed a word; the new window was right on screenshots. `trial/ci` with `scripts/try_dev.sh` also on macos-15 and ubuntu-24.04-arm |
 | 2026-12-29 | Gallery on GitHub | one run of `gallery.yml` packed it for all nine targets: those of Apple on macos-26, linux-x64 and android-arm64 on ubuntu-24.04, linux-arm64 on ubuntu-24.04-arm, both of Windows on windows-2025. The ones for windows-x64 and linux-x64 were then opened on fresh machines, and their first pages were right on screenshots; Windows opened no console. The others were not started |
 | 2026-12-29 | `verx run` | `trial/ci` on GitHub's macos-15, ubuntu-24.04, ubuntu-24.04-arm and windows-2025 |

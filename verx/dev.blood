@@ -165,7 +165,7 @@ fn dev(m: Manner, o: DevArgs) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.
                 }
             }
             given = match held.guests { .Some(g) if !g.modules.is_empty() => .Some(g.modules[0].path.clone()), _ => .None }
-            m.step("ready in ${now_ms() - began} ms")
+            m.step("ready in ${now_ms() - began} ms${if held.took > 0 { ", ${held.took} of them to compile" } else { "" }}")
         } catch { f => { if !near.worded.is_empty() { plainly = true } else { let _ = m.fail(f); if o.once { return f.code() } } } } }
         if plainly { near.set_words(false)?; held.guests = .None; if !only_guest { held.program = .None }; continue }
         if tables && near.worded.is_empty() {

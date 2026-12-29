@@ -237,7 +237,7 @@ fn pack_linux(p: Project, b: Built, guests: Option<verx_guest.Made>, formats: Ve
 fn or_words(s: str, other: str) -> str { if s.trim().is_empty() { other.clone() } else { s.clone() } }
 
 /// What is not made again: a round of `verx dev` clears here what a change is of.
-struct Held { near: Option<Near> = .None, guests: Option<verx_guest.Made> = .None, program: Option<Built> = .None, extensions: Vec<Built> = [] }
+struct Held { near: Option<Near> = .None, guests: Option<verx_guest.Made> = .None, program: Option<Built> = .None, extensions: Vec<Built> = [], took: u64 = 0 }
 
 /// Makes the app for each of these systems, below `out`. Answers what was made, each with its system.
 fn packed(m: Manner, p: Project, targets: Vec<verx_toolchain.Target>, format: Option<str>, release: bool, out: str, mut held: Held) -> Vec<(verx_toolchain.Target, str)> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
@@ -274,7 +274,10 @@ fn packed(m: Manner, p: Project, targets: Vec<verx_toolchain.Target>, format: Op
         // Another system has another program.
         if held.program is .Some(b) && b.target != t { held.program = .None }
         if held.program is .None { held.extensions = [] }
+        let began = now_ms()
         let b = match held.program { .Some(b) => b.clone(), .None => make(m, p, t, release, held.near)? }
+        // How long the compiler had, for `verx dev` to say.
+        held.took = now_ms() - began
         held.program = .Some(b.clone())
         let programs: Vec<(Project, Built)> = []
         for k in 0..inside[i].len() {
