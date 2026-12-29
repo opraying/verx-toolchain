@@ -1,0 +1,76 @@
+# Whether the release that everybody gets works: on fresh machines, with the words of verx.app and nothing else.
+name: released
+on:
+  workflow_dispatch:
+    inputs:
+      mac: { description: "Also on a Mac, for which one may have to wait", type: boolean, default: true }
+permissions:
+  contents: read
+jobs:
+  first:
+    strategy:
+      fail-fast: false
+      matrix:
+        on: ${{ fromJSON(inputs.mac && '["ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025", "macos-15"]' || '["ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025"]') }}
+    name: ${{ matrix.on }}
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 60
+    defaults:
+      run: { shell: bash }
+    steps:
+      - if: runner.os != 'Windows'
+        run: |
+          set -o pipefail
+          curl -fsSL https://verx.app/install.sh | VERX_YES=1 sh
+          echo "$HOME/.verx/bin" >>"$GITHUB_PATH"
+          echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        env: { VERX_YES: "1" }
+        run: |
+          irm https://verx.app/install.ps1 | iex
+          "$env:LOCALAPPDATA\Programs\verx", "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      # What verx doctor asks for on a Linux.
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qqy clang lld llvm xvfb imagemagick dbus-x11 libgtk-4-1 libadwaita-1-0 >/dev/null
+          verx sdk install linux
+      - run: verx new hello
+      - run: verx doctor
+        working-directory: hello
+      - run: verx pack -o "$RUNNER_TEMP/packed" && find "$RUNNER_TEMP/packed" -maxdepth 3
+        working-directory: hello
+      - name: verx run
+        working-directory: hello
+        run: |
+          cat >"$RUNNER_TEMP/open.sh" <<'END'
+          verx run >"$RUNNER_TEMP/said.txt" 2>&1 &
+          p=$!
+          sleep 60
+          if [ "$RUNNER_OS" = Linux ]; then import -window root "$RUNNER_TEMP/shot.png"; fi
+          if [ "$RUNNER_OS" = macOS ]; then screencapture -x "$RUNNER_TEMP/shot.png" || true; fi
+          cat "$RUNNER_TEMP/said.txt"
+          case "$RUNNER_OS" in
+            Windows) tasklist | grep -i hello ;;
+            *) pgrep -l hello ;;
+          esac || { echo "the app is not open" >&2; exit 1; }
+          kill $p 2>/dev/null || true
+          END
+          if [ "$RUNNER_OS" = Linux ]; then GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x960x24" dbus-run-session -- bash "$RUNNER_TEMP/open.sh"; else bash "$RUNNER_TEMP/open.sh"; fi
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: first-${{ matrix.on }}
+          path: |
+            ${{ runner.temp }}/shot.png
+            ${{ runner.temp }}/said.txt
+  # As the repository of an app calls it.
+  app:
+    uses: opraying/verx-toolchain/.github/workflows/app.yml@main
+    permissions: { contents: write }
+    with:
+      project: trial/ci
+      targets: linux-x64,linux-arm64,windows-x64,android-arm64
+      # The owner of this repository has accepted Google's license.
+      accept-licenses: true

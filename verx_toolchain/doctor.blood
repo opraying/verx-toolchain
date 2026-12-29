@@ -21,15 +21,28 @@ pub struct Probe {
     pub version: str = ""
     pub detail: str = ""
     pub fix: str = ""
+    /// Without it there is no app for the target that was asked for, or for this machine if none was.
+    pub needed: bool = false
 }
 
 /// Whether a target can be built, packed and started here: "ok", "missing", or "na" where no machine of this kind can.
 @derive(std.Json)
-pub struct Row { pub target: str, pub build: str, pub pack: str, pub run: str, pub fix: str }
+pub struct Row {
+    pub target: str
+    pub build: str
+    pub pack: str
+    pub run: str
+    pub fix: str
+    /// Only what to do.
+    pub how: str = ""
+}
 
 @derive(std.Json)
 pub struct Report {
+    /// All that is needed is there: for the target that was asked for, or for apps on this machine.
     pub ok: bool
+    /// That target.
+    pub about: str
     pub host_os: str
     pub host_arch: str
     pub blood: str
@@ -58,7 +71,7 @@ fn items(host: Host) -> Vec<Item> {
     let out: Vec<Item> = [
         Item { id: "blood", category: "core", target: "all", look: .Blood }
         Item { id: "llvm-clang", category: "core", target: "all", look: .Clang }
-        Item { id: "wasm-ld", category: "core", target: "wasm32", look: .WasmLinker }
+        Item { id: "wasm-ld", category: "core", target: "wasm32", look: .WasmLinker, state: .Warn }
         Item { id: "apple-macos-sdk", category: "apple", target: "macos", look: .Apple { sdk: .Mac } }
         Item { id: "apple-ios-sdk", category: "apple", target: "ios", look: .Apple { sdk: .Phone } }
         Item { id: "apple-ios-simulator-sdk", category: "apple", target: "ios-sim", look: .Apple { sdk: .Simulator } }
@@ -119,11 +132,11 @@ fn look(it: Look) -> Seen needs { Machine } fails { Trouble } {
         .Linux { arch } => match find_linux(arch)? {
             .Sysroot { dir, .. } => Seen { path: dir, detail: "a folder with the libraries" }
             .Zig { zig, .. } => Seen { path: zig, detail: "zig's own glibc" }
-            .Own => Seen { path: "/", detail: "this machine's own libraries" }
+            .Own => if has_gtk(arch) { Seen { path: "/", detail: "this machine's own libraries" } } else { fail Trouble { what: "this machine has neither zig nor GTK's files for building: apps with windows cannot be linked", fix: "Run verx sdk install linux." } }
         }
         .Windows { arch } => match find_windows(arch)? {
             .Xwin { dir, .. } => Seen { path: dir, detail: "Microsoft's libraries" }
-            .Installed { clang } => Seen { path: clang, detail: "clang finds Visual Studio's build tools when it links; whether they are there was not looked at" }
+            .Installed { clang } => Seen { path: clang, detail: "with Visual Studio's build tools" }
         }
         .WinAppSdk { arch } => { let p = find_winappsdk(WINAPPSDK, arch)?; let v = winappsdk_version(p); Seen { path: p, version: v } }
         .AppImage { arch } => Seen { path: find_appimage_runtime(arch)?, version: APPIMAGE }
@@ -172,12 +185,20 @@ fn matters(category: str, target: Option<Target>, host: Host) -> bool {
     }
 }
 
+/// Whether an app for `t` cannot be without it.
+fn is_needed(i: Item, t: Target) -> bool {
+    if i.state is .Warn { return false }
+    let name = t.name()
+    i.target.split(",").any({ w => w == "all" || w == name || name.starts_with("$w-") })
+}
+
 fn word(good: bool) -> str { if good { "ok" } else { "missing" } }
 
 fn row(t: Target) -> Row needs { Machine } {
     let host = Machine.host()
     let fix = ""
-    let build = try { let _ = plan(Ask { target: t, work: "" })?; "ok" } catch { Trouble { what, fix: how } => { fix = "$what. $how"; "missing" } }
+    let todo = ""
+    let build = try { let _ = plan(Ask { target: t, work: "" })?; "ok" } catch { Trouble { what, fix: how } => { fix = "$what. $how"; todo = how; "missing" } }
     let (pack, run): (str, str) = match t.family() {
         .MacOs => ("ok", if host.system is .MacOs && (host.arch is .Arm64 || t is .MacX64) { "ok" } else { "na" })
         .Ios => ("ok", if host.system is .MacOs { word(Machine.says(["xcrun", "--find", if t is .IosArm64 { "devicectl" } else { "simctl" }]) is .Some) } else { "na" })
@@ -186,7 +207,7 @@ fn row(t: Target) -> Row needs { Machine } {
         .Windows => ("ok", if host.system is .Windows && (host.arch is .Arm64 || t is .WindowsX64) { "ok" } else { "na" })
         .Wasm => ("na", "na")
     }
-    Row { target: t.name(), build, pack, run, fix }
+    Row { target: t.name(), build, pack, run, fix, how: todo }
 }
 
 fn system_word(s: System) -> str { match s { .MacOs => "macos", .Linux => "linux", .Windows => "windows" } }
@@ -194,7 +215,9 @@ fn system_word(s: System) -> str { match s { .MacOs => "macos", .Linux => "linux
 /// Looks at everything, or at what one target needs. `toolchain` is the Blood that the workspace asks for, empty if there is none.
 pub fn doctor(target: Option<Target>, toolchain: str) -> Report needs { Machine } {
     let host = Machine.host()
-    let probes: Vec<Probe> = [probe(i, toolchain) for i in items(host) if matters(i.category, target, host)]
+    let about = target ?? host.own()
+    let probes: Vec<Probe> = []
+    for i in items(host) { if matters(i.category, target, host) { let p = probe(i, toolchain); p.needed = is_needed(i, about); probes.push(p) } }
     let matrix: Vec<Row> = match target { .Some(t) => [row(t)], .None => [row(t) for t in targets()] }
     let good: u64 = 0
     let warn: u64 = 0
@@ -202,20 +225,45 @@ pub fn doctor(target: Option<Target>, toolchain: str) -> Report needs { Machine 
     let missing = probes.len() - good - warn
     let blood = ""
     for p in probes { if p.name == "blood" { blood = p.version.clone() } }
-    Report { ok: missing == 0, host_os: system_word(host.system), host_arch: match host.arch { .Arm64 => "arm64", .X64 => "x64" }, blood, summary_ok: good, summary_warn: warn, summary_missing: missing, probes, matrix }
+    Report { ok: !probes.any({ p => p.needed && p.state == "missing" }), about: about.name(), host_os: system_word(host.system), host_arch: match host.arch { .Arm64 => "arm64", .X64 => "x64" }, blood, summary_ok: good, summary_warn: warn, summary_missing: missing, probes, matrix }
 }
 
-/// For people: a line for each thing, what to do about those that are not good, and a table of the targets.
+fn Probe.line(p: Probe) -> str {
+    let out = "  [${if p.ok { "ok" } else { p.state }}] ${p.name}"
+    for word in [p.version.clone(), p.path.clone()] { if word != "" { out.push(" ${word}") } }
+    if p.detail != "" { out.push(": ${p.detail}") }
+    out.push("\n")
+    if p.fix != "" { out.push("      ${p.fix}\n") }
+    out
+}
+
+/// For people who want to begin: what apps for this machine need, and in a line each what to do for the other systems.
+pub fn Report.brief(r: Report) -> str {
+    let out = "Apps for this machine, ${r.about}:\n"
+    for p in r.probes { if p.needed { out.push(p.line()) } }
+    out.push(if r.ok { "Everything is there.\n" } else { "Do that first, then verx doctor again.\n" })
+    out.push("\nApps for other systems:\n")
+    // Several have the same answer.
+    let groups: Vec<(str, Vec<str>)> = []
+    for m in r.matrix {
+        if m.target == r.about || m.target == "wasm32" { continue }
+        let what = if m.build == "ok" && m.pack == "ok" { "ready" } else if m.how.is_empty() { "verx doctor -t ${m.target} says what is missing" } else { m.how.clone() }
+        let known = false
+        for g in mut groups { if g.0 == what { g.1.push(m.target.clone()); known = true } }
+        if !known { groups.push((what, [m.target.clone()])) }
+    }
+    for (what, names) in groups { out.push("  ${std.text.join(names, ", ")}: $what\n") }
+    out.push("\nverx doctor --all shows all that was looked for, and -t TARGET what one system needs.\n")
+    out
+}
+
+/// A line for each thing, what to do about those that are not good, and a table of the targets.
 pub fn Report.text(r: Report) -> str {
     let out = "verx doctor on ${r.host_os} ${r.host_arch}\n"
     let category = ""
     for p in r.probes {
         if p.category != category { category = p.category.clone(); out.push("\n[$category]\n") }
-        out.push("  [${if p.ok { "ok" } else { p.state }}] ${p.name}")
-        for word in [p.version.clone(), p.path.clone()] { if word != "" { out.push(" ${word}") } }
-        if p.detail != "" { out.push(": ${p.detail}") }
-        out.push("\n")
-        if p.fix != "" { out.push("      ${p.fix}\n") }
+        out.push(p.line())
     }
     out.push("\n  TARGET         BUILD    PACK     RUN      NOTE\n")
     for m in r.matrix { out.push("  ${padded(m.target, 14)} ${padded(m.build, 8)} ${padded(m.pack, 8)} ${padded(m.run, 8)} ${m.fix}".trim_end()); out.push("\n") }

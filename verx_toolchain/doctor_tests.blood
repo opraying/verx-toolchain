@@ -7,9 +7,37 @@ fn names(r: Report) -> str { std.text.join([p.name.clone() for p in r.probes], "
 test "an empty machine lacks everything, and each line says what to do" {
     let r = provide { Machine.Drawing(bare()) } { doctor(.None, "0.0.23") }
     assert !r.ok && r.matrix.len() == 11
-    // Its own libraries are enough for a program for itself.
-    for p in r.probes { if p.name != "linux-x64" { assert !p.ok && p.fix != "" } }
-    for m in r.matrix { if m.target != "linux-x64" { assert m.build == "missing" && m.fix != "" } }
+    for p in r.probes { assert !p.ok && p.fix != "" }
+    for m in r.matrix { assert m.build == "missing" && m.fix != "" }
+}
+
+test "the short answer is about this machine first, and says the same thing once" {
+    let r = provide { Machine.Drawing(bare()) } { doctor(.None, "") }
+    let text = r.brief()
+    let halves = text.split("Apps for other systems:")
+    assert halves.len() == 2
+    let (mine, others) = (halves[0].clone(), halves[1].clone())
+    assert mine.contains("linux-x64") && mine.contains("llvm-clang") && mine.contains("verx sdk install linux")
+    assert !mine.contains("android") && !mine.contains("apple") && !mine.contains("wasm-ld")
+    assert others.split("verx sdk install darwin").len() == 2
+}
+
+test "with a clang and zig apps for this machine can be made, whatever other systems lack" {
+    let it = bare()
+    it.files = [("/usr/bin/blood", ""), ("/usr/bin/clang", ""), ("/usr/bin/zig", "")]
+    it.programs = [("/usr/bin/blood --version", "blood 0.0.25 (#1)"), ("/usr/bin/clang --version", "Debian clang version 16.0.6")]
+    let r = provide { Machine.Drawing(it) } { doctor(.None, "") }
+    assert r.ok && r.about == "linux-x64" && r.summary_missing > 0
+    assert !(provide { Machine.Drawing(it) } { doctor(.Some(.AndroidArm64), "") }).ok
+}
+
+test "the line that installs LLVM is that of the system" {
+    for (release, line) in [("ID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"", "sudo apt install clang lld llvm"), ("ID=debian\nVERSION_ID=\"12\"", "sudo apt install clang-16 lld-16 llvm-16"), ("ID=fedora\nVERSION_ID=41", "sudo dnf install clang lld llvm"), ("ID=manjaro\nID_LIKE=arch", "sudo pacman -S clang lld llvm"), ("ID=ubuntu\nVERSION_ID=\"22.04\"", "https://apt.llvm.org")] {
+        let it = bare()
+        it.files = [("/etc/os-release", release.clone())]
+        let r = provide { Machine.Drawing(it) } { doctor(.None, "") }
+        assert r.brief().contains(line)
+    }
 }
 
 test "for one target only what it needs is looked at" {

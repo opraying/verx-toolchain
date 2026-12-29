@@ -177,7 +177,13 @@ fn plan_android(mut out: Plan, ask: Ask, oldest: str, ndk: Ndk, other: Option<(s
 fn plan_linux(mut out: Plan, ask: Ask, library: str, tools: LinuxTools) needs { Machine } fails { Trouble } {
     mode(mut out, ask)
     match tools {
-        .Own => {}
+        .Own => {
+            if !ask.stubs.is_empty() && !has_gtk(ask.target.arch()) {
+                fail Trouble { what: "this machine has no files of GTK 4 for building an app with windows", fix: "Run verx sdk install linux: with what it fetches none are needed." }
+            }
+            // Blood looks for a clang without a number behind its name, and says little when there is none.
+            if Machine.variable("BLOOD_CC") is .None { out.env.push(Setting { name: "BLOOD_CC", value: find_clang()? }) }
+        }
         .Sysroot { dir, clang } => wrap(mut out, ask.work, [clang.clone(), "--sysroot=$dir", "-fuse-ld=lld", "-Wno-unused-command-line-argument"])?
         .Zig { zig, clang } => {
             let host = Machine.host()

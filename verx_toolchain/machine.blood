@@ -22,6 +22,18 @@ pub fn Host.program(h: Host, name: str) -> str { if h.system is .Windows { "$nam
 @derive(Eq, Copy, Show)
 pub enum There { File, Folder }
 
+/// What an app for this machine itself is made for.
+pub fn Host.own(h: Host) -> Target {
+    match (h.system, h.arch) {
+        (.MacOs, .Arm64) => .MacArm64
+        (.MacOs, .X64) => .MacX64
+        (.Linux, .Arm64) => .LinuxArm64
+        (.Linux, .X64) => .LinuxX64
+        (.Windows, .Arm64) => .WindowsArm64
+        (.Windows, .X64) => .WindowsX64
+    }
+}
+
 pub service Machine {
     fn host() -> Host;
     /// A variable of the environment; an empty one is none.

@@ -283,7 +283,7 @@ fn new(m: Manner, o: NewArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     }
     if m.json { report("{ \"ok\": true, \"dir\": ${quoted(folder)}, \"id\": ${quoted(id)}, \"package\": ${quoted(package)} }")? } else {
         report("$folder")?
-        m.step("a new app, $name ($id). To open it: verx run -C $written, or with -t ios-sim-arm64 in a simulator")
+        m.step("a new app, $name ($id). To open it: verx run -C $written${if verx_toolchain.Machine.host().system is .MacOs { ", or with -t ios-sim-arm64 in a simulator" } else { "" }}. What this machine lacks: verx doctor")
     }
     0u8
 }

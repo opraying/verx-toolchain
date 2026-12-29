@@ -121,7 +121,8 @@ test "of several NDK the newest build of 30 is taken" {
 test "zig comes after a folder with stubs and before the machine's own libraries" {
     let it = ubuntu(.X64)
     it.variables = [("PATH", "/usr/bin"), ("HOME", "/root")]
-    assert planned(it, Ask { target: .LinuxX64, work: "/b" })?.env.is_empty()
+    assert setting(planned(it, Ask { target: .LinuxX64, work: "/b" })?, "BLOOD_CC") == "/usr/bin/clang"
+    assert (try { let _ = planned(it, Ask { target: .LinuxX64, work: "/b", stubs: [Stub { name: "gtk-4", symbols: ["gtk_init"] }] })?; "" } catch { Trouble { what, fix } => "$what|$fix" }).contains("no files of GTK 4")
     assert refused(it, .LinuxArm64).contains("zig is not on PATH")
     // A package with the word in its name is not zig.
     it.files.push(there("/nix/store/abc-zig-hook/nix-support/setup-hook"))
@@ -189,8 +190,8 @@ test "zig is told the processor in its own words" {
 test "a Windows without its libraries and a clang that is too old say what to do" {
     let it = ubuntu(.X64)
     assert refused(it, .WindowsArm64).contains("there is no crt/lib/aarch64/msvcrt.lib|Run verx sdk install windows")
-    it.programs = [("/usr/bin/clang --version", "Ubuntu clang version 18.1.3")]
-    assert refused(it, .LinuxX64).starts_with("/usr/bin/clang is version 18, and 19 or newer is needed|")
+    it.programs = [("/usr/bin/clang --version", "Ubuntu clang version 15.0.7")]
+    assert refused(it, .LinuxX64).starts_with("/usr/bin/clang is version 15, and 16 or newer is needed|")
 }
 
 test "on Windows a small program stands in for the script, and iOS is refused" {
@@ -205,6 +206,8 @@ test "on Windows a small program stands in for the script, and iOS is refused" {
     assert words(p.first[1]) == "C:\\Program Files\\LLVM\\bin\\clang.exe -w -o C:\\b\\clang.exe C:\\b\\clang.c"
     // "D: in UTF-16
     assert p.files[1].text.contains("before[] = { 34, 68, 58, 92, ")
+    assert refused(it, .WindowsX64).contains("no C++ build tools")
+    it.variables.push(("LIB", "C:\\VS\\lib"))
     let w = planned(it, Ask { target: .WindowsX64, work: "C:\\b" })?
     assert setting(w, "BLOOD_CC") == "C:\\Program Files\\LLVM\\bin\\clang.exe"
     assert refused(it, .IosArm64).contains("Windows has no such path")

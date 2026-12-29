@@ -3,7 +3,7 @@ namespace verx_toolchain
 
 /// What a program is called on the way to it, when several versions are installed beside each other.
 const NEWEST_LLVM: u64 = 30
-const OLDEST_LLVM: u64 = 19
+const OLDEST_LLVM: u64 = 16
 
 pub const NDK_MAJOR: u64 = 30
 pub const NDK_REVISION: str = "30.0.16248370"
@@ -46,7 +46,7 @@ fn llvm_folders() -> Vec<str> needs { Machine } {
 /// A program of LLVM. `VERX_` with its name in capitals says which one to take.
 pub fn find_llvm(name: str) -> str needs { Machine } fails { Trouble } {
     let host = Machine.host()
-    let variable = "VERX_${std.text.upper(name.replace("-", "_"))}"
+    let variable = "VERX_${std.text.upper(name.replace("-", "_").replace(".", "_"))}"
     if Machine.variable(variable) is .Some(path) {
         if is_file(path) { return path }
         fail Trouble { what: "$variable is $path, and there is no such file", fix: "Correct $variable or unset it." }
@@ -65,8 +65,39 @@ pub fn find_llvm(name: str) -> str needs { Machine } fails { Trouble } {
             }
         }
     }
-    let how = match host.system { .MacOs => "brew install llvm lld", .Linux => "apt install clang-20 lld-20 llvm-20", .Windows => "winget install LLVM.LLVM" }
-    fail Trouble { what: "$name is not on PATH nor where LLVM usually is", fix: "Install LLVM: $how. VERX_LLVM_BIN names a folder with it, $variable the program itself." }
+    fail Trouble { what: "$name is not on PATH nor where LLVM usually is", fix: "Install LLVM: ${llvm_from()}. VERX_LLVM_BIN names a folder with it, $variable the program itself." }
+}
+
+/// The line that installs LLVM on this machine, with the words of this Linux.
+fn llvm_from() -> str needs { Machine } {
+    match Machine.host().system {
+        .MacOs => return "brew install llvm lld"
+        .Windows => return "winget install LLVM.LLVM"
+        .Linux => {}
+    }
+    let (names, version) = linux_is(Machine.text("/etc/os-release") ?? "")
+    if names.contains("fedora") || names.contains("rhel") { return "sudo dnf install clang lld llvm" }
+    if names.contains("arch") { return "sudo pacman -S clang lld llvm" }
+    if names.contains("suse") || names.contains("opensuse") { return "sudo zypper install clang lld llvm" }
+    if names.contains("alpine") { return "apk add clang lld llvm" }
+    // What these call clang is too old, and Debian has a newer one beside it.
+    if names[0] == "debian" && version == "12" { return "sudo apt install clang-16 lld-16 llvm-16" }
+    if names[0] == "ubuntu" && version == "22.04" { return "a newer one from https://apt.llvm.org, as that of Ubuntu 22.04 is too old" }
+    "sudo apt install clang lld llvm"
+}
+
+/// What a Linux says of itself: its name, then those that it is like, and its version.
+fn linux_is(release: str) -> (Vec<str>, str) {
+    let (own, like, version) = ("", "", "")
+    for line in release.split("\n") {
+        let parts = line.split("=")
+        if parts.len() != 2 { continue }
+        let said = parts[1].trim().replace("\"", "")
+        if parts[0] == "ID" { own = said } else if parts[0] == "ID_LIKE" { like = said } else if parts[0] == "VERSION_ID" { version = said }
+    }
+    let names: Vec<str> = [own]
+    for w in like.split(" ") { if !w.is_empty() { names.push(w.clone()) } }
+    (names, version)
 }
 
 /// The first whole number behind the word "version" or "LLD", as the programs of LLVM say it.
@@ -82,7 +113,7 @@ pub fn major_version(said: str) -> Option<u64> {
 }
 
 fn at_least(path: str, name: str, least: u64) needs { Machine } fails { Trouble } {
-    let said = Machine.says([path.clone(), "--version"]) ?? (fail Trouble { what: "$path does not run", fix: "Install LLVM again, or name another $name with VERX_${std.text.upper(name.replace("-", "_"))}." })
+    let said = Machine.says([path.clone(), "--version"]) ?? (fail Trouble { what: "$path does not run", fix: "Install LLVM again, or name another $name with VERX_${std.text.upper(name.replace("-", "_").replace(".", "_"))}." })
     let has = major_version(said) ?? 0
     if has < least { fail Trouble { what: "$path is version $has, and $least or newer is needed", fix: "Install a newer LLVM; VERX_LLVM_BIN names the folder with it." } }
 }
@@ -423,11 +454,23 @@ pub fn xwin_files(arch: Arch) -> Vec<str> {
     ["crt/include/vcruntime.h", "sdk/include/ucrt/stdio.h", "sdk/include/um/windows.h", "crt/lib/$a/msvcrt.lib", "sdk/lib/ucrt/$a/ucrt.lib", "sdk/lib/um/$a/kernel32.lib"]
 }
 
+/// Whether Visual Studio or its build tools are here, as its installer says. Who set the folders of the libraries needs no installer.
+fn has_build_tools() -> bool needs { Machine } {
+    if first_variable(["VCINSTALLDIR", "VCToolsInstallDir", "LIB"]) is .Some(_) { return true }
+    let folder = Machine.variable("ProgramFiles(x86)") ?? return false
+    let said = Machine.says([Machine.host().join(folder, "Microsoft Visual Studio/Installer/vswhere.exe"), "-products", "*", "-prerelease", "-requiresAny", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.ARM64", "-property", "installationPath"]) ?? ""
+    !said.trim().is_empty()
+}
+
 /// Microsoft's headers and libraries.
 pub fn find_windows(arch: Arch) -> WindowsTools needs { Machine } fails { Trouble } {
     let host = Machine.host()
     if host.system is .Windows {
-        return .Installed { clang: find_clang()? }
+        let clang = find_clang()?
+        if !has_build_tools() {
+            fail Trouble { what: "there are no C++ build tools of Visual Studio, whose libraries every app for Windows is linked with", fix: "Run winget install Microsoft.VisualStudio.2022.BuildTools --override \"--passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended\"" }
+        }
+        return .Installed { clang }
     }
     let named = first_variable(["VERX_XWIN_DIR", "XWIN_DIR", "XWIN_SDK_DIR", "XWIN_CACHE_DIR"])
     let (from, dir) = match named { .Some(n) => n, .None => ("verx's folder of SDKs", host.join(sdk_folder()?, "windows")) }

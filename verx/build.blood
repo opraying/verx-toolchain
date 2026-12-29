@@ -22,15 +22,7 @@ fn unwritten(e: std.sys.IoError) -> Failed { Failed { text: "${e.path}: ${e.kind
 fn targets_of(asked: Option<str>) -> Vec<verx_toolchain.Target> needs { verx_toolchain.Machine } fails { Failed } {
     let words = or(asked, "")
     if words.is_empty() {
-        let host = verx_toolchain.Machine.host()
-        return [match (host.system, host.arch) {
-            (.MacOs, .Arm64) => .MacArm64
-            (.MacOs, .X64) => .MacX64
-            (.Linux, .Arm64) => .LinuxArm64
-            (.Linux, .X64) => .LinuxX64
-            (.Windows, .Arm64) => .WindowsArm64
-            (.Windows, .X64) => .WindowsX64
-        }]
+        return [verx_toolchain.Machine.host().own()]
     }
     let out: Vec<verx_toolchain.Target> = []
     for w in words.split(",") {
