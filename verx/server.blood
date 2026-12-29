@@ -3,7 +3,10 @@
 namespace verx
 
 /// What was asked for with -t: systems that get the app, and those that get its server.
-struct Asked { apps: Vec<verx_toolchain.Target>, servers: Vec<verx_toolchain.Target>, hosts: Vec<JsHost> = [] }
+struct Asked { apps: Vec<verx_toolchain.Target>, servers: Vec<verx_toolchain.Target>, hosts: Vec<JsHost> = [], web: bool = false }
+
+/// For what starts or only builds: the folder for browsers is made by packing.
+fn Asked.no_web(a: Asked) fails { Failed } { if a.web { fail Failed { text: "the app for browsers is a folder of files", hint: "verx pack -t web makes it, and any server for files shows it", usage: true } } }
 
 const SERVERS: str = "for a server there are server (this machine), server-linux-x64, server-linux-arm64 and server-macos-arm64, and as Wasm server-node, server-bun and server-cloudflare"
 
@@ -23,11 +26,12 @@ fn asked_of(target: Option<str>) -> Asked needs { verx_toolchain.Machine } fails
     let servers: Vec<verx_toolchain.Target> = []
     let rest: Vec<str> = []
     let hosts: Vec<JsHost> = []
-    for w in or(target, "").split(",") { if host_named(std.text.ascii_lower_str(w.trim())) is .Some(h) { if !hosts.contains(h) { hosts.push(h) } } else if server_target(w)? is .Some(t) { if !servers.contains(t) { servers.push(t) } } else { rest.push(w.clone()) } }
+    let web = false
+    for w in or(target, "").split(",") { if std.text.ascii_lower_str(w.trim()) == WEB { web = true } else if host_named(std.text.ascii_lower_str(w.trim())) is .Some(h) { if !hosts.contains(h) { hosts.push(h) } } else if server_target(w)? is .Some(t) { if !servers.contains(t) { servers.push(t) } } else { rest.push(w.clone()) } }
     let apps: Vec<verx_toolchain.Target> = if rest.is_empty() { [] } else {
         targets_of(.Some(std.text.join(rest, ","))) catch { f => fail Failed { text: f.text, hint: "${f.hint}${if f.usage { "\n       ${SERVERS}" } else { "" }}", usage: f.usage } }
     }
-    Asked { apps, servers, hosts }
+    Asked { apps, servers, hosts, web }
 }
 
 /// The one server that is to be started here.

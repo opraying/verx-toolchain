@@ -195,6 +195,7 @@ fn simulated_rights(p: Project) -> str fails { Failed } {
 
 fn build(m: Manner, o: BuildArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
     let asked = asked_of(o.target)?
+    asked.no_web()?
     let p = Project.open(o.place)?
     let rows: Vec<str> = []
     if !asked.apps.is_empty() { let _ = p.renew(m)?; let _ = p.serves(m)? }

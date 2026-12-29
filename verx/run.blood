@@ -117,6 +117,7 @@ fn made_before(p: Project, t: verx_toolchain.Target, out: str) -> str needs { st
 /// Answers with what the app ends with.
 fn run_app(m: Manner, o: RunArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
     let asked = asked_of(o.target)?
+    asked.no_web()?
     if asked.hosts.len() == 1 && asked.apps.is_empty() && asked.servers.is_empty() { return run_host(m, o, asked.hosts[0])? }
     if !asked.servers.is_empty() || !asked.hosts.is_empty() { return run_server(m, o, server_here(asked)?)? }
     let targets = asked.apps

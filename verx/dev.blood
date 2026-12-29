@@ -88,6 +88,7 @@ fn Held.follow(mut held: Held, near: Near, changed: [str], mut fresh: Vec<Fresh>
 
 fn dev(m: Manner, o: DevArgs) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
     let asked = asked_of(o.target)?
+    asked.no_web()?
     let server = !asked.servers.is_empty() || !asked.hosts.is_empty()
     let to_phone = asked.apps.len() == 1 && asked.apps[0] is .IosArm64 && verx_toolchain.Machine.host().system is .MacOs
     let t = if server { server_here(asked)? } else if to_phone { verx_toolchain.Target.IosArm64 } else { opens_here(asked.apps)? }

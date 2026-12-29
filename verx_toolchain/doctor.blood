@@ -188,6 +188,8 @@ fn matters(category: str, target: Option<Target>, host: Host) -> bool {
 /// Whether an app for `t` cannot be without it.
 fn is_needed(i: Item, t: Target, winui: bool) -> bool {
     if i.look is .WinAppSdk { arch } { return winui && t.family() is .Windows && arch == t.arch() }
+    // A guest is made with it, and nothing else.
+    if t is .Wasm32 && i.look is .WasmLinker { return true }
     if i.state is .Warn { return false }
     let name = t.name()
     i.target.split(",").any({ w => w == "all" || w == name || name.starts_with("$w-") })
@@ -219,7 +221,7 @@ pub fn doctor(target: Option<Target>, toolchain: str, winui: bool = false) -> Re
     let host = Machine.host()
     let about = target ?? host.own()
     let probes: Vec<Probe> = []
-    for i in items(host) { if matters(i.category, target, host) { let p = probe(i, toolchain); p.needed = is_needed(i, about, winui); if p.needed && !p.ok && i.look is .WinAppSdk { .. } { p.state = "missing" }; probes.push(p) } }
+    for i in items(host) { if matters(i.category, target, host) { let p = probe(i, toolchain); p.needed = is_needed(i, about, winui); if p.needed && !p.ok && (i.look is .WinAppSdk { .. } || i.look is .WasmLinker) { p.state = "missing" }; probes.push(p) } }
     let matrix: Vec<Row> = match target { .Some(t) => [row(t)], .None => [row(t) for t in targets()] }
     let good: u64 = 0
     let warn: u64 = 0

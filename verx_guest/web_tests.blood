@@ -1,0 +1,18 @@
+namespace verx_guest
+
+test "for a browser names go and each global gets one" {
+    let made: Vec<u8> = [0u8, 97, 115, 109, 1, 0, 0, 0]
+    // Two globals, a memory that is given as "m", and a section of names.
+    made.push_bytes([5u8, 3, 1, 0, 1])
+    made.push_bytes([6u8, 11, 2, 127, 1, 65, 0, 11, 127, 0, 65, 1, 11])
+    made.push_bytes([7u8, 5, 1, 1, 109, 2, 0])
+    made.push_bytes([0u8, 5, 4, 110, 97, 109, 101])
+    let out = for_browser(made.view_of())?
+    assert out.len() == made.len() - 7 + 20
+    let all = sections(out.view_of())?
+    assert all.len() == 3 && all[2].kind == 7u8
+    let at = all[2].body
+    assert number(out.view_of(), mut at)? == 3
+    assert std.text.from_utf8_lossy(out.view_of()).contains("rest.g1")
+    assert (try for_browser(made[0..13])) is .Err
+}

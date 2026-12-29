@@ -39,8 +39,9 @@ pub struct Entry {
     pub android: Option<str>
     pub linux: Option<str>
     pub windows: Option<str>
-    /// For later: the browser, pages made when building, and pages made by a server.
+    /// The guest that runs in a browser.
     pub web: Option<str>
+    /// For later: pages made when building, and pages made by a server.
     pub ssg: Option<str>
     pub worker: Option<str>
     /// A program without a window that answers the app over the network.
@@ -198,7 +199,7 @@ const NO_JS: str = "there are no targets for JavaScript any more; the part of th
 /// Reads the text of `verx.jsonc`.
 pub fn read(text: str) -> Config fails { Wrong } {
     let t = Table.of(parse(text)?, "")?
-    t.only(["$$schema", "schema_version", "app", "entry", "capabilities", "guest", "apple", "android", "linux", "windows", "server", "variant"], [Gone { key: "js", why: NO_JS }, Gone { key: "web", why: "there is no target for the web yet" }])?
+    t.only(["$$schema", "schema_version", "app", "entry", "capabilities", "guest", "apple", "android", "linux", "windows", "server", "variant"], [Gone { key: "js", why: NO_JS }, Gone { key: "web", why: "for browsers there is only \"entry.web\", the folder of the package that runs there" }])?
     if !t.has("schema_version") { fail wrong("\"schema_version\" is missing; it is 1") }
     let schema = t.whole("schema_version", 1)?
     if schema != 1 { fail wrong("\"schema_version\" is $schema, but this verx only knows 1") }

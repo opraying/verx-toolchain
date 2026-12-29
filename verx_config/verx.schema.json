@@ -156,7 +156,7 @@
         },
         "web": {
           "type": "string",
-          "description": "For later: the folder of the package that runs in a browser."
+          "description": "The folder of the package that runs in a browser: verx pack -t web makes a folder of files of it."
         },
         "ssg": {
           "type": "string",

@@ -1,0 +1,27 @@
+namespace verx
+
+test "the page for a browser names each file by what is in it" {
+    let marks: [(str, str); 4] = [("app.wasm", "a1"), ("web_kit.wasm", "b2"), ("ui_web.js", "c3"), ("work.js", "d4")]
+    let page = front_page("Tom & \"Jerry\"", marks)
+    for part in ["<title>Tom &amp; &quot;Jerry&quot;</title>", "href=\"/f/a1/app.wasm\"", "href=\"/f/b2/web_kit.wasm\"", "src=\"/f/c3/ui_web.js\"", "data-from=\"/\"", "\"work.js\": \"d4\""] { assert page.contains(part) }
+    // It cannot name itself.
+    assert !page.contains("\"ui_web.js\": ")
+    let list = std.json.Value.parse(marks_list(marks))?
+    assert list is .List { items } && items.len() == 4
+    assert mark_of(b"") == "e3b0c44298fc1c14"
+}
+
+test "what Cloudflare reads is JSON, whatever the app is called" {
+    for (name, text) in for_cloudflare("my-app") { if name == "wrangler.jsonc" { assert std.json.Value.parse(text)?.is_object() && text.contains("\"name\": \"my-app\"") } }
+}
+
+test "web is asked for like a system, and only packed" {
+    provide { verx_toolchain.Machine.Drawing(verx_toolchain.Drawn { host: verx_toolchain.Host { system: .Linux, arch: .X64 } }) } {
+        let a = asked_of(.Some("web"))?
+        assert a.web && a.apps.is_empty() && a.servers.is_empty()
+        let both = asked_of(.Some("linux-x64,Web"))?
+        assert both.web && both.apps.len() == 1
+        assert (try { a.no_web()?; "" } catch { Failed { hint, .. } => hint }).contains("verx pack -t web")
+        assert !asked_of(.None)?.web
+    }
+}

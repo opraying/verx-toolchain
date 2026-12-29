@@ -5,7 +5,7 @@ namespace verx
 struct PackArgs {
     place: Place
     common: Common
-    @cli.Command(short: "t", value_name: "TARGET", help: "The systems, with commas between them (default: this one); server or server-linux-x64 is the server of the app")
+    @cli.Command(short: "t", value_name: "TARGET", help: "The systems, with commas between them (default: this one); web is a folder for browsers, server or server-linux-x64 the server of the app")
     target: Option<str>
     @cli.Command(short: "f", value_name: "FORMAT", help: "Only this kind of package, instead of those that the file names")
     format: Option<str>
@@ -13,6 +13,8 @@ struct PackArgs {
     out: Option<str>
     @cli.Command(help: "Small and fast, instead of quickly built")
     release: bool
+    @cli.Command(long: "for", value_name: "HOST", help: "With -t web: also what this host wants in files of its own: cloudflare")
+    for_host: Option<str>
     @cli.Command(help: "Do not ask Apple for time stamps, which signatures with a Developer ID get and notarization needs")
     no_timestamp: bool
 }
@@ -304,6 +306,7 @@ fn pack(m: Manner, o: PackArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
     let out = or(o.out, beside(whole(p.folder)?, "dist"))
     let made: Vec<(str, str)> = if asked.apps.is_empty() { [] } else { [(t.name(), path.clone()) for (t, path) in packed(m, p, asked.apps, o.format, o.release, out, mut held)?] }
     for t in asked.servers { for path in pack_server(m, p, t, o.format, o.release, out)? { made.push((server_name(t), path.clone())) } }
+    if asked.web { made.push((WEB, pack_web(m, p, o.format, o.for_host, out)?)) } else if o.for_host is .Some(_) { fail Failed { text: "--for is for -t web", usage: true } }
     made.append_move(pack_hosts(m, p, asked.hosts, o.format, o.release, out)?)
     let rows: Vec<str> = []
     for (name, path) in made { if m.json { rows.push("    { \"target\": \"$name\", \"path\": ${quoted(path)} }") } else { report(path)? } }

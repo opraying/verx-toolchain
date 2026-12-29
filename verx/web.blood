@@ -1,0 +1,136 @@
+/// The app for browsers: a folder of files that any host of plain files can give out. Its layout is that of hosts/web/ui: each file of the app lies in f/MARK, and its mark is what is in it,
+/// so browsers may keep all of f for good.
+namespace verx
+
+const WEB: str = "web"
+
+/// The files that begin an app in a browser: what hosts/web/ui calls the source, and the file.
+const SCRIPTS: [(str, str); 3] = [("main", "ui_web.js"), ("work", "work.js"), ("embed", "blood_app.js")]
+
+/// The first 16 digits of the SHA-256.
+fn mark_of(b: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(b))[0..16].clone() }
+
+fn escaped(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+fn address(marks: [(str, str)], name: str) -> str { for (n, k) in marks { if n == name { return "/f/$k/$n" } }; "/$name" }
+
+/// The page that the browser fills. It is asked for each time, so what it names is always what is there now.
+fn front_page(title: str, marks: [(str, str)]) -> str {
+    let said = std.text.join(["${quoted(n)}: ${quoted(k)}" for (n, k) in marks if n != "ui_web.js"], ", ")
+    "<!doctype html>
+<html lang=\"en\">
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">
+<title>${escaped(title)}</title>
+<link rel=\"icon\" href=\"data:,\">
+<link rel=\"preload\" as=\"fetch\" crossorigin href=\"${address(marks, "app.wasm")}\">
+<link rel=\"preload\" as=\"fetch\" crossorigin href=\"${address(marks, "web_kit.wasm")}\">
+<div id=\"app\"></div>
+<script type=\"module\" src=\"${address(marks, "ui_web.js")}\" data-app=\"app.wasm\" data-from=\"/\" data-marks='{$said}'></script>
+</html>
+"
+}
+
+/// For whoever writes the pages.
+fn marks_list(marks: [(str, str)]) -> str { "[${std.text.join(["{\"name\": ${quoted(n)}, \"mark\": ${quoted(k)}, \"parts\": []}" for (n, k) in marks], ", ")}]\n" }
+
+/// What Cloudflare is told about the folder: what may be kept, and that every address is the app's.
+fn for_cloudflare(slug: str) -> [(str, str); 3] {
+    [
+        ("_headers", "/f/*\n  Cache-Control: public, max-age=31536000, immutable\n")
+        ("wrangler.jsonc", "{\n  \"name\": ${quoted(slug)},\n  \"compatibility_date\": \"2026-12-01\",\n  \"assets\": { \"directory\": \".\", \"not_found_handling\": \"single-page-application\" }\n}\n")
+        // It is in the folder that it is about.
+        (".assetsignore", "wrangler.jsonc\n")
+    ]
+}
+
+/// The folder of hosts/web in the framework of this workspace.
+fn web_host(home: str) -> str needs { std.sys.Fs } fails { Failed } {
+    for f in frameworks_of(home) { if there("$home/${f}hosts/web/kit/package.blood") { return "$home/${f}hosts/web" } }
+    fail Failed { text: "the framework of this app has nothing for browsers", hint: "a newer one has hosts/web" }
+}
+
+/// One of the scripts. The framework has them finished; bun makes them anew for an app that brings controls of its own, and where the framework has only the sources.
+fn script(name: str, file_: str, host: str, own: str, work: str, marks: [(str, str)]) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
+    let built = "$host/ui/built/$file_"
+    let brings = name != "work" && there(own)
+    try {
+        if !brings && there(built) { return std.sys.Fs.read(built)? }
+        let bun = verx_toolchain.find_js("bun") catch { t => fail Failed { text: if brings { "$own is made into the page with bun, which is not here" } else { "the framework has no $built, and without bun it cannot be made" }, hint: t.fix } }
+        let start = "$host/ui/src/$name.ts"
+        if brings {
+            let both = "$work/$name.own.ts"
+            std.sys.Fs.write_atomic(both, "import ${quoted(own)}\nimport ${quoted(start)}\n")?
+            start = both
+        }
+        let to = "$work/$file_"
+        let of = std.text.join(["${quoted(n)}:${quoted(k)}" for (n, k) in marks if n != "ui_web.js"], ",")
+        let _ = told_by([bun, "build", start, "--minify", "--target=browser", "--define", "SERVED=false", "--define", "MARKS={\"of\":{$of},\"apart\":true}", "--outfile=$to"])?
+        std.sys.Fs.read(to)?
+    } catch {
+        std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+}
+
+/// `host`: who gives the folder out, if it wants something said in files of its own.
+fn pack_web(m: Manner, p: Project, format: Option<str>, host: Option<str>, out: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk } fails { Failed } {
+    if format is .Some(f) && f != "folder" { fail Failed { text: "verx cannot make \"$f\" for web", hint: "it makes folder", usage: true } }
+    let cloudflare = match host { .None => false, .Some(h) => if h == "cloudflare" { true } else { fail Failed { text: "verx has nothing to say to \"$h\"", hint: "--for takes cloudflare; for any other host leave it out", usage: true } } }
+    let start = p.config.entry.web.clone() ?? fail Failed { text: "the app has no entry for web", hint: "name the folder of the package that runs in a browser in \"entry.web\"", usage: true }
+    let folder = whole(p.folder)?
+    let at = beside(folder, start)
+    let package = package_in(at)
+    if package.is_empty() { fail Failed { text: "\"entry.web\" is $start, but there is no package in that folder" } }
+    let _ = p.renew(m)?
+    let (home, _) = workspace_of(whole(at)?)?
+    suits(home)?
+    let ours = web_host(home)?
+    let work = "$folder/.verx/web"
+    m.step("web: making app.wasm of $package")
+    let made = try { verx_guest.make_web(home, [package, "web_kit"], guest_tools()?, "$work/wasm")? } catch {
+        verx_guest.Troubles { all } => fail troubles(all)
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+    let files: Vec<(str, Vec<u8>)> = []
+    for i in 0..2 { files.push((["app.wasm", "web_kit.wasm"][i].clone(), made[i].clone())) }
+    let marks: Vec<(str, str)> = [(n.clone(), mark_of(b.view_of())) for (n, b) in files]
+    let tree = bundles.Tree.new()
+    try {
+        for (name, file_) in SCRIPTS {
+            let b = script(name, file_, ours, "$at/own.ts", work, marks.view_of())?
+            if name == "embed" { tree.bytes(file_, b)?; continue }
+            marks.push((file_.clone(), mark_of(b.view_of())))
+            files.push((file_.clone(), b))
+        }
+        for i in 0..files.len() {
+            let (name, b) = (files[i].0.clone(), files[i].1.clone())
+            m.step("web: $name, ${b.len()} bytes")
+            // Once more without its mark, for pages of others that blood_app.js puts the app into.
+            tree.bytes(name, b.clone())?
+            tree.bytes("f/${marks[i].1}/$name", b)?
+        }
+        tree.text("f/marks.json", marks_list(marks.view_of()))?
+        tree.text("index.html", front_page(p.config.app.name, marks.view_of()))?
+        if p.config.app.resources is .None { tree.text("assets/$LIST_NAME", "{\"format\":1,\"files\":[]}\n")? }
+        if cloudflare { for (name, text) in for_cloudflare(p.config.app.slug) { tree.text(name, text)? } }
+    } catch {
+        bundles.Wrong { text } => fail Failed { text }
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+    p.add_pictures(mut tree)?
+    let to = "$out/$WEB/${p.config.app.slug}"
+    try {
+        if there(to) {
+            // Never a folder of somebody else.
+            if !there("$to/f/marks.json") { fail Failed { text: "$to is there, and verx did not write it", hint: "take another folder with -o" } }
+            std.sys.Fs.remove_tree(to)?
+        }
+        std.sys.Fs.make_dir_all("$out/$WEB")?
+    } catch {
+        std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+    tree.write_to(to) catch { w => fail wrong(w) }
+    to
+}
