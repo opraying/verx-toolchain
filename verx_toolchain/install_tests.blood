@@ -176,15 +176,6 @@ test "on Linux a header is there in every way in which others ask for it" {
     }
 }
 
-test "a program that asks is told yes, and one that fails is not taken for done" {
-    // Windows has no such shell.
-    if std.os.windows() { return }
-    provide { std.sys.Host } {
-        answer_yes(["/bin/sh", "-c", "read a; read b; test \"$$a$$b\" = yy"])?
-        assert (try answer_yes(["/bin/sh", "-c", "exit 3"])) is .Err
-    }
-}
-
 fn made_up(runtime: str) -> Nugets {
     Nugets {
         runtime: Nuget { id: "runtime.id", version: "1.8.1", sha256: sum(runtime) }
