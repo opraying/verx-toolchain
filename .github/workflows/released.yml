@@ -65,14 +65,15 @@ jobs:
           cat >"$RUNNER_TEMP/open.sh" <<'END'
           verx run >"$RUNNER_TEMP/said.txt" 2>&1 &
           p=$!
-          sleep 60
+          open() { case "$RUNNER_OS" in Windows) tasklist | grep -i hello ;; *) pgrep -l hello ;; esac; }
+          # It is compiled first.
+          for _ in $(seq 1 120); do if open; then break; fi; kill -0 $p 2>/dev/null || break; sleep 5; done
+          sleep 15
           if [ "$RUNNER_OS" = Linux ]; then import -window root "$RUNNER_TEMP/shot.png"; fi
           if [ "$RUNNER_OS" = macOS ]; then screencapture -x "$RUNNER_TEMP/shot.png" || true; fi
           cat "$RUNNER_TEMP/said.txt"
-          case "$RUNNER_OS" in
-            Windows) tasklist | grep -i hello ;;
-            *) pgrep -l hello ;;
-          esac || { echo "the app is not open" >&2; exit 1; }
+          if [ "$RUNNER_OS" = Windows ]; then SHOT="$(cygpath -w "$RUNNER_TEMP/shot.png")" powershell -NoProfile -Command 'Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height; [System.Drawing.Graphics]::FromImage($i).CopyFromScreen(0, 0, 0, 0, $i.Size); $i.Save($env:SHOT)'; fi
+          open || { echo "the app is not open" >&2; exit 1; }
           kill $p 2>/dev/null || true
           END
           if [ "$RUNNER_OS" = Linux ]; then GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x960x24" dbus-run-session -- bash "$RUNNER_TEMP/open.sh"; else bash "$RUNNER_TEMP/open.sh"; fi
