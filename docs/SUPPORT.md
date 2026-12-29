@@ -8,13 +8,13 @@ Only what was seen gets into this table, with a line below that says how. The ap
 | --- | --- | --- | --- | --- |
 | macos-arm64 | ran | ran | no | .app, .dmg, .pkg |
 | macos-x64 | ran, under Rosetta | open | no | .app, .dmg, .pkg |
-| ios-arm64 | open | built | no | .app, .ipa |
+| ios-arm64 | built | built | no | .app, .ipa |
 | ios-sim-arm64 | built | ran | no | .app |
-| android-arm64 | built | open | open | .apk, .aab |
-| linux-x64 | built, without windows | ran on x64, without windows | open | .tar.gz, .deb, .rpm, .AppImage |
+| android-arm64 | built | built on x64 | open | .apk, .aab |
+| linux-x64 | built, without windows | ran on x64 | open | .tar.gz, .deb, .rpm, .AppImage |
 | linux-arm64 | built, without windows | ran on arm64 | open | .tar.gz, .deb, .rpm, .AppImage |
-| windows-x64 | built | open | ran, without windows | .zip, .msix |
-| windows-arm64 | built | open | open | .zip, .msix |
+| windows-x64 | built | built on arm64 | ran | .zip, .msix |
+| windows-arm64 | built | built on arm64 | built on x64 | .zip, .msix |
 | android-x64 | no: Blood has no such target | no | no | |
 
 ## What each needs
@@ -35,7 +35,10 @@ An app for Linux with windows needs a Linux at least as new as the one it was bu
 
 | When | What | How |
 | --- | --- | --- |
-| 2026-12-29 | `app.yml` | `trial/ci` packed for linux-x64, linux-arm64, windows-x64 and windows-arm64 in one run on GitHub. macOS on Linux stopped at the token for Apple's SDKs; an app with the framework stopped at the token for the framework, which is private |
+| 2026-12-29 | Gallery on GitHub | one run of `gallery.yml` packed it for all nine targets: those of Apple on macos-26, linux-x64 and android-arm64 on ubuntu-24.04, linux-arm64 on ubuntu-24.04-arm, both of Windows on windows-2025. The ones for windows-x64 and linux-x64 were then opened on fresh machines, and their first pages were right on screenshots; Windows opened no console. The others were not started |
+| 2026-12-29 | `verx run` | `trial/ci` on GitHub's macos-15, ubuntu-24.04, ubuntu-24.04-arm and windows-2025 |
+| 2026-12-29 | windows-x64, windows-arm64 on Linux arm64 | what `verx new` makes, as .zip, in a container of Ubuntu 24.04; not started |
+| 2026-12-29 | `app.yml` | `trial/ci` packed for linux-x64, linux-arm64, windows-x64 and windows-arm64 in one run on GitHub. macOS on Linux stopped at the token for Apple's SDKs |
 | 2026-12-29 | macos-x64 on macOS | Gallery with `--release`, opened under Rosetta on macOS 27.2: its first page was right on a screenshot. Not on a Mac with Intel |
 | 2026-12-29 | what `verx new` makes | on macOS built for macos-arm64, macos-x64, ios-sim-arm64, android-arm64, windows-x64 and windows-arm64, and only looked at as files; on Linux arm64 as .tar.gz and .AppImage, and its window was right on a screenshot |
 | 2026-12-29 | .pkg | `trial/ci` on GitHub's macos-15: `installer` put it into /Applications, `codesign` accepted it and it ran. A signed one with a certificate of our own: `pkgutil` reads the signature. It has no time stamp of Apple, so notarization may refuse it: not tried |
