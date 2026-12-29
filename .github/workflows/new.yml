@@ -42,7 +42,8 @@ jobs:
         run: sudo apt-get install -qqy xvfb imagemagick dbus-x11 >/dev/null
       # verx is private for now.
       - env: { TOKEN: "${{ secrets.MBT_WORKSPACE_TOKEN }}" }
-        run: git config --global http.https://github.com/opraying/verx.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+        run: |
+          git config --global http.https://github.com/opraying/verx.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
       - env: { REF: "${{ inputs.ref }}", GSK_RENDERER: cairo }
         run: |
           words=(bash scripts/try_new.sh https://github.com/opraying/verx "$REF" "$RUNNER_TEMP/day")
