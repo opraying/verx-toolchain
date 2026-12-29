@@ -31,13 +31,14 @@ fn front_page(title: str, marks: [(str, str)]) -> str {
 "
 }
 
-/// For whoever writes the pages.
-fn marks_list(marks: [(str, str)]) -> str { "[${std.text.join(["{\"name\": ${quoted(n)}, \"mark\": ${quoted(k)}, \"parts\": []}" for (n, k) in marks], ", ")}]\n" }
+/// For whoever writes the pages, and for blood_app.js, which is the same for every app. `apart`: the files lie in f/MARK. `served`: a server writes the pages.
+fn marks_list(marks: [(str, str)]) -> str { "{\"apart\": true, \"served\": false, \"files\": [${std.text.join(["{\"name\": ${quoted(n)}, \"mark\": ${quoted(k)}, \"parts\": []}" for (n, k) in marks], ", ")}]}\n" }
 
 /// What Cloudflare is told about the folder: what may be kept, and that every address is the app's.
 fn for_cloudflare(slug: str) -> [(str, str); 3] {
     [
-        ("_headers", "/f/*\n  Cache-Control: public, max-age=31536000, immutable\n")
+        // The list of the marks changes and its address does not. Cloudflare would put both rules into one line, so the first is taken back.
+        ("_headers", "/f/*\n  Cache-Control: public, max-age=31536000, immutable\n/f/marks.json\n  ! Cache-Control\n  Cache-Control: no-cache\n")
         ("wrangler.jsonc", "{\n  \"name\": ${quoted(slug)},\n  \"compatibility_date\": \"2026-12-01\",\n  \"assets\": { \"directory\": \".\", \"not_found_handling\": \"single-page-application\" }\n}\n")
         // It is in the folder that it is about.
         (".assetsignore", "wrangler.jsonc\n")

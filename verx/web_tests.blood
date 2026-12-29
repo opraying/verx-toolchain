@@ -7,7 +7,7 @@ test "the page for a browser names each file by what is in it" {
     // It cannot name itself.
     assert !page.contains("\"ui_web.js\": ")
     let list = std.json.Value.parse(marks_list(marks))?
-    assert list is .List { items } && items.len() == 4
+    assert list.is_object() && marks_list(marks).contains("\"apart\": true, \"served\": false, \"files\": [{\"name\": \"app.wasm\", \"mark\": \"a1\", \"parts\": []}")
     assert mark_of(b"") == "e3b0c44298fc1c14"
 }
 
