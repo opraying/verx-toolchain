@@ -229,7 +229,7 @@ fn wrap(mut out: Plan, work: str, words: Vec<str>) needs { Machine } fails { Tro
 /// zig knows glibc of any age, but neither LLVM's own files nor some words for the linker that only make a program smaller or
 /// that repeat what zig does. A processor it knows only by its own word for it, which matters where a package has C.
 fn zig_script(zig: str, clang: str, triple: str, libraries: Option<str>) -> str {
-    let leaves_out = "--|--target=*|--ld-path=*|-Wl,--no-dependent-libraries|-Wl,--push-state*|-Wl,--pop-state*|-Wl,--icf=*|-Wl,--exclude-libs*|-Wl,-z,nopack-relative-relocs"
+    let leaves_out = "--|--target=*|--ld-path=*|-Wl,--no-dependent-libraries|-Wl,--push-state*|-Wl,--pop-state*|-Wl,--icf=*|-Wl,--exclude-libs*|-Wl,-z,nopack-relative-relocs|-Wl,-z,pack-relative-relocs"
     let lines: Vec<str> = [
         "#!/bin/sh"
         "for a; do case $$a in *.ll|*.bc|--version|-print-*|--print-*) exec ${std.os.shell_quote(clang)} -Wno-unused-command-line-argument \"$$@\";; esac; done"
@@ -272,7 +272,7 @@ fn zig_starter(zig: str, clang: str, triple: str, libraries: Option<str>) -> str
 const ZIG_STARTER_C: str = """
 static int begins(const wchar_t *a, const wchar_t *with) { return !wcsncmp(a, with, wcslen(with)); }
 static int ends(const wchar_t *a, const wchar_t *with) { size_t n = wcslen(a), m = wcslen(with); return n >= m && !wcscmp(a + n - m, with); }
-static const wchar_t *out[] = { L"--target=", L"--ld-path=", L"-Wl,--no-dependent-libraries", L"-Wl,--push-state", L"-Wl,--pop-state", L"-Wl,--icf=", L"-Wl,--exclude-libs", L"-Wl,-z,nopack-relative-relocs" };
+static const wchar_t *out[] = { L"--target=", L"--ld-path=", L"-Wl,--no-dependent-libraries", L"-Wl,--push-state", L"-Wl,--pop-state", L"-Wl,--icf=", L"-Wl,--exclude-libs", L"-Wl,-z,nopack-relative-relocs", L"-Wl,-z,pack-relative-relocs" };
 static wchar_t *say(wchar_t *at, const wchar_t *word) {
     *at++ = '"';
     for (;; word++) {
