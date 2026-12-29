@@ -74,25 +74,20 @@ fn in_simulator(m: Manner, p: Project, app: str, device: Option<str>, words: [st
     m.step("${p.config.app.name} is open in ${s.name}")
 }
 
-/// The one system that was asked for, if this machine can open an app of it.
+/// The one system that was asked for, if this machine can open an app of it: its own, and on a Mac also a simulator.
 fn opens_here(targets: Vec<verx_toolchain.Target>) -> verx_toolchain.Target needs { verx_toolchain.Machine } fails { Failed } {
     if targets.len() != 1 { fail Failed { text: "the app is opened on one system", usage: true } }
     let t = targets[0]
     let host = verx_toolchain.Machine.host()
-    if host.system is .MacOs && match t { .MacArm64 => host.arch is .Arm64, .MacX64 | .IosSimArm64 => true, _ => false } { return t }
-    fail Failed { text: "verx cannot open an app for ${t.name()} on this machine yet", hint: "verx pack makes it", usage: true }
-}
-
-/// The same for `verx run`, which also opens apps of Linux and Windows where they belong. `verx dev` does not yet.
-fn runs_here(targets: Vec<verx_toolchain.Target>) -> verx_toolchain.Target needs { verx_toolchain.Machine } fails { Failed } {
-    if targets.len() == 1 {
-        let (t, host) = (targets[0], verx_toolchain.Machine.host())
-        let same = match (host.arch, t.arch()) { (.Arm64, .Arm64) | (.X64, .X64) => true, _ => false }
-        if t.family() is .Linux && host.system is .Linux && same { return t }
+    let same = match (host.arch, t.arch()) { (.Arm64, .Arm64) | (.X64, .X64) => true, _ => false }
+    let opens = match host.system {
+        .MacOs => match t { .MacArm64 => same, .MacX64 | .IosSimArm64 => true, _ => false }
+        .Linux => t.family() is .Linux && same
         // Windows on ARM runs programs for x64 too.
-        if t.family() is .Windows && host.system is .Windows && (same || host.arch is .Arm64) { return t }
+        .Windows => t.family() is .Windows && (same || host.arch is .Arm64)
     }
-    opens_here(targets)?
+    if opens { return t }
+    fail Failed { text: "verx cannot open an app for ${t.name()} on this machine yet", hint: "verx pack makes it", usage: true }
 }
 
 /// What is packed to be opened: an .app, an .apk, or a folder with the program and all it needs.
@@ -127,7 +122,7 @@ fn run_app(m: Manner, o: RunArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.
     let targets = asked.apps
     if targets.len() == 1 && targets[0] is .IosArm64 { return run_on_phone(m, o)? }
     if targets.len() == 1 && targets[0].family() is .Android { return run_on_android(m, o, targets[0])? }
-    let t = runs_here(targets)?
+    let t = opens_here(targets)?
     let p = Project.open(o.place)?
     let app = app_for(m, p, t, o)?
     if t is .IosSimArm64 { in_simulator(m, p, app, o.device, o.words, .None)?; return 0u8 }

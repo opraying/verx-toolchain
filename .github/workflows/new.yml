@@ -1,0 +1,52 @@
+# What somebody new does on the first day, on each system: install verx, make an app, work on it. The pictures are in the artifacts.
+name: new
+on:
+  workflow_dispatch:
+    inputs:
+      ref: { description: "The branch or tag of verx", default: main }
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    permissions: { contents: write }
+  day:
+    needs: build
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: macos-26, target: macos-arm64 }
+          - { on: ubuntu-24.04, target: linux-x64 }
+          - { on: windows-2025, target: windows-x64 }
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 45
+    defaults:
+      run: { shell: bash }
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { path: "${{ runner.temp }}/verx", pattern: "verx-*", merge-multiple: true }
+      - run: cd "$RUNNER_TEMP/verx" && if command -v sha256sum >/dev/null; then sha256sum *.tar.gz; else shasum -a 256 *.tar.gz; fi >SHA256SUMS
+      - uses: ./setup
+        with:
+          from: ${{ runner.temp }}/verx
+          targets: ${{ matrix.target }}
+          # The owner of this repository has accepted Microsoft's.
+          accept-licenses: true
+          winappsdk: true
+      - if: runner.os == 'Linux'
+        run: sudo apt-get install -qqy xvfb imagemagick dbus-x11 >/dev/null
+      # verx is private for now.
+      - env: { TOKEN: "${{ secrets.MBT_WORKSPACE_TOKEN }}" }
+        run: git config --global http.https://github.com/opraying/verx.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+      - env: { REF: "${{ inputs.ref }}", GSK_RENDERER: cairo }
+        run: |
+          words=(bash scripts/try_new.sh https://github.com/opraying/verx "$REF" "$RUNNER_TEMP/day")
+          if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1280x960x24" dbus-run-session -- "${words[@]}"; else "${words[@]}"; fi
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: "day-${{ matrix.target }}", path: "${{ runner.temp }}/day" }

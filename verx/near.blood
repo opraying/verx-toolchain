@@ -115,6 +115,13 @@ fn toolchain_of(text: str) -> Option<str> {
     .Some(parts[1].split("\"")[0].clone())
 }
 
+/// What `cp -R` does elsewhere, for Windows, which has none.
+fn copy_all(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.stat(from)?.kind is .Dir) { let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?; return }
+    std.sys.Fs.make_dir_all(to)?
+    for e in std.sys.Fs.list(from)? { copy_all("$from/${e.name}", "$to/${e.name}")? }
+}
+
 /// Copies the packages in `list`, each from its folder to its place in `near`. `app` is the folder of the app, which may be a package itself.
 fn lay_near(home: str, near: str, app: str, list: Vec<(str, str)>, live: Option<str>) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
     try {
@@ -122,6 +129,12 @@ fn lay_near(home: str, near: str, app: str, list: Vec<(str, str)>, live: Option<
         for (from, shown) in list {
             let to = "$near/$shown"
             std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
+            if std.os.target() is .Windows {
+                if from == app {
+                    std.sys.Fs.make_dir_all(to)?
+                    for e in std.sys.Fs.list(from)? { if !e.name.starts_with(".") && e.name != "dist" { copy_all("$from/${e.name}", "$to/${e.name}")? } }
+                } else { copy_all(from, to)? }
+            } else {
             // Where the disk can, a copy that takes no room.
             let line: Vec<str> = ["cp", "-R", if std.os.target() is .MacOs { "-c" } else { "--reflink=auto" }]
             // An app that is one package with its file beside it has this very copy in its folder.
@@ -131,6 +144,7 @@ fn lay_near(home: str, near: str, app: str, list: Vec<(str, str)>, live: Option<
             } else { line.push(from.clone()) }
             line.push(to.clone())
             let _ = told_by(line)?
+            }
             std.sys.Fs.write_atomic("$to/package.blood", untested(std.sys.Fs.read_text("$from/package.blood")?))?
             // Tests that only an app on a device can run, with what only tests need.
             if there("$to/live") && !there("$to/live/package.blood") { std.sys.Fs.remove_tree("$to/live")? }
@@ -159,12 +173,16 @@ fn write_near(home: str, near: str, ours: [verx_guest.Package], others: [verx_gu
 
 fn Near.make(p: Project, t: verx_toolchain.Target) -> Near needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
     let folder = whole(p.folder)?
-    let (home, _) = workspace_of(whole(beside(folder, entry_of(p.config.entry, t)?))?)?
+    let (home, shown) = workspace_of(whole(beside(folder, entry_of(p.config.entry, t)?))?)?
     let blood = verx_toolchain.find_blood() catch { e => fail trouble(e) }
     let begins = beginnings(p, folder, t)?
     let perhaps: Vec<str> = if p.config.entry.model is .Guest && p.config.guest is .Some(g) && g.check is .Some(c) { may_hold(c) } else { [] }
     for one in perhaps { begins.push(one.clone()) }
-    let known = verx_guest.Known.load(home, blood, begins) catch { e => fail Failed { text: e.what, hint: e.fix } }
+    // Blood knows only members of the workspace, which the entry for Linux or Windows need not be. Its guests are.
+    let apart = apart_of(t, home, shown)?
+    let asked: Vec<str> = [begins[i].clone() for i in 0..begins.len() if i > 0 || apart is .None]
+    let known = verx_guest.Known.load(home, blood, asked) catch { e => fail Failed { text: e.what, hint: e.fix } }
+    if apart is .Some(a) { for k in a.known().packages { if known.find(k.name) is .None { known.packages.push(k.clone()) } } }
     let found: u64 = 0
     for one in perhaps { if known.find(one) is .Some(_) { found += 1 } }
     for (name, said) in known.strange { if !perhaps.contains(name) || found == 0 { fail Failed { text: "Blood does not know the package $name", hint: said.clone() } } }

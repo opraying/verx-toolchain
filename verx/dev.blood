@@ -40,7 +40,11 @@ fn changes(mut w: watch.Watch, m: Manner, home: str, mut app: Option<std.sys.IoC
     let lost: Vec<watch.Overflow> = []
     loop {
         let n = try { w.next_batch(mut batch, if out.is_empty() && lost.is_empty() { 300 } else { 60 })? } catch { std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind }) }
-        for e in batch { if is_source(if e.path.starts_with("$home/") { e.path[home.len() + 1..e.path.len()].clone() } else { e.path.clone() }) && !out.contains(e.path) { out.push(e.path.clone()) } }
+        for e in batch {
+            // Windows says it with \.
+            let path = verx_config.slashed(e.path)
+            if is_source(if path.starts_with("$home/") { path[home.len() + 1..path.len()].clone() } else { path.clone() }) && !out.contains(path) { out.push(path) }
+        }
         batch.clear()
         let _ = w.take_overflow(mut lost)
         if n == 0 && (!out.is_empty() || !lost.is_empty()) { return (out, !lost.is_empty()) }
@@ -63,12 +67,12 @@ fn env_with(name: str, value: str) -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-/// In the same group as verx, so that Ctrl-C ends both.
-fn open_here(app: str, p: Project, words: [str], live: Live) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { Failed } {
-    let c = std.sys.command("$app/Contents/MacOS/${p.config.app.slug}")
+/// In the same group as verx, so that Ctrl-C ends both. On Windows an app with windows hears nothing of Ctrl-C: there it is in a group that ends with verx.
+fn open_here(app: str, t: verx_toolchain.Target, p: Project, words: [str], live: Live) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { Failed } {
+    let c = std.sys.command(program_in(app, t, p.config.app.slug))
     c.args = [w.clone() for w in words]
     c.env = .Some(env_with("VERX_DEV", live.folder))
-    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { e => fail unwritten(e) }
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: std.os.target() is .Windows, reset_sigpipe: true }) catch { e => fail unwritten(e) }
 }
 
 fn has_one_guest(p: Project) -> bool { match p.config.guest { .Some(g) => g.modules.len() == 1, .None => false } }
@@ -92,7 +96,9 @@ fn dev(m: Manner, o: DevArgs) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.
     let phone: Option<Device> = if to_phone && !o.no_run { .Some(phone_for(p, o.device, .None)?) } else { .None }
     if server { has_secrets(p.config)? }
     let folder = whole(p.folder)?
-    let out = "$folder/.verx/dev"
+    // Windows lets nobody write over a program that runs, and the app from before is open until the new one is made: there they take turns.
+    let turns = t.family() is .Windows
+    let out = if turns { "$folder/.verx/dev/a" } else { "$folder/.verx/dev" }
     // What the pictures were when the app was made.
     let pictures = p.renew(m, true)?.list
     let _ = p.serves(m)?
@@ -144,7 +150,7 @@ fn dev(m: Manner, o: DevArgs) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.
                 m.step("the app has its new guest after ${now_ms() - began} ms, $compiled of them to compile it$but")
             } catch { f => { if near.worded.is_empty() { let _ = m.fail(f) } else { plainly = true } } }
         } else { try {
-            let made = if server { server_again(m, p, t, o.release, mut held)? } else { packed(m, p, [t], .Some("app"), o.release, out, mut held)? }
+            let made = if server { server_again(m, p, t, o.release, mut held)? } else { packed(m, p, [t], .Some(opened_as(t)), o.release, out, mut held)? }
             if !o.no_run {
                 live.clear()?
                 if t is .IosSimArm64 { in_simulator(m, p, made[0].1, o.device, o.words, .Some(live.folder.clone()))?; closed = false } else {
@@ -152,9 +158,10 @@ fn dev(m: Manner, o: DevArgs) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.
                     if phone is .Some(d) { install(m, p, made[0].1, d)? }
                     stop(move app, server)
                     let why: Option<Failed> = .None
-                    app = try { .Some(if server { open_server(p, made[0].1, o.words, false)? } else if phone is .Some(d) { open_there(p, d, o.words)? } else { open_here(made[0].1, p, o.words, live)? }) } catch { f => { why = .Some(f); .None } }
+                    app = try { .Some(if server { open_server(p, made[0].1, o.words, false)? } else if phone is .Some(d) { open_there(p, d, o.words)? } else { open_here(made[0].1, t, p, o.words, live)? }) } catch { f => { why = .Some(f); .None } }
                     if why is .Some(f) { closed = true; fail f.clone() }
                     closed = false
+                    if turns { out = "$folder/.verx/dev/${if out.ends_with("/a") { "b" } else { "a" }}" }
                 }
             }
             given = match held.guests { .Some(g) if !g.modules.is_empty() => .Some(g.modules[0].path.clone()), _ => .None }

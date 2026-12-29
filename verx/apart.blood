@@ -83,13 +83,21 @@ fn led_to(home: str, first: Vec<str>, shelves: Vec<Map<str, str>>) -> (Vec<verx_
     (ours, others)
 }
 
-/// The workspace that this entry is built in: its own, if it is a member of that, and else a copy for it alone, made here.
-fn home_of(p: Project, t: verx_toolchain.Target, start: str) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
-    let (home, shown) = workspace_of(start)?
-    if t.family() is .MacOs | .Ios { return (home, shown) }
+/// An entry that is no member of its workspace: the packages of the workspace that it needs, and those from elsewhere.
+struct Apart { ours: Vec<verx_guest.Package>, others: Vec<verx_guest.Package> }
+
+fn Apart.known(a: Apart) -> verx_guest.Known {
+    let all = a.ours.clone()
+    for o in a.others { all.push(o.clone()) }
+    verx_guest.Known { packages: all }
+}
+
+/// Nothing if it is a member.
+fn apart_of(t: verx_toolchain.Target, home: str, shown: str) -> Option<Apart> needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
+    if t.family() is .MacOs | .Ios { return .None }
     let text = std.sys.Fs.read_text("$home/workspace.blood") catch { _ => fail Failed { text: "$home/workspace.blood cannot be read" } }
     let members = members_of(text)
-    if members.any({ m => is_for(m, shown) }) { return (home, shown) }
+    if members.any({ m => is_for(m, shown) }) { return .None }
     let system = system_of(t)
     let shelves: Vec<Map<str, str>> = []
     let own: Vec<str> = []
@@ -105,7 +113,6 @@ fn home_of(p: Project, t: verx_toolchain.Target, start: str) -> (str, str) needs
     // What Java calls is there also when the program does not name it.
     if system == "android" { for f in frameworks { for name in ["android", "jni"] { let at = "${f}bindings/android/$name"; if there("$home/$at/package.blood") { first.push(at) } } } }
     let (ours, asked) = led_to(home, first, shelves)?
-    let folder = "${whole(p.folder)?}/.verx/$system"
     let blood = verx_toolchain.find_blood() catch { e => fail trouble(e) }
     let others: Vec<verx_guest.Package> = []
     if !asked.is_empty() {
@@ -113,10 +120,16 @@ fn home_of(p: Project, t: verx_toolchain.Target, start: str) -> (str, str) needs
         for (name, said) in known.strange { fail Failed { text: "Blood does not know the package $name", hint: said.clone() } }
         others = known.packages.clone()
     }
-    let all = ours.clone()
-    for o in others { all.push(o.clone()) }
-    let list: Vec<(str, str)> = [(k.folder.clone(), k.shown.clone()) for k in ours]
+    .Some(Apart { ours, others })
+}
+
+/// The workspace that this entry is built in: its own, if it is a member of that, and else a copy for it alone, made here.
+fn home_of(p: Project, t: verx_toolchain.Target, start: str) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
+    let (home, shown) = workspace_of(start)?
+    let a = apart_of(t, home, shown)? ?? return (home, shown)
+    let folder = "${whole(p.folder)?}/.verx/${system_of(t)}"
+    let list: Vec<(str, str)> = [(k.folder.clone(), k.shown.clone()) for k in a.ours]
     lay_near(home, folder, whole(p.folder)?, list, .None)?
-    write_near(home, folder, ours, others, verx_guest.Known { packages: all })?
+    write_near(home, folder, a.ours, a.others, a.known())?
     (folder, shown)
 }
