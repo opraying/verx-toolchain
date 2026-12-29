@@ -47,7 +47,7 @@ jobs:
         run: |
           $version = (Select-String -Path workspace.blood -Pattern '^    toolchain: "(.*)"$').Matches[0].Groups[1].Value
           $script = Join-Path $env:RUNNER_TEMP "blood.ps1"
-          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1" -OutFile $script
+          Invoke-WebRequest -MaximumRetryCount 4 -RetryIntervalSec 5 "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1" -OutFile $script
           & $script -Version $version -NoPathUpdate
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
           "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH

@@ -6,6 +6,14 @@
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
+# A server that is busy for a moment is asked again; Windows' own PowerShell has no word for that.
+function Get-Again($from, $OutFile) {
+    for ($i = 1; ; $i++) {
+        try { Invoke-WebRequest -UseBasicParsing $from -OutFile $OutFile; return } catch { if ($i -ge 4) { throw } }
+        Start-Sleep ($i * 3)
+    }
+}
+
 function Install-Verx {
     $repo = "opraying/verx-toolchain"
     $blood = "0.0.25"
@@ -18,7 +26,7 @@ function Install-Verx {
     function Fetch($name, $to) {
         if ($env:VERX_FROM) { Copy-Item -LiteralPath (Join-Path $env:VERX_FROM $name) $to; return }
         $base = if ($env:VERX_VERSION) { "https://github.com/$repo/releases/download/v$($env:VERX_VERSION.TrimStart('v'))" } else { "https://github.com/$repo/releases/latest/download" }
-        Invoke-WebRequest -UseBasicParsing "$base/$name" -OutFile $to
+        Get-Again "$base/$name" -OutFile $to
     }
     if (-not [Environment]::Is64BitOperatingSystem) { throw "verx needs a Windows with 64 bits" }
     $place = if ($env:VERX_HOME) { $env:VERX_HOME } else { Join-Path $env:LOCALAPPDATA "Programs\verx" }
@@ -45,7 +53,7 @@ function Install-Verx {
 
         if (-not (Get-Command blood -ErrorAction SilentlyContinue) -and -not (Test-Path "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe")) {
             if (Agreed "verx compiles with Blood, which is not here. Install Blood $blood?") {
-                Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/anomalyco/blood/v$blood/tools/install/install.ps1" -OutFile "$work\blood.ps1"
+                Get-Again "https://raw.githubusercontent.com/anomalyco/blood/v$blood/tools/install/install.ps1" -OutFile "$work\blood.ps1"
                 & "$work\blood.ps1" -Version $blood
             } else { Write-Host "Blood is still missing. How to install it: https://github.com/anomalyco/blood#get-started" }
         }
