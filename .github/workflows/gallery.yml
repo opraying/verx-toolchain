@@ -33,3 +33,45 @@ jobs:
       # May read verx, which is private for now.
       CHECKOUT_TOKEN: ${{ inputs.app == 'gallery' && secrets.MBT_WORKSPACE_TOKEN || '' }}
       VERX_DARWIN_SDK_TOKEN: ${{ secrets.MX_DARWIN_SDK_TOKEN }}
+  # That it was packed does not say that it opens.
+  look-windows:
+    needs: gallery
+    if: ${{ !cancelled() && inputs.app == 'gallery' && contains(inputs.targets, 'windows-x64') }}
+    runs-on: windows-2025
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { name: windows-x64, path: app }
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Expand-Archive (Get-ChildItem app -Recurse -Filter *.zip)[0].FullName opened
+          $exe = (Get-ChildItem opened -Recurse -Filter gallery.exe)[0].FullName
+          $p = Start-Process $exe -PassThru -RedirectStandardError said.txt
+          Start-Sleep 20
+          Get-Content said.txt
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $image = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($image).CopyFromScreen(0, 0, 0, 0, $image.Size)
+          $image.Save("$PWD\shot.png")
+          if ($p.HasExited) { throw "it ended with $($p.ExitCode)" }
+          "window: $((Get-Process -Id $p.Id).MainWindowTitle)"
+          "consoles: $((Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='conhost.exe'" | Measure-Object).Count)"
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: look-windows, path: shot.png }
+  look-linux:
+    needs: gallery
+    if: ${{ !cancelled() && inputs.app == 'gallery' && contains(inputs.targets, 'linux-x64') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { name: linux-x64, path: app }
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -qqy xvfb imagemagick dbus-x11 libgtk-4-1 libadwaita-1-0 libwebkitgtk-6.0-4 gstreamer1.0-plugins-base gstreamer1.0-plugins-good >/dev/null
+          mkdir opened && tar -xzf app/linux-x64/*.tar.gz -C opened
+          ldd opened/*/bin/gallery opened/*/lib/* 2>/dev/null | grep "not found" || true
+          GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1280x960x24" dbus-run-session -- sh -c 'opened/*/bin/gallery 2>said.txt & p=$!; sleep 15; import -window root shot.png; cat said.txt; kill $p'
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: look-linux, path: shot.png }

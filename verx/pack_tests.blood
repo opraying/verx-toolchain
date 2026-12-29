@@ -81,3 +81,9 @@ test "the libraries that a program names, and files that are damaged" {
     let whole = elf(b"\0libc.so.6\0", 1)
     for n in 0..whole.len() { let _ = libraries_of(whole[0..n]) }
 }
+
+test "each system has its own place for the program that verx run starts" {
+    assert program_in("/o/a", .WindowsX64, "demo") == "/o/a/demo.exe" && opened_as(.WindowsX64) == "exe"
+    assert program_in("/o/a", .LinuxArm64, "demo") == "/o/a/bin/demo" && opened_as(.LinuxArm64) == "app"
+    assert program_in("/o/a.app", .MacArm64, "demo") == "/o/a.app/Contents/MacOS/demo"
+}

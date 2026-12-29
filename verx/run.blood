@@ -11,7 +11,7 @@ struct RunArgs {
     device: Option<str>
     @cli.Command(help: "Small and fast, instead of quickly built")
     release: bool
-    @cli.Command(help: "Build nothing: open what `verx pack -f app` made, in dist; for Android -f apk")
+    @cli.Command(help: "Build nothing: open what `verx pack -f app` made, in dist; for Android -f apk, for Windows -f exe")
     no_build: bool
     @cli.Command(positional: true, value_name: "WORD", help: "Words for the app, after --")
     words: Vec<str>
@@ -83,19 +83,39 @@ fn opens_here(targets: Vec<verx_toolchain.Target>) -> verx_toolchain.Target need
     fail Failed { text: "verx cannot open an app for ${t.name()} on this machine yet", hint: "verx pack makes it", usage: true }
 }
 
+/// The same for `verx run`, which also opens apps of Linux and Windows where they belong. `verx dev` does not yet.
+fn runs_here(targets: Vec<verx_toolchain.Target>) -> verx_toolchain.Target needs { verx_toolchain.Machine } fails { Failed } {
+    if targets.len() == 1 {
+        let (t, host) = (targets[0], verx_toolchain.Machine.host())
+        let same = match (host.arch, t.arch()) { (.Arm64, .Arm64) | (.X64, .X64) => true, _ => false }
+        if t.family() is .Linux && host.system is .Linux && same { return t }
+        // Windows on ARM runs programs for x64 too.
+        if t.family() is .Windows && host.system is .Windows && (same || host.arch is .Arm64) { return t }
+    }
+    opens_here(targets)?
+}
+
+/// What is packed to be opened: an .app, an .apk, or a folder with the program and all it needs.
+fn opened_as(t: verx_toolchain.Target) -> str { match t.family() { .Android => "apk", .Windows => "exe", _ => "app" } }
+
+/// The program in what was packed.
+fn program_in(app: str, t: verx_toolchain.Target, slug: str) -> str {
+    match t.family() { .Windows => "$app/$slug.exe", .Linux => "$app/bin/$slug", _ => "$app/Contents/MacOS/$slug" }
+}
+
 /// The app to open: made now, or by `verx pack` before.
 fn app_for(m: Manner, p: Project, t: verx_toolchain.Target, o: RunArgs) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
     let folder = whole(p.folder)?
     if o.no_build { return made_before(p, t, beside(folder, "dist"))? }
     let held = Held {}
-    let made = packed(m, p, [t], .Some(if t.family() is .Android { "apk" } else { "app" }), o.release, "$folder/.verx/run", mut held)?
+    let made = packed(m, p, [t], .Some(opened_as(t)), o.release, "$folder/.verx/run", mut held)?
     made[0].1.clone()
 }
 
 fn made_before(p: Project, t: verx_toolchain.Target, out: str) -> str needs { std.sys.Fs } fails { Failed } {
-    let android = t.family() is .Android
-    let app = "$out/${t.name()}/${if android { android_name(p.config, t, "apk") } else { "${p.config.app.name}.app" }}"
-    if !there(app) { fail Failed { text: "there is no $app", hint: "verx pack -f ${if android { "apk" } else { "app" }} -t ${t.name()} makes it", usage: true } }
+    let c = p.config.app
+    let app = "$out/${t.name()}/${match t.family() { .Android => android_name(p.config, t, "apk"), .Linux | .Windows => "${c.slug}-${c.version}-${t.name()}", _ => "${c.name}.app" }}"
+    if !there(app) { fail Failed { text: "there is no $app", hint: "verx pack -f ${opened_as(t)} -t ${t.name()} makes it", usage: true } }
     app
 }
 
@@ -107,11 +127,11 @@ fn run_app(m: Manner, o: RunArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.
     let targets = asked.apps
     if targets.len() == 1 && targets[0] is .IosArm64 { return run_on_phone(m, o)? }
     if targets.len() == 1 && targets[0].family() is .Android { return run_on_android(m, o, targets[0])? }
-    let t = opens_here(targets)?
+    let t = runs_here(targets)?
     let p = Project.open(o.place)?
     let app = app_for(m, p, t, o)?
     if t is .IosSimArm64 { in_simulator(m, p, app, o.device, o.words, .None)?; return 0u8 }
-    let c = std.sys.command("$app/Contents/MacOS/${p.config.app.slug}")
+    let c = std.sys.command(program_in(app, t, p.config.app.slug))
     c.args = [w.clone() for w in o.words]
     c.stdout = .Inherit
     c.stderr = .Inherit

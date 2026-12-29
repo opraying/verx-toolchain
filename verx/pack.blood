@@ -21,7 +21,7 @@ fn wrong(w: bundles.Wrong) -> Failed { Failed { text: w.text.clone() } }
 
 /// What can be made for a system so far.
 fn formats_for(f: verx_toolchain.Family) -> Vec<str> {
-    match f { .MacOs => ["app", "dmg", "pkg"], .Ios => ["app", "ipa"], .Linux => ["tar.gz", "deb", "rpm", "appimage"], .Android => ["apk", "aab"], .Windows => ["exe", "zip", "msix"], .Wasm => [] }
+    match f { .MacOs => ["app", "dmg", "pkg"], .Ios => ["app", "ipa"], .Linux => ["app", "tar.gz", "deb", "rpm", "appimage"], .Android => ["apk", "aab"], .Windows => ["exe", "zip", "msix"], .Wasm => [] }
 }
 
 fn formats_of(c: verx_config.Config, t: verx_toolchain.Target, only: Option<str>) -> Vec<str> fails { Failed } {
@@ -215,6 +215,11 @@ fn pack_linux(p: Project, b: Built, guests: Option<verx_guest.Made>, formats: Ve
                 let path = "$out/${c.app.slug}-${c.app.version}-${b.target.name()}.AppImage"
                 linux_app(p, b, guests)?.carried()?.write_appimage(runtime, path)?
                 made.push(path)
+            } else if f == "app" {
+                // The folder alone, as `verx run` opens it.
+                let stem = "${c.app.slug}-${c.app.version}-${b.target.name()}"
+                linux_app(p, b, guests)?.portable(stem)?.lifted(stem)?.write_to("$out/$stem")?
+                made.push("$out/$stem")
             } else {
                 let stem = "${c.app.slug}-${c.app.version}-${b.target.name()}"
                 let tree = linux_app(p, b, guests)?.portable(stem)?

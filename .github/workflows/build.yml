@@ -88,6 +88,8 @@ jobs:
       - run: verx doctor || true
       - run: verx pack -t "${{ matrix.targets }}" -o "$RUNNER_TEMP/packed" && find "$RUNNER_TEMP/packed" -type f | head -20
         working-directory: trial/ci
+      - run: verx run 2>&1 | tee "$RUNNER_TEMP/said" && grep -q "made by verx" "$RUNNER_TEMP/said"
+        working-directory: trial/ci
       # Windows itself says whether the package is whole, installs it once it is signed, and takes it away again.
       - if: runner.os == 'Windows'
         shell: pwsh
