@@ -18,6 +18,8 @@ pub struct Ask {
     pub alone: bool = false
     /// For Linux: the libraries that the program is linked with, where zig has to make them.
     pub stubs: Vec<Stub> = []
+    /// For Apple's systems: C functions that the bindings name and an older SDK may not have. They are null where the system lacks them.
+    pub late: Vec<str> = []
 }
 
 @derive(Eq, Show)
@@ -115,10 +117,18 @@ fn plan_mac(mut out: Plan, ask: Ask, oldest: str, tools: AppleTools) needs { Mac
         add(mut out.args, ["--release", "--lto", "full", "--emit", "cdylib"])
         if !ask.release { out.notes.push("the library for macos-arm64 is built as a release: only with --lto full does Blood link it with BLOOD_CC") }
     } else { mode(mut out, ask) }
-    if tools is .Folder { sdk, clang } {
-        wrap(mut out, ask.work, [clang.clone(), "-isysroot", sdk.clone(), "-fuse-ld=lld", "-Wl,-adhoc_codesign", "-Wno-unused-command-line-argument"])?
+    match tools {
+        .Folder { sdk, clang } => wrap(mut out, ask.work, [clang.clone(), "-isysroot", sdk.clone(), "-fuse-ld=lld", "-Wl,-adhoc_codesign", "-Wno-unused-command-line-argument"])?
+        .Xcode { .. } => if !ask.late.is_empty() {
+            let words: Vec<str> = [Machine.variable("BLOOD_CC") ?? "/usr/bin/clang", "-Wno-unused-command-line-argument"]
+            words.append_move(move allowed(ask.late))
+            wrap(mut out, ask.work, words)?
+        }
     }
 }
+
+/// Apple's linker wants to see even a weak reference in the SDK, and that of an Xcode older than the bindings lacks some. lld does not mind.
+fn allowed(late: [str]) -> Vec<str> { ["-Wl,-U,_$n" for n in late] }
 
 fn plan_ios(mut out: Plan, ask: Ask, oldest: str, tools: AppleTools) needs { Machine } {
     let phone = ask.target is .IosArm64
@@ -132,6 +142,7 @@ fn plan_ios(mut out: Plan, ask: Ask, oldest: str, tools: AppleTools) needs { Mac
     let (sdk, head): (str, Vec<str>) = match tools {
         .Xcode { sdk } => {
             if phone { tail.push("-Wl,-stack_size,0x800000") }
+            add(mut tail, allowed(ask.late))
             (sdk.clone(), ["xcrun", "-sdk", (if phone { AppleSdk.Phone } else { AppleSdk.Simulator }).word(), "clang", "-target", triple, "-fobjc-arc"])
         }
         .Folder { sdk, clang } => {

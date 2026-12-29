@@ -3,7 +3,7 @@
 namespace verx
 
 /// The same as in `@cli.Command` of `Verx`, which takes no constant.
-pub const VERSION: str = "0.13.0"
+pub const VERSION: str = "0.13.1"
 
 /// Says which verx a framework needs.
 const ABOUT: str = "framework.json"

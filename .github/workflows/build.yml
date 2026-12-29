@@ -75,7 +75,7 @@ jobs:
           - { on: ubuntu-24.04-arm, targets: "linux-arm64" }
           - { on: windows-2025, targets: windows-x64 }
     runs-on: ${{ matrix.on }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run: { shell: bash }
     steps:
@@ -94,6 +94,11 @@ jobs:
       - run: verx run 2>&1 | tee "$RUNNER_TEMP/said" && grep -q "made by verx" "$RUNNER_TEMP/said"
         working-directory: trial/ci
       - run: sh scripts/try_dev.sh verx
+      # The bindings are written with a newer Xcode than most people have, and what is new in it must not be asked of theirs.
+      - if: runner.os == 'macOS'
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | grep -iv beta | sort -V | tail -1)" && xcodebuild -version
+          cd "$RUNNER_TEMP" && verx new hello && cd hello && verx pack -t macos-arm64,ios-sim-arm64
       # Windows itself says whether the package is whole, installs it once it is signed, and takes it away again.
       - if: runner.os == 'Windows'
         shell: pwsh

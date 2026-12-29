@@ -52,6 +52,20 @@ test "from Ubuntu for macOS as it was proven" {
     assert words(planned(ubuntu(.Arm64), Ask { target: .IosArm64, work: "/b", symbols: true })?.args) == "--target ios-arm64 --symbols --release --emit staticlib"
 }
 
+test "Xcode's linker lets pass what its SDK is too old for, and is left alone if there is nothing" {
+    let cases: Vec<(Vec<str>, Target)> = [(["CGNew", "CMNew"], .MacArm64), ([], .MacArm64), (["CGNew"], .IosArm64)]
+    for (late, t) in cases {
+        let p = planned(Drawn {
+        host: Host { system: .MacOs, arch: .Arm64 }, files: [("/X.sdk/SDKSettings.json", "")]
+        programs: [("xcrun --sdk macosx --show-sdk-path", "/X.sdk\n"), ("xcrun --sdk iphoneos --show-sdk-path", "/X.sdk\n")]
+        }, Ask { target: t, late: late.clone(), work: "/w" })?
+        if p.ending is .Some(e) { assert e.tail.contains("-Wl,-U,_CGNew"); continue }
+        assert p.env.any({ s => s.name == "BLOOD_CC" && s.value == "/w/clang" }) == !late.is_empty()
+        if late.is_empty() { continue }
+        assert p.files.any({ f => f.path == "/w/clang" && f.runs && f.text.contains("exec '/usr/bin/clang' ") && f.text.contains("-Wl,-U,_CGNew") && f.text.contains("-Wl,-U,_CMNew") })
+    }
+}
+
 test "from Ubuntu for iOS as it was proven" {
     let p = planned(ubuntu(.Arm64), Ask { target: .IosArm64, work: "/b" })?
     assert words(p.build("blood", "app", "entry.a")) == "blood build app --target ios-arm64 --release --emit staticlib -o entry.a"

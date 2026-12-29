@@ -99,6 +99,22 @@ fn stubs_in(workspace: str) -> Vec<verx_toolchain.Stub> needs { std.sys.Fs } {
     verx_toolchain.stubs_for(texts)
 }
 
+/// The functions in the bindings that a system or an SDK may be too old for, as their generator lists them: `NEWER(name)`.
+fn late_in(workspace: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for m in members_of(std.sys.Fs.read_text("$workspace/workspace.blood") catch { _ => return [] }) {
+        for at in spread(workspace, m) {
+            let text = std.sys.Fs.read_text("$workspace/$at/sdk/newer.c") catch { _ => continue }
+            for line in text.split("\n") {
+                if !line.starts_with("NEWER(") || !line.ends_with(")") { continue }
+                let name = line[6..line.len() - 1].clone()
+                if !out.contains(name) { out.push(name) }
+            }
+        }
+    }
+    out
+}
+
 fn make(m: Manner, p: Project, t: verx_toolchain.Target, release: bool, near: Option<Near> = .None) -> Built needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
     let folder = whole(p.folder)?
     let entry = entry_of(p.config.entry, t)?
@@ -118,7 +134,8 @@ fn make(m: Manner, p: Project, t: verx_toolchain.Target, release: bool, near: Op
         // That of the last build has other names.
         if keeps && there("$out.dSYM") { try { std.sys.Fs.remove_tree("$out.dSYM")? } catch { e => fail unwritten(e) } }
         let stubs: Vec<verx_toolchain.Stub> = if t.family() is .Linux { stubs_in(workspace) } else { [] }
-        let plan = verx_toolchain.plan(verx_toolchain.Ask { stubs, target: t, product: if library { .Library } else { .Program }, release, symbols: keeps, oldest: oldest_of(p.config, t), work: work.clone() })?
+        let late: Vec<str> = if t.family() is .MacOs | .Ios { late_in(workspace) } else { [] }
+        let plan = verx_toolchain.plan(verx_toolchain.Ask { stubs, late, target: t, product: if library { .Library } else { .Program }, release, symbols: keeps, oldest: oldest_of(p.config, t), work: work.clone() })?
         for n in plan.notes { m.step("${t.name()}: $n") }
         plan.prepare()?
         let raw = if plan.ending is .Some(_) { "$work/app.a" } else { out.clone() }
