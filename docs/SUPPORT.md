@@ -35,6 +35,7 @@ An app for Linux with windows needs a Linux at least as new as the one it was bu
 
 | When | What | How |
 | --- | --- | --- |
+| 2026-12-29 | `app.yml` | `trial/ci` packed for linux-x64, linux-arm64, windows-x64 and windows-arm64 in one run on GitHub. macOS on Linux stopped at the token for Apple's SDKs; an app with the framework stopped at the token for the framework, which is private |
 | 2026-12-29 | macos-x64 on macOS | Gallery with `--release`, opened under Rosetta on macOS 27.2: its first page was right on a screenshot. Not on a Mac with Intel |
 | 2026-12-29 | what `verx new` makes | on macOS built for macos-arm64, macos-x64, ios-sim-arm64, android-arm64, windows-x64 and windows-arm64, and only looked at as files; on Linux arm64 as .tar.gz and .AppImage, and its window was right on a screenshot |
 | 2026-12-29 | .pkg | `trial/ci` on GitHub's macos-15: `installer` put it into /Applications, `codesign` accepted it and it ran. A signed one with a certificate of our own: `pkgutil` reads the signature. It has no time stamp of Apple, so notarization may refuse it: not tried |
