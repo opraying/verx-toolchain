@@ -12,7 +12,7 @@ Only what was seen gets into this table, with a line below that says how. The ap
 | android-arm64 | open | open | open | .apk, .aab |
 | linux-x64 | built, without windows | built on x64, without windows | open | .tar.gz, .deb |
 | linux-arm64 | open | built on arm64 | open | .tar.gz, .deb |
-| windows-x64 | open | open | open | .zip |
+| windows-x64 | open | open | built, without windows | .zip |
 | windows-arm64 | open | open | open | .zip |
 | macos-x64 | only servers | only servers | no | |
 | android-x64 | no: Blood has no such target | no | no | |
@@ -40,4 +40,5 @@ An app for Linux with windows needs a Linux at least as new as the one it was bu
 | 2026-12-29 | ios-arm64 on Linux arm64 | the same container. `codesign --verify --strict` accepted it, signed ad hoc; not on a device |
 | 2026-12-29 | linux-arm64 on Linux arm64 | the same container, .tar.gz |
 | 2026-12-29 | linux-x64, linux-arm64 on Linux x64 | `trial/ci`, a program without windows, on GitHub's ubuntu-24.04 |
+| 2026-12-29 | windows-x64 on Windows x64 | `trial/ci` on GitHub's windows-2025, with the Visual Studio that is there |
 | 2026-12-29 | macos-arm64 on macOS | `trial/ci` on GitHub's macos-15; Gallery on macOS 27.2 |
