@@ -38,6 +38,7 @@ Package {
     name: \"$package\"
     version: \"0.1.0\"
     deps: [
+        Dep { name: \"crossing\" }
         Dep { name: \"ui\" }
         Dep { name: \"ui_host\" }
         Dep { name: \"ui_kit\" }
@@ -50,6 +51,8 @@ pub const TITLE: str = $said
 
 pub struct Model { count: i64 = 0 }
 
+// In a browser it comes from outside.
+@derive(crossing.Wire)
 pub enum Msg { More, Less }
 
 pub fn start() -> Model { Model {} }
@@ -138,6 +141,32 @@ layer Phone: ui_uikit.Page needs { ui_uikit.Kit, std.Unsafe, std.sys.Stdio } {
 
 @export(\"app_main\")
 pub fn app_main() -> i32 { provide { std.Unsafe, std.sys.Host, ui_uikit.Kit } { provide { Phone } { ui_uikit.start() } } }
+")
+        ("cmd/web/package.blood", "/// The app in a browser.
+Package {
+    name: \"${package}_web\"
+    version: \"0.1.0\"
+    deps: [
+        Dep { name: \"$package\" }
+        Dep { name: \"guest_side\", allow_ffi: true }
+        Dep { name: \"guest_ui\" }
+    ]
+    ffi: Ffi { symbols: [\"guest_*\"] }
+}
+")
+        ("cmd/web/main.blood", "namespace ${package}_web
+
+/// What it asks of the page around it.
+@export(\"guest_needs\")
+pub fn guest_needs() { provide { guest_side.Host } { guest_side.need([guest_ui.Pages.ops()]) } }
+
+@export(\"guest_call\")
+pub fn guest_call(n: u32) {
+    provide { guest_side.Host } { provide { guest_side.ToHost } { provide { guest_ui.Pages.Far } {
+        let call: guest_ui.Call = guest_side.told(n)
+        guest_side.tell(guest_ui.serve<$package.Model, $package.Msg, (), ()>(move call, { => $package.start() }, { _act => .None }, { _work => .None }))
+    } } }
+}
 ")
         ("cmd/linux/package.blood", "/// The app on Linux, with GTK.
 Package {
@@ -267,7 +296,7 @@ fn new(m: Manner, o: NewArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     else if o.framework_version is .Some(_) { fail Failed { text: "$folder is in a workspace already, which has its framework", hint: "with --framework it gets one of its own", usage: true } }
     let (workspace, at) = workspace_of(folder)?
     let list = "$workspace/workspace.blood"
-    let members = [if at == "." { p.clone() } else { "$at/$p" } for p in ["app", "cmd/macos", "cmd/ios"]]
+    let members = [if at == "." { p.clone() } else { "$at/$p" } for p in ["app", "cmd/macos", "cmd/ios", "cmd/web"]]
     try {
         let text = std.sys.Fs.read_text(list)?
         let more = with_members(text, members) ?? fail Failed { text: "verx does not find the members in $list", hint: "add ${std.text.join(members, " and ")} there first" }

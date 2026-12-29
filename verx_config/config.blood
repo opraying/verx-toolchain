@@ -645,7 +645,7 @@ pub fn Config.variant(move c: Config, name: str) -> Config fails { Wrong } {
 }
 
 /// A file for a new app. `guest` is for one whose screens are in a module. It starts on `systems`, each from its folder in cmd/.
-pub fn fresh(name: str, slug: str, id: str, guest: bool, systems: Vec<str> = ["macos", "ios", "android", "linux", "windows"]) -> str {
+pub fn fresh(name: str, slug: str, id: str, guest: bool, systems: Vec<str> = ["macos", "ios", "android", "linux", "windows", "web"]) -> str {
     let starts: Vec<str> = [",\n    \"$s\": \"cmd/$s\"" for s in systems]
     let package = slug.replace("-", "_")
     let quoted = std.json.encode(name)
