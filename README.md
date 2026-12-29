@@ -6,6 +6,8 @@
 curl -fsSL https://verx.app/install.sh | sh
 ```
 
+On Windows, in PowerShell: `irm https://verx.app/install.ps1 | iex`.
+
 If Blood is not on your machine, the installer offers to install that too. Then:
 
 ```sh
@@ -18,7 +20,10 @@ verx pack -f app
 
 `verx doctor` says what a system still needs before you can build for it, and `verx --help` lists the rest.
 
-It runs on Macs with Apple Silicon and on Linux x86-64.
+It runs on Macs with Apple Silicon, on Linux x86-64 and on Windows x86-64.
+
+- [Building on GitHub](docs/CI.md): one workflow that packs an app for all systems
+- [What can be built where](docs/SUPPORT.md)
 
 ## Working on it
 

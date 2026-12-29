@@ -376,7 +376,12 @@ pub fn find_zig() -> Option<str> needs { Machine } fails { Trouble } {
 
 fn arch_word(a: Arch) -> str { match a { .Arm64 => "aarch64", .X64 => "x86_64" } }
 
-/// The libraries of a Linux: a folder with stubs, then zig, then this machine if it is such a Linux.
+/// Whether an app with windows can be linked with what this Linux has: Debian's place, Fedora's and Arch's.
+fn has_gtk(arch: Arch) -> bool needs { Machine } {
+    ["/usr/lib/${arch_word(arch)}-linux-gnu", "/usr/lib64", "/usr/lib"].any({ dir => is_file("$dir/libgtk-4.so") })
+}
+
+/// The libraries of a Linux: a folder with stubs, then this machine if it is such a Linux with GTK, then zig, then this machine without.
 pub fn find_linux(arch: Arch) -> LinuxTools needs { Machine } fails { Trouble } {
     let host = Machine.host()
     let short = match arch { .Arm64 => "arm64", .X64 => "x64" }
@@ -389,9 +394,12 @@ pub fn find_linux(arch: Arch) -> LinuxTools needs { Machine } fails { Trouble } 
     }
     let kept = host.join(sdk_folder()?, "linux/$short")
     if is_folder(kept) { return .Sysroot { dir: kept, clang: find_clang()? } }
+    let own = host.system is .Linux && host.arch == arch
+    // zig has glibc for every Linux, and no GTK.
+    if own && has_gtk(arch) { return .Own }
     // Windows starts programs only, and what zig does not understand is taken out by a script.
     if !(host.system is .Windows) { if find_zig()? is .Some(zig) { return .Zig { zig, clang: find_clang()? } } }
-    if host.system is .Linux && host.arch == arch { return .Own }
+    if own { return .Own }
     fail Trouble {
         what: "there are no libraries of a Linux for ${arch_word(arch)}: VERX_LINUX_SYSROOT is not set, $kept is not there${if host.system is .Windows { "" } else { ", and zig is not on PATH" }}"
         fix: if host.system is .Windows { "Set VERX_LINUX_SYSROOT to a folder with them, or build in WSL." } else { "Install zig, or set VERX_LINUX_SYSROOT to a folder with them." }

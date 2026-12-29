@@ -12,8 +12,13 @@ if [ "$SYSTEM" = Linux ]; then
   sudo apt-get install -qqy "clang-$LLVM" "lld-$LLVM" "llvm-$LLVM" >/dev/null
   echo "VERX_LLVM_BIN=/usr/lib/llvm-$LLVM/bin" >>"$GITHUB_ENV"
   export VERX_LLVM_BIN="/usr/lib/llvm-$LLVM/bin"
+  own="linux-$(case "$(uname -m)" in x86_64) echo x64 ;; *) echo arm64 ;; esac)"
+  if wants "$own"; then
+    # What the windows of the framework are made with. There is no GTK for another processor than this one.
+    sudo apt-get install -qqy libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev >/dev/null
+  fi
   if wants linux || wants server; then
-    # With it a program runs on systems older than this one, and on the other processor.
+    # With it a program without windows runs on the other processor too, and a server on every Linux.
     case "$(uname -m)" in x86_64) sum=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00 ;; aarch64) sum=ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17 ;; esac
     curl -fsSL --retry 3 -o "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/$ZIG/zig-$(uname -m)-linux-$ZIG.tar.xz"
     echo "$sum  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -

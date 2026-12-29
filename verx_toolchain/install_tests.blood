@@ -189,3 +189,27 @@ test "the runtime of the Windows App SDK is put together from its packages, for 
         assert (try { let _ = install_nugets(made_up("1.8.1"), [.X64], true, .Some("/runtime.nupkg"))?; "" } catch { t => message(t) }).contains("has version 2.0.1")
     } } }
 }
+
+test "the libraries of Visual C++ are found without vcvars64.bat, the newest first" {
+    let all = "C:\\VS\\VC\\Redist\\MSVC"
+    let it = Drawn {
+        host: Host { system: .Windows, arch: .X64 }
+        files: [("$all\\14.29.1\\x64\\Microsoft.VC142.CRT\\vcruntime140.dll", ""), ("$all\\14.44.2\\x64\\Microsoft.VC143.CRT\\vcruntime140.dll", ""), ("$all\\v143\\x64\\Microsoft.VC143.CRT\\vcruntime140.dll", "")]
+        programs: [("C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\vswhere.exe -latest -products * -property installationPath", "C:\\VS\r\n")]
+    }
+    provide { Machine.Drawing(it) } {
+        let found = find_redistributable("VCRUNTIME140.dll", .X64) ?? ""
+        assert found.contains("14.44.2") && found.ends_with("vcruntime140.dll")
+        assert find_redistributable("VCRUNTIME140.dll", .Arm64) is .None
+    }
+    provide { Machine.Drawing(Drawn { host: Host { system: .Linux, arch: .X64 } }) } { assert find_redistributable("VCRUNTIME140.dll", .X64) is .None }
+}
+
+test "a Linux with GTK links with its own libraries, though zig is there" {
+    let files: Vec<(str, str)> = [("/zig/zig", ""), ("/usr/bin/clang", ""), ("/usr/lib/x86_64-linux-gnu/libgtk-4.so", "")]
+    let it = Drawn { host: Host { system: .Linux, arch: .X64 }, variables: [("PATH", "/zig:/usr/bin"), ("HOME", "/home/me")], files, programs: [("/usr/bin/clang --version", "clang version 20.1.2")] }
+    provide { Machine.Drawing(it) } {
+        assert find_linux(.X64)? is .Own
+        assert find_linux(.Arm64)? is .Zig
+    }
+}

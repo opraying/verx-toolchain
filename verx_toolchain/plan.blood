@@ -68,7 +68,7 @@ pub fn plan(ask: Ask) -> Plan needs { Machine } fails { Trouble } {
             plan_ios(mut out, ask, oldest, find_apple(if ask.target is .IosArm64 { .Phone } else { .Simulator })?)
         }
         .Android => {
-            if ask.target is .AndroidX64 { fail Trouble { what: "Blood 0.0.23 has no target android-x64", fix: "Build for android-arm64; the emulator on a Mac with Apple's processor runs it." } }
+            if ask.target is .AndroidX64 { fail Trouble { what: "Blood has no target android-x64", fix: "Build for android-arm64; the emulator on a Mac with Apple's processor runs it." } }
             let ndk = find_ndk()?
             // The NDK for Linux is made of programs for x64, which another processor cannot run.
             let host = Machine.host()

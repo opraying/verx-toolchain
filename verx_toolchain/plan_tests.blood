@@ -104,7 +104,7 @@ test "an old NDK is named and not used" {
     assert refused(it, .AndroidArm64).starts_with("there is no NDK 30 in /sdk/ndk; there is 27.0.1, which is not used|")
     it.variables.push(("ANDROID_NDK_HOME", "/sdk/ndk/27.0.1"))
     assert refused(it, .AndroidArm64).starts_with("ANDROID_NDK_HOME is /sdk/ndk/27.0.1, NDK 27.0.1, and version 30 is needed|")
-    assert refused(it, .AndroidX64).starts_with("Blood 0.0.23 has no target android-x64|")
+    assert refused(it, .AndroidX64).starts_with("Blood has no target android-x64|")
 }
 
 test "of several NDK the newest build of 30 is taken" {

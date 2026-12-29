@@ -152,11 +152,31 @@ fn version_in(dir: str) -> str needs { Machine } fails { Trouble } {
     parts[1].split("<")[0].trim()
 }
 
-/// A library of Visual C++ that apps may bring along, from the build tools of Visual Studio. They say where they are once `vcvars64.bat` ran.
+/// The folders with the libraries of Visual C++, the newest first: the one that `vcvars64.bat` named, or those of the newest Visual Studio.
+fn redistributables() -> Vec<str> needs { Machine } {
+    if Machine.variable("VCToolsRedistDir") is .Some(dir) { return [dir] }
+    let host = Machine.host()
+    if !(host.system is .Windows) { return [] }
+    // Its installer puts this program always there, to be asked where the rest is.
+    let programs = Machine.variable("ProgramFiles(x86)") ?? "C:\\Program Files (x86)"
+    let asked: Vec<str> = [host.join(programs, "Microsoft Visual Studio/Installer/vswhere.exe"), "-latest", "-products", "*", "-property", "installationPath"]
+    let said = Machine.says(asked) ?? ""
+    if said.trim().is_empty() { return [] }
+    let all = host.join(said.trim(), "VC/Redist/MSVC")
+    let versions = [n.clone() for n in Machine.names(all) if n.contains(".")]
+    versions.sort()
+    versions.reverse()
+    [host.join(all, v) for v in versions]
+}
+
+/// A library of Visual C++ that apps may bring along, from the build tools of Visual Studio.
 pub fn find_redistributable(name: str, arch: Arch) -> Option<str> needs { Machine } {
-    let folder = Machine.host().join(Machine.variable("VCToolsRedistDir")?, short_word(arch))
-    for n in Machine.names(folder) {
-        if n.starts_with("Microsoft.VC") && n.ends_with(".CRT") { if below_any_case(Machine.host().join(folder, n), name) is .Some(p) { return .Some(p) } }
+    let host = Machine.host()
+    for version in redistributables() {
+        let folder = host.join(version, short_word(arch))
+        for n in Machine.names(folder) {
+            if n.starts_with("Microsoft.VC") && n.ends_with(".CRT") { if below_any_case(host.join(folder, n), name) is .Some(p) { return .Some(p) } }
+        }
     }
     .None
 }

@@ -1,0 +1,19 @@
+# Builds the app for every system. A tag makes a release of it, and by hand it is only tried.
+# What each line means: https://github.com/opraying/verx-toolchain/blob/main/docs/CI.md
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+jobs:
+  app:
+    uses: opraying/verx-toolchain/.github/workflows/app.yml@v0.13.0
+    permissions:
+      contents: write
+    with:
+      targets: "macos-arm64,ios-arm64"
+      # Each needs an entry in verx.jsonc: linux-x64, linux-arm64, windows-x64, android-arm64.
+      # Android also needs this, once you have read Google's license for its SDK and accept it:
+      # accept-licenses: true
+      publish: true
+    secrets: inherit
