@@ -13,14 +13,14 @@ If Blood is not on your machine, the installer offers to install that too. Then:
 ```sh
 verx new hello          # a repository with a new app and the framework in it
 cd hello
-verx run                # opens it on this Mac
-verx run -t ios-sim-arm64
-verx pack -f app
+verx run                # opens it
+verx dev                # opens it, and again after every change
+verx pack               # makes what you give to others
 ```
 
 `verx doctor` says what a system still needs before you can build for it, and `verx --help` lists the rest.
 
-It runs on Macs with Apple Silicon, on Linux x86-64 and on Windows x86-64.
+It runs on Macs with Apple Silicon, on Linux (x86-64 and arm64) and on Windows x86-64.
 
 - [Building on GitHub](docs/CI.md): one workflow that packs an app for all systems
 - [What can be built where](docs/SUPPORT.md)
