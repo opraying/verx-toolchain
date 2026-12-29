@@ -32,6 +32,9 @@ layer Pretends: std.sys.Process needs { std.sys.Fs } {
     fn exit(_code: u8) {}
 }
 
+/// The disk of these tests is that of a Mac, whatever runs them.
+const A_MAC: Host = Host { system: .MacOs, arch: .Arm64 }
+
 fn vars(token: str) -> std.sys.EnvMap { std.sys.EnvMap.from([("VERX_SDK_DIR", "/kept"), ("VERX_DARWIN_SDK_TOKEN", token.clone()), ("PATH", "/bin")]) ?? std.sys.EnvMap.empty() }
 
 fn sum(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))) }
@@ -80,7 +83,7 @@ fn release(names: [str]) -> str {
 }
 
 test "Apple's SDKs come from a private release, once, with a token that stays out of every message" {
-    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("t0ken")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(this_host()) } {
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("t0ken")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(A_MAC) } {
         let names: Vec<str> = ["MacOSX27.0.sdk.tar.gz", "iPhoneOS27.0.sdk.tar.gz", "iPhoneSimulator27.0.sdk.tar.gz"]
         let sums = ""
         for n in names { http.ClientStubCtrl.on_get("/a/$n", 200, n); sums.push("${sum(n)}  $n\n") }
@@ -102,7 +105,7 @@ test "Apple's SDKs come from a private release, once, with a token that stays ou
 }
 
 test "a release that GitHub does not show is explained, and so are wrong names" {
-    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(this_host()) } {
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(A_MAC) } {
         http.ClientStubCtrl.on_get(TAG, 404, "{}")
         let ask = [("me/sdks", "v1", "GitHub answered 404"), ("me/../sdks", "v1", "\"me/../sdks\" is no repository"), ("me/sdks", "v1?x", "\"v1?x\" is no tag")]
         for a in ask {
@@ -114,7 +117,7 @@ test "a release that GitHub does not show is explained, and so are wrong names" 
 }
 
 test "nothing under a license is installed before it was accepted" {
-    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(this_host()) } {
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(A_MAC) } {
         let w = try { let _ = install_windows([.X64], false)?; "" } catch { t => message(t) }
         assert w.contains("it was not accepted|Read https://go.microsoft.com/")
         let a = try { let _ = install_android(false)?; "" } catch { t => message(t) }
@@ -127,7 +130,7 @@ test "nothing under a license is installed before it was accepted" {
 
 test "xwin is called with words, and its folder counts only when it is whole" {
     assert std.text.join(xwin_command("/bin/xwin", [.X64, .Arm64], "/kept/xwin-cache", "/kept/windows.new"), " ") == "/bin/xwin --accept-license --arch x86_64,aarch64 --cache-dir /kept/xwin-cache splat --output /kept/windows.new"
-    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")) } { provide { Pretends } { provide { Machine.Live(this_host()) } {
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")) } { provide { Pretends } { provide { Machine.Live(A_MAC) } {
         std.sys.Fs.make_dir_all("/bin")?
         std.sys.Fs.write("/bin/${Machine.host().program("xwin")}", std.bytes.of_str(""))?
         assert install_windows([.X64], true)?.path == "/kept/windows"
@@ -138,6 +141,8 @@ test "xwin is called with words, and its folder counts only when it is whole" {
     } } }
 }
 test "a program that asks is told yes, and one that fails is not taken for done" {
+    // Windows has no such shell.
+    if std.os.windows() { return }
     provide { std.sys.Host } {
         answer_yes(["/bin/sh", "-c", "read a; read b; test \"$$a$$b\" = yy"])?
         assert (try answer_yes(["/bin/sh", "-c", "exit 3"])) is .Err
@@ -153,7 +158,7 @@ fn made_up(runtime: str) -> Nugets {
 }
 
 test "a package whose checksum is not the known one leaves nothing behind that is found" {
-    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(this_host()) } {
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(A_MAC) } {
         http.ClientStubCtrl.on_get("/v3-flatcontainer/runtime.id/1.8.1/runtime.id.1.8.1.nupkg", 200, "other")
         assert (try { let _ = install_nugets(made_up("1.8.1"), [.X64], true, .None)?; "" } catch { t => message(t) }).contains("has the SHA-256")
         assert (try find_winappsdk("1.8", .X64)) is .Err
@@ -166,7 +171,7 @@ test "a package whose checksum is not the known one leaves nothing behind that i
 }
 
 test "the runtime of the Windows App SDK is put together from its packages, for each processor" {
-    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(this_host()) } {
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(A_MAC) } {
         for f in [("runtime.id/1.8.1/runtime.id.1.8.1", "1.8.1"), ("foundation.id/1.8.2/foundation.id.1.8.2", "f"), ("webview.id/1.0.3/webview.id.1.0.3", "w")] { http.ClientStubCtrl.on_get("/v3-flatcontainer/${f.0}.nupkg", 200, f.1) }
         let before = try { let _ = find_winappsdk("1.8", .X64)?; "" } catch { t => message(t) }
         assert before.contains("verx sdk install winappsdk --arch x64 --accept-license")

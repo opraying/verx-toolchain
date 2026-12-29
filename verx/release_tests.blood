@@ -10,7 +10,7 @@ layer Modes: std.sys.Fs needs { std.sys.Fs } {
 
 /// The real disk, but this checkout is no repository.
 layer Outside: std.sys.Fs needs { std.sys.Fs } {
-    fn exists(path: str) -> bool fails { std.sys.IoError } { if path.ends_with("/.git") { false } else { std.sys.Fs.exists(path)? } }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { if path.ends_with("/.git") || path.ends_with("\\.git") { false } else { std.sys.Fs.exists(path)? } }
     ..
 }
 fn makes(folder: str, file: str, old: Option<str>) -> str needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {

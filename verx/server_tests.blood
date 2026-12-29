@@ -60,6 +60,8 @@ fn ran(c: verx_config.Config, env: [(str, str)], script: str) -> str needs { std
 }
 
 test "a server that runs has its environment and gives its own code" {
+    // Windows has no such shell.
+    if std.os.windows() { return }
     let c = served("\"secrets\": [\"KEY\"], \"env\": { \"PORT\": \"8080\" }")?
     provide { std.sys.Host } {
         assert ran(c, [("KEY", "k"), ("PATH", "/bin:/usr/bin")], "test \"$$PORT$$KEY\" = 8080k && exit 7") == "7"

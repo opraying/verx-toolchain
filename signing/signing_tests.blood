@@ -284,7 +284,12 @@ test "codesign and lipo make the same files, and codesign takes ours and refuses
         std.sys.Fs.write("$dir/arm", arm())?
         std.sys.Fs.write("$dir/intel", intel())?
         assert told("/usr/bin/lipo", ["-create", "$dir/arm", "$dir/intel", "-output", "$dir/fat"])?.starts_with("ok")
-        assert std.sys.Fs.read("$dir/fat")? == fat
+        // Where it lays the halves depends on its version, so not the files are the same but what it takes out of ours.
+        std.sys.Fs.write("$dir/ours", fat)?
+        for (name, half) in [("arm64", arm()), ("x86_64", intel())] {
+            assert told("/usr/bin/lipo", ["$dir/ours", "-thin", name.clone(), "-output", "$dir/half"])?.starts_with("ok")
+            assert std.sys.Fs.read("$dir/half")? == half
+        }
 
         std.sys.Fs.write("$dir/rights", std.bytes.of_str(RIGHTS))?
         std.sys.Fs.make_dir_all("$dir/theirs")?

@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The tests compare with lipo and codesign byte by byte, and those of older systems write other bytes. What is built runs from macOS 15 on: see install.
+          # The tests compare with codesign byte by byte. What is built runs from macOS 15 on: see install.
           - { host: macos-arm64, runs-on: macos-26 }
           - { host: linux-x64, runs-on: ubuntu-24.04 }
           - { host: windows-x64, runs-on: windows-2025 }
