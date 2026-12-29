@@ -87,7 +87,8 @@ main() {
       esac
       line="export PATH=\"$home/bin:\$HOME/.blood/bin:\$PATH\""
       if [ -f "$rc" ] && grep -qF "$line" "$rc"; then :
-      elif agreed "Put verx on your PATH in $rc?"; then printf '\n# verx\n%s\n' "$line" >>"$rc"
+      # Some keep that file where nobody may write, as Nix does.
+      elif agreed "Put verx on your PATH in $rc?" && (printf '\n# verx\n%s\n' "$line" >>"$rc") 2>/dev/null; then :
       else say "Add this to $rc:"; fi
       say "  $line"
       say "Run that line in this terminal too, or open a new one."
