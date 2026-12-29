@@ -21,9 +21,9 @@ test "an app is looked at with the files that it names" {
         put("/a/cmd/macos/package.blood", "")
         let f = look(Project.open(place("/a"))?)
         let said = f.json(false)
-        // The icon, the package for Linux and who maintains the deb are missing, and nobody says what the camera is for.
-        assert f.count(.Error) == 3 && f.count(.Warn) == 1
-        for s in ["icon.png", "cmd/linux", "linux.maintainer", "camera"] { assert said.contains(s) }
+        // The icon and the package for Linux are missing, and nobody says what the camera is for.
+        assert f.count(.Error) == 2 && f.count(.Warn) == 1
+        for s in ["icon.png", "cmd/linux", "camera"] { assert said.contains(s) }
         assert std.json.Value.parse(said)?.get_view("errors") is .Some(_)
         assert Project.open(place("/a", .Some("beta")))?.config.app.id == "org.example.demo.beta"
         assert why(place("/a", .Some("x"))).contains("there are: beta")

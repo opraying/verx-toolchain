@@ -1,0 +1,173 @@
+/// Microsoft's headers and libraries for a machine that has no Visual Studio. Both come from Microsoft as archives that need no Windows to unpack: the SDK as packages of
+/// nuget.org, the libraries of C and C++ as parts of the installer of Visual Studio. They are put where the program xwin puts them, which is where Blood looks.
+namespace verx_toolchain
+
+const WINDOWS_SDK: str = "10.0.28000"
+const CRT_LICENSE: str = "https://go.microsoft.com/fwlink/?LinkId=2179911"
+
+/// A part of the installer of Visual Studio. Its address has its checksum in it and stays.
+struct Part { name: str, folder: str, sha256: str }
+
+fn Part.remote(p: Part) -> Remote { Remote { url: "https://download.visualstudio.microsoft.com/download/pr/${p.folder}/${p.sha256}/${p.name}.vsix", sha256: p.sha256.clone() } }
+
+struct WindowsParts { headers: Nuget, x64: Nuget, arm64: Nuget, crt_headers: Part, crt_x64: Vec<Part>, crt_arm64: Vec<Part>, redist_x64: Part, redist_arm64: Part }
+
+/// To take newer ones: the index of each package on nuget.org, and the list of parts that https://aka.ms/vs/17/release/channel leads to.
+fn windows_parts() -> WindowsParts {
+    let version = "$WINDOWS_SDK.3231"
+    let crt = "Microsoft.VC.14.44.17.14.CRT"
+    let libraries = "67cf767c-5e71-47c2-a54a-cd5631e28942"
+    WindowsParts {
+        headers: Nuget { id: "microsoft.windows.sdk.cpp", version: version.clone(), sha256: "bd4d044d4ebde9841fcb89572f803ecf617f13740c433a87a5c1bab6e275fece" }
+        x64: Nuget { id: "microsoft.windows.sdk.cpp.x64", version: version.clone(), sha256: "283f33573d4a2208247400dec0a62b287d7f35777b4cd039ac09500ffc12b020" }
+        arm64: Nuget { id: "microsoft.windows.sdk.cpp.arm64", version, sha256: "90e2addb351bdc075567953e025797047782915b3473667b476e71986e089a77" }
+        crt_headers: Part { name: "$crt.Headers.base", folder: "c610cd8c-801b-44b8-a80a-82cc382aeb43", sha256: "852382a9aa73502b7849c1bcadfb603ba7175c4e8b60e6aba03c7de711d4ece5" }
+        // What a program for the desktop needs is in both: the first has the library that becomes part of a program, the second msvcrt.lib.
+        crt_x64: [
+            Part { name: "$crt.x64.Desktop.base", folder: libraries.clone(), sha256: "f01f701a7bcd9587a340898c851424f6a52bb913a70c185ff0d5bf0288c5831a" }
+            Part { name: "$crt.x64.Store.base", folder: libraries.clone(), sha256: "9135b03c0df53c7a0aa9bef7230a1c2ff4263a0ee7baa7e419d034f484f6bb56" }
+        ]
+        crt_arm64: [
+            Part { name: "$crt.ARM64.Desktop.base", folder: libraries.clone(), sha256: "ba1aeca6d6470d2b3b318ec7bffb3e61f9a736cfb76d8a7d18e004a8e7c26651" }
+            Part { name: "$crt.ARM64.Store.base", folder: libraries, sha256: "57ece91747be72fdd9ed0c39b83225011c8afba6b6f616a23ace54d0522f79e9" }
+        ]
+        redist_x64: Part { name: "$crt.Redist.X64.base", folder: "45d3b8dd-bced-4b37-9974-142f748d710c", sha256: "4aaf54db0bfc9435f7c3660e1a00237a4b556042bfeea64bde44c2e0194e6ee5" }
+        redist_arm64: Part { name: "$crt.Redist.ARM64.base", folder: "45d3b8dd-bced-4b37-9974-142f748d710c", sha256: "fc8f37250188509818258582758a3b704810c77b6d25845486d583ea99d9aa1f" }
+    }
+}
+
+pub fn install_windows(archs: Vec<Arch>, accepted: bool) -> Installed needs { Machine, http.Client, std.sys.Fs, std.sys.Process } fails { Trouble } { install_parts(windows_parts(), archs, accepted)? }
+
+fn install_parts(from: WindowsParts, asked: Vec<Arch>, accepted: bool) -> Installed needs { Machine, http.Client, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let host = Machine.host()
+    if !accepted { fail Trouble { what: "Microsoft's headers and libraries are under Microsoft's licenses, and they were not accepted", fix: "Read $WINDOWS_LICENSE and $CRT_LICENSE and, if you accept them, run it again with --accept-license." } }
+    if asked.is_empty() { fail Trouble { what: "no processor was named for the Windows SDK", fix: "Name x64, arm64 or both." } }
+    let folder = sdk_folder()?
+    let to = host.join(folder, "windows")
+    let version = from.headers.version.clone()
+    if lacks_windows(to, asked) is .None { return Installed { path: to, version: (Machine.text(host.join(to, ".sdk-stamp")) ?? "").trim(), already: true } }
+    // What is there for the other processor stays.
+    let archs = [a for a in [Arch.X64, Arch.Arm64] if asked.any({ b => same_arch(a, b) }) || lacks_windows(to, [a]) is .None]
+    let lock = alone(folder)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let parts = host.join(folder, "windows.parts")
+    let made = "$to.new"
+    fresh(parts)?
+    fresh(made)?
+    let sdk = fetched(from.headers, folder, parts)?
+    let include = needed_of(sdk, "c/Include/$WINDOWS_SDK.0")?
+    for name in ["shared", "ucrt", "um", "winrt"] { moved(needed_of(include, name)?, host.join(made, "sdk/include/$name"))? }
+    moved(needed_of(tools_in(part(from.crt_headers, folder, parts)?)?, "include")?, host.join(made, "crt/include"))?
+    for a in archs {
+        let (short, word) = (short_word(a), windows_word(a))
+        let libraries = fetched(match a { .X64 => from.x64.clone(), .Arm64 => from.arm64.clone() }, folder, parts)?
+        for name in ["ucrt", "um"] { moved(needed_of(libraries, "c/$name/$short")?, host.join(made, "sdk/lib/$name/$word"))? }
+        let into = host.join(made, "crt/lib/$word")
+        for it in match a { .X64 => from.crt_x64.clone(), .Arm64 => from.crt_arm64.clone() } {
+            let lib = needed_of(tools_in(part(it, folder, parts)?)?, "lib/$short")?
+            for name in Machine.names(lib) { if name.lower().ends_with(".lib") && !is_file(host.join(into, name)) { moved(host.join(lib, name), host.join(into, name))? } }
+        }
+        // Those that an app may bring along.
+        let redist = needed_of(part(match a { .X64 => from.redist_x64.clone(), .Arm64 => from.redist_arm64.clone() }, folder, parts)?, "Contents/VC/Redist/MSVC")?
+        let versions = [n.clone() for n in Machine.names(redist) if below_any_case(host.join(redist, n), short) is .Some(_)]
+        if versions.is_empty() { fail Trouble { what: "$redist has nothing for $short", fix: "Write to those who make verx: it takes the wrong packages." } }
+        moved(needed_of(host.join(redist, versions[0]), short)?, host.join(made, "redist/$short"))?
+    }
+    try {
+        // Windows and macOS find a file however its name is written.
+        if host.system is .Linux { find_as_written(made, archs)? }
+        std.sys.Fs.write(host.join(made, ".sdk-stamp"), std.bytes.of_str(version))?
+    } catch { e => fail unwritable(e) }
+    if lacks_windows(made, archs) is .Some(f) { fail Trouble { what: "Microsoft's packages were unpacked, and there is no $f in $made", fix: "Write to those who make verx: it takes the wrong packages." } }
+    put(made, to)?
+    std.sys.Fs.remove_tree(parts) catch { e => fail unwritable(e) }
+    Installed { path: to, version }
+}
+
+fn same_arch(a: Arch, b: Arch) -> bool { short_word(a) == short_word(b) }
+
+fn part(it: Part, folder: str, parts: str) -> str needs { Machine, http.Client, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let host = Machine.host()
+    // It is a zip, and unzip is asked by the end of the name.
+    let archive = host.join(folder, "downloads/${it.name}.zip")
+    fetch(it.remote(), archive)?
+    let dir = unpacked(archive, host.join(parts, it.name))?
+    std.sys.Fs.remove(archive) catch { e => fail unwritable(e) }
+    dir
+}
+
+/// The folder of the one version of the compiler that a part of Visual Studio is for.
+fn tools_in(dir: str) -> str needs { Machine } fails { Trouble } {
+    let all = needed_of(dir, "Contents/VC/Tools/MSVC")?
+    let names = Machine.names(all)
+    if names.len() != 1 { fail Trouble { what: "$all has not one folder", fix: "Write to those who make verx: it takes the wrong packages." } }
+    Machine.host().join(all, names[0])
+}
+
+fn needed_of(dir: str, rest: str) -> str needs { Machine } fails { Trouble } { below_any_case(dir, rest) ?? (fail Trouble { what: "Microsoft's package in $dir has no $rest", fix: "Write to those who make verx: it takes the wrong packages." }) }
+
+fn moved(from: str, to: str) needs { std.sys.Fs } fails { Trouble } {
+    try {
+        std.sys.Fs.make_dir_all(above(to))?
+        std.sys.Fs.rename(from, to)?
+    } catch { e => fail unwritable(e) }
+}
+
+/// Linux takes large and small letters for different ones, and Microsoft writes the same name in several ways: a file there gets its name in small letters, and in each way in which
+/// a header asks for it.
+fn find_as_written(made: str, archs: Vec<Arch>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folders = ["crt/include", "sdk/include/ucrt", "sdk/include/um", "sdk/include/shared", "sdk/include/winrt"]
+    let files: Vec<str> = []
+    for f in folders { in_small("$made/$f", "", mut files, f)? }
+    let there: Map<str, bool> = Map.new()
+    for f in files { there.insert(f.clone(), true) }
+    let asked: Map<str, bool> = Map.new()
+    for f in files {
+        for name in included_in(std.text.from_utf8_lossy(std.sys.Fs.read("$made/$f")?)) { if name != name.lower() { asked.insert(name.clone(), true) } }
+    }
+    for (name, _) in asked.entries() {
+        for f in folders {
+            let small = "$f/${name.lower()}"
+            if !there.contains(small) || std.sys.Fs.exists("$made/$f/$name")? { continue }
+            std.sys.Fs.make_dir_all(above("$made/$f/$name"))?
+            let _ = std.sys.Fs.copy_file("$made/$small", "$made/$f/$name")?
+        }
+    }
+    for a in archs {
+        let none: Vec<str> = []
+        for f in ["crt/lib", "sdk/lib/ucrt", "sdk/lib/um"] { in_small("$made/$f/${windows_word(a)}", "", mut none, "")? }
+        // What a compiler writes into a program asks for these.
+        for name in ["libcmt", "msvcrt", "oldnames"] {
+            let at = "$made/crt/lib/${windows_word(a)}"
+            if std.sys.Fs.exists("$at/$name.lib")? { let _ = std.sys.Fs.copy_file("$at/$name.lib", "$at/${name.upper()}.lib")? }
+        }
+    }
+}
+
+/// Renames all below a folder, and says what is there now.
+fn in_small(home: str, below: str, mut files: Vec<str>, shown: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = if below.is_empty() { home.clone() } else { "$home/$below" }
+    for e in std.sys.Fs.list(dir)? {
+        let small = e.name.lower()
+        if small != e.name { std.sys.Fs.rename("$dir/${e.name}", "$dir/$small")? }
+        let at = if below.is_empty() { small } else { "$below/$small" }
+        if e.kind is .Dir { in_small(home, at, mut files, shown)? } else { files.push("$shown/$at") }
+    }
+}
+
+/// The names behind #include, with / between folders.
+fn included_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let t = line.trim()
+        if !t.starts_with("#") { continue }
+        let rest = t[1..t.len()].trim()
+        if !rest.starts_with("include") { continue }
+        let name = rest[7..rest.len()].trim()
+        let end = if name.starts_with("<") { ">" } else if name.starts_with("\"") { "\"" } else { continue }
+        let inner = name[1..name.len()].clone()
+        let words = inner.split(end)
+        if words.len() > 1 { out.push(std.text.replace(words[0], "\\", "/")) }
+    }
+    out
+}

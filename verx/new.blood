@@ -31,7 +31,7 @@ fn package_name(name: str) -> Option<str> {
 fn new_files(name: str, package: str, id: str) -> Vec<(str, str)> {
     let said = std.json.encode(name)
     [
-        ("verx.jsonc", verx_config.fresh(name, package.replace("_", "-"), id, false, ["macos", "ios"]))
+        ("verx.jsonc", verx_config.fresh(name, package.replace("_", "-"), id, false))
         (".gitignore", ".verx/\ndist/\n")
         ("app/package.blood", "/// What the app shows and does, the same on every system.
 Package {
@@ -138,6 +138,86 @@ layer Phone: ui_uikit.Page needs { ui_uikit.Kit, std.Unsafe, std.sys.Stdio } {
 
 @export(\"app_main\")
 pub fn app_main() -> i32 { provide { std.Unsafe, std.sys.Host, ui_uikit.Kit } { provide { Phone } { ui_uikit.start() } } }
+")
+        ("cmd/linux/package.blood", "/// The app on Linux, with GTK.
+Package {
+    name: \"${package}_linux\"
+    version: \"0.1.0\"
+    entry: \"${package}_linux.main\"
+    deps: [
+        Dep { name: \"$package\" }
+        Dep { name: \"ui\" }
+        Dep { name: \"ui_gtk\", allow_ffi: true }
+        Dep { name: \"ui_host\" }
+    ]
+    caps: [Stdio]
+    ffi: Ffi { symbols: [] }
+}
+")
+        ("cmd/linux/main.blood", "namespace ${package}_linux
+
+pub fn main() {
+    provide { std.Unsafe, std.sys.Host, ui_gtk.Kit } {
+        provide { ui_gtk.NoPages, ui_gtk.GTK } {
+            let app = ui.window($package.start(), 480.0, 360.0, 1.0)
+            ui_gtk.run(mut app, ui_host.Shell { title: $package.TITLE, id: ${quoted(id)}, least_width: 320.0, least_height: 240.0 }) { _ => .None }
+        }
+    }
+}
+")
+        ("cmd/windows/package.blood", "/// The app on Windows, with WinUI.
+Package {
+    name: \"${package}_windows\"
+    version: \"0.1.0\"
+    entry: \"${package}_windows.main\"
+    deps: [
+        Dep { name: \"$package\" }
+        Dep { name: \"ui\" }
+        Dep { name: \"ui_host\" }
+        Dep { name: \"ui_winui\", allow_ffi: true }
+    ]
+    caps: [Stdio]
+    ffi: Ffi { symbols: [] }
+}
+")
+        ("cmd/windows/main.blood", "namespace ${package}_windows
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { ui_winui.Kit } { provide { ui_winui.WinUi3, std.sys.Host } {
+        let app = ui.window($package.start(), 480.0, 360.0, 1.0)
+        let shell = ui_host.Shell { title: $package.TITLE, id: ${quoted(id)}, least_width: 320.0, least_height: 240.0 }
+        try { ui_winui.run(mut app, shell) { _ => .None }?; 0 } catch { e => { std.sys.Stdio.eprintln(e.message()); 1 } }
+    } } }
+}
+")
+        ("cmd/android/package.blood", "/// The app on Android.
+Package {
+    name: \"${package}_android\"
+    version: \"0.1.0\"
+    deps: [
+        Dep { name: \"$package\" }
+        Dep { name: \"jni\", allow_ffi: true }
+        Dep { name: \"ui\" }
+        Dep { name: \"ui_android\", allow_ffi: true }
+    ]
+    caps: [Stdio]
+    ffi: Ffi { symbols: [\"app_main\"] }
+}
+")
+        ("cmd/android/main.blood", "namespace ${package}_android
+
+@export(\"app_main\")
+pub fn app_main() -> i32 {
+    provide { std.sys.Host, ui_android.Kit } {
+        try {
+            provide { ui_android.Android } {
+                let app = ui.window($package.start(), 0.0, 0.0, 1.0)
+                ui_android.run(mut app) { _ => .None }?
+            }
+            0
+        } catch { jni.Thrown { what } => { std.sys.Stdio.eprintln(\"$package: $$what\"); 1 } }
+    }
+}
 ")
     ]
 }

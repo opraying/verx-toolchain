@@ -13,48 +13,13 @@ const ANDROID_LICENSE: str = "https://developer.android.com/studio/terms"
 
 // Windows.
 
-/// Fetches Microsoft's headers and libraries with the program xwin, which must be installed. To do in Blood what it does takes
-/// the databases of MSI and the archives of CAB.
-pub fn install_windows(archs: Vec<Arch>, accepted: bool) -> Installed needs { Machine, std.sys.Fs, std.sys.Process } fails { Trouble } {
-    let host = Machine.host()
-    if !accepted { fail Trouble { what: "Microsoft's headers and libraries are under Microsoft's license, and it was not accepted", fix: "Read $WINDOWS_LICENSE and, if you accept it, run it again with --accept-license." } }
-    if archs.is_empty() { fail Trouble { what: "no processor was named for the Windows SDK", fix: "Name x64, arm64 or both." } }
-    let folder = sdk_folder()?
-    let to = host.join(folder, "windows")
-    if lacks_windows(to, archs) is .None { return Installed { path: to, version: "", already: true } }
-    let xwin = find_xwin()?
-    let lock = alone(folder)?
-    defer std.sys.Fs.Lock.release(move lock)
-    let made = "$to.new"
-    fresh(made)?
-    // Its downloads stay beside it, so that a second try does not fetch them again.
-    let _ = run(command_of(xwin_command(xwin, archs, host.join(folder, "xwin-cache"), made)))?
-    if lacks_windows(made, archs) is .Some(f) { fail Trouble { what: "xwin ended well, and there is no $f in $made", fix: "Take a newer xwin; it also has to write the names in small letters." } }
-    put(made, to)?
-    Installed { path: to, version: (Machine.says([xwin, "--version"]) ?? "").trim() }
-}
-
 fn lacks_windows(dir: str, archs: Vec<Arch>) -> Option<str> needs { Machine } {
-    for a in archs { for f in xwin_files(a) { if !is_file(Machine.host().join(dir, f)) { return .Some(f.clone()) } } }
-    .None
-}
-
-fn xwin_command(xwin: str, archs: Vec<Arch>, cache: str, to: str) -> Vec<str> {
-    [xwin.clone(), "--accept-license", "--arch", std.text.join([windows_word(a) for a in archs], ","), "--cache-dir", cache.clone(), "splat", "--output", to.clone()]
-}
-
-fn find_xwin() -> str needs { Machine } fails { Trouble } {
     let host = Machine.host()
-    if first_variable(["VERX_XWIN", "XWIN_BIN"]) is .Some(named) {
-        let (variable, path) = named
-        if is_file(path) { return path }
-        fail Trouble { what: "$variable is $path, and there is no such file", fix: "Correct $variable or unset it." }
+    for a in archs {
+        for f in xwin_files(a) { if !is_file(host.join(dir, f)) { return .Some(f.clone()) } }
+        if !is_folder(host.join(dir, "redist/${short_word(a)}")) { return .Some("redist/${short_word(a)}") }
     }
-    for dir in on_path() {
-        let path = host.join(dir, host.program("xwin"))
-        if is_file(path) { return path }
-    }
-    fail Trouble { what: "the program xwin is not on PATH; it fetches and unpacks Microsoft's libraries", fix: "Install it with cargo install xwin or from https://github.com/Jake-Shadle/xwin/releases, or name it with VERX_XWIN." }
+    .None
 }
 
 // Android.

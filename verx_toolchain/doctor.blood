@@ -48,7 +48,7 @@ pub struct Sdk { pub id: str, pub target: str, pub installed: bool, pub path: st
 pub struct SdkList { pub ok: bool, pub count: u64, pub installed: u64, pub sdks: Vec<Sdk> }
 
 enum Look {
-    Blood, Clang, WasmLinker, Llvm { name: str }, Apple { sdk: AppleSdk }, Libtool, Ndk, BuildTools, Platform, Adb, Java, Zig, Linux { arch: Arch }, Windows { arch: Arch }, WinAppSdk { arch: Arch }, Xwin, AppImage { arch: Arch }
+    Blood, Clang, WasmLinker, Llvm { name: str }, Apple { sdk: AppleSdk }, Libtool, Ndk, BuildTools, Platform, Adb, Java, Zig, Linux { arch: Arch }, Windows { arch: Arch }, WinAppSdk { arch: Arch }, AppImage { arch: Arch }
 }
 
 struct Item { id: str, category: str, target: str, look: Look, state: State = .Missing }
@@ -91,7 +91,6 @@ fn items(host: Host) -> Vec<Item> {
         Item { id: "winappsdk-arm64", category: "windows", target: "windows-arm64", look: .WinAppSdk { arch: .Arm64 }, state: .Warn }
     ]
     out.append_move(move more)
-    if !(host.system is .Windows) { out.push(Item { id: "windows-xwin", category: "windows", target: "windows", look: .Xwin, state: .Warn }) }
     out
 }
 
@@ -123,12 +122,11 @@ fn look(it: Look) -> Seen needs { Machine } fails { Trouble } {
             .Own => Seen { path: "/", detail: "this machine's own libraries" }
         }
         .Windows { arch } => match find_windows(arch)? {
-            .Xwin { dir, .. } => Seen { path: dir, detail: "from xwin" }
+            .Xwin { dir, .. } => Seen { path: dir, detail: "Microsoft's libraries" }
             .Installed { clang } => Seen { path: clang, detail: "clang finds Visual Studio's build tools when it links; whether they are there was not looked at" }
         }
         .WinAppSdk { arch } => { let p = find_winappsdk(WINAPPSDK, arch)?; let v = winappsdk_version(p); Seen { path: p, version: v } }
         .AppImage { arch } => Seen { path: find_appimage_runtime(arch)?, version: APPIMAGE }
-        .Xwin => { let p = find_xwin()?; let v = version_line(p); Seen { path: p, version: v } }
     }
 }
 

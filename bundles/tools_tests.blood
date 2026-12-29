@@ -95,12 +95,12 @@ test "a file system in an AppImage has what the tree has" {
         let t = large(dir)?
         for i in 0..700u64 { t.text("many/file $i", "$i")? }
         t.link("AppRun", "bin/run")?
-        t.write_to("$dir/disk")?
         t.write_appimage(std.bytes.of_str("front"), "$dir/a.AppImage")?
         let made = std.sys.Fs.read("$dir/a.AppImage")?
         assert made.len() % 4096 == 5 && std.text.from_utf8_lossy(made[0..9]) == "fronthsqs"
-        // Only where the tools are.
-        if shell("command -v unsquashfs || true", dir).is_empty() { return }
+        // Only where the tools are. Windows has no links to compare with.
+        if std.os.windows() || shell("command -v unsquashfs || true", dir).is_empty() { return }
+        t.write_to("$dir/disk")?
         assert shell("cd \"$$1\"; unsquashfs -q -n -o 5 -d out a.AppImage >/dev/null; diff -r disk out && echo same; readlink out/AppRun", dir) == "same\nbin/run\n"
     } }
 }
@@ -128,7 +128,8 @@ test "rpm reads its packages" {
         small()?.write_rpm(Rpm { package: "demo", version: "1.2.0-beta", arch: "x86_64", maintainer: "Jo <jo@example.org>", depends: ["libgtk-4.so.1"], description: "A demo.\nMore of it." }, "$dir/a.rpm")?
         let made = std.sys.Fs.read("$dir/a.rpm")?
         assert made[0] == 0xED && made[96] == 0x8E
-        if shell("command -v rpm || true", dir).is_empty() { return }
+        // The one that Git brings to Windows does not find a file by its path there.
+        if std.os.windows() || shell("command -v rpm || true", dir).is_empty() { return }
         assert shell("rpm -K \"$$1/a.rpm\"", dir).contains("digests OK")
         assert shell("rpm -qp --queryformat '%{NAME} %{VERSION} %{ARCH}' \"$$1/a.rpm\"", dir) == "demo 1.2.0~beta x86_64"
         assert shell("rpm -qp --requires \"$$1/a.rpm\"", dir).contains("libgtk-4.so.1()(64bit)")

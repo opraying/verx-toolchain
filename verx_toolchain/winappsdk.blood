@@ -156,7 +156,8 @@ fn version_in(dir: str) -> str needs { Machine } fails { Trouble } {
 fn redistributables() -> Vec<str> needs { Machine } {
     if Machine.variable("VCToolsRedistDir") is .Some(dir) { return [dir] }
     let host = Machine.host()
-    if !(host.system is .Windows) { return [] }
+    // Elsewhere they came with `verx sdk install windows`.
+    if !(host.system is .Windows) { return try { [host.join(sdk_folder()?, "windows/redist")] } catch { _ => [] } }
     // Its installer puts this program always there, to be asked where the rest is.
     let programs = Machine.variable("ProgramFiles(x86)") ?? "C:\\Program Files (x86)"
     let asked: Vec<str> = [host.join(programs, "Microsoft Visual Studio/Installer/vswhere.exe"), "-latest", "-products", "*", "-property", "installationPath"]
@@ -169,7 +170,7 @@ fn redistributables() -> Vec<str> needs { Machine } {
     [host.join(all, v) for v in versions]
 }
 
-/// A library of Visual C++ that apps may bring along, from the build tools of Visual Studio.
+/// A library of Visual C++ that apps may bring along.
 pub fn find_redistributable(name: str, arch: Arch) -> Option<str> needs { Machine } {
     let host = Machine.host()
     for version in redistributables() {

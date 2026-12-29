@@ -36,7 +36,7 @@ fn bring_visual_c(program: [u8], t: verx_toolchain.Target, files: bundles.Tree, 
     while !open.is_empty() {
         let name = open.pop() ?? ""
         if !is_visual_c(name) || has(files, name) || has(libraries, name) { continue }
-        let path = verx_toolchain.find_redistributable(name, t.arch()) ?? (fail Failed { text: "the program needs $name, which not every Windows has", hint: "on Windows install the C++ build tools of Visual Studio, and verx takes it from there; elsewhere put it beside verx.jsonc and into \"app.assets\"" })
+        let path = verx_toolchain.find_redistributable(name, t.arch()) ?? (fail Failed { text: "the program needs $name, which not every Windows has", hint: "on Windows install the C++ build tools of Visual Studio, elsewhere run verx sdk install windows, and verx takes it from there; or put it beside verx.jsonc and into \"app.assets\"" })
         open.append_move(libraries_in(read_all(path)?)?)
         libraries.file(name, path, bundles.PROGRAM) catch { e => fail wrong(e) }
     }

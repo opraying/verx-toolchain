@@ -564,11 +564,14 @@ fn android_of(t: Table, app: str) -> Android fails { Wrong } {
 
 fn linux_of(t: Table, app: str) -> Linux fails { Wrong } {
     t.only(["min_glibc", "formats", "categories", "maintainer", "startup_wm_class", "depends"])?
+    let maintainer = t.text("maintainer")?
+    // A .deb has to name somebody. Who has not said a name gets the rest, and only who asks for a .deb hears of it.
+    let usual: Vec<str> = if maintainer.is_empty() { ["tar.gz"] } else { ["tar.gz", "deb"] }
     Linux {
         min_glibc: t.system("min_glibc", "2.28")?
-        formats: t.some("formats", ["tar.gz", "deb", "rpm", "appimage"], ["tar.gz", "deb"])?
+        formats: t.some("formats", ["tar.gz", "deb", "rpm", "appimage"], usual)?
         categories: t.texts("categories", ["Utility"])?
-        maintainer: t.text("maintainer")?
+        maintainer
         startup_wm_class: t.maybe("startup_wm_class")? ?? app.clone()
         depends: t.texts("depends")?
     }
@@ -646,6 +649,7 @@ pub fn fresh(name: str, slug: str, id: str, guest: bool, systems: Vec<str> = ["m
     let package = slug.replace("-", "_")
     let quoted = std.json.encode(name)
     let model = if guest { "guest" } else { "native" }
+    let winui = if systems.contains("windows") { "\n  \"windows\": { \"ui_backend\": \"winui3\" }," } else { "" }
     let modules = if guest { "\n  \"guest\": { \"modules\": { \"$slug.wasm\": \"${package}_guest\" } }," } else { "" }
-    "{\n  \"schema_version\": 1,\n  \"app\": { \"name\": $quoted, \"slug\": \"$slug\", \"id\": \"$id\", \"version\": \"0.1.0\", \"build_number\": 1 },\n  \"entry\": {\n    \"model\": \"$model\"${std.text.join(starts, "")}\n  },$modules\n  \"capabilities\": { \"allow\": [\"network.client\"] }\n}\n"
+    "{\n  \"schema_version\": 1,\n  \"app\": { \"name\": $quoted, \"slug\": \"$slug\", \"id\": \"$id\", \"version\": \"0.1.0\", \"build_number\": 1 },\n  \"entry\": {\n    \"model\": \"$model\"${std.text.join(starts, "")}\n  },$modules$winui\n  \"capabilities\": { \"allow\": [\"network.client\"] }\n}\n"
 }

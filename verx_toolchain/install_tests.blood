@@ -2,7 +2,7 @@ namespace verx_toolchain
 
 const TAG: str = "/repos/me/sdks/releases/tags/v1"
 
-/// Stands in for tar and xwin: writes the SDK that an archive is named after, or what xwin leaves.
+/// Stands in for tar and xwin: writes the SDK that an archive is named after.
 layer Pretends: std.sys.Process needs { std.sys.Fs } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         let to = cmd.args[cmd.args.len() - 1]
@@ -15,9 +15,9 @@ layer Pretends: std.sys.Process needs { std.sys.Fs } {
             }
             return std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
         }
-        let files: Vec<str> = if cmd.program.ends_with("xwin") { xwin_files(.X64) } else if archive.ends_with(".msix") { ["AppxManifest.xml", "microsoft.windowsappruntime.dll", "resources.pri", "Release%211.8", "%2E%2E%2Fout"] } else if archive.contains("/downloads/foundation.id") { ["runtimes/win-x64/native/$BOOTSTRAP", "runtimes/win-arm64/native/$BOOTSTRAP"] } else if archive.contains("/downloads/webview.id") { ["runtimes/win-x64/native_uap/$WEB_PAGES", "runtimes/win-arm64/native_uap/$WEB_PAGES"] } else {
+        let files: Vec<str> = if archive.ends_with(".msix") { ["AppxManifest.xml", "microsoft.windowsappruntime.dll", "resources.pri", "Release%211.8", "%2E%2E%2Fout"] } else if archive.contains("/downloads/foundation.id") { ["runtimes/win-x64/native/$BOOTSTRAP", "runtimes/win-arm64/native/$BOOTSTRAP"] } else if archive.contains("/downloads/webview.id") { ["runtimes/win-x64/native_uap/$WEB_PAGES", "runtimes/win-arm64/native_uap/$WEB_PAGES"] } else {
             let name = std.path.file_name(cmd.args[cmd.args.len() - 3]) ?? ""
-            ["${name.split("2")[0]}27.0.sdk/SDKSettings.json"]
+            if name.starts_with("win.") { in_parts(name) } else { ["${name.split("2")[0]}27.0.sdk/SDKSettings.json"] }
         }
         for f in files {
             std.sys.Fs.make_dir_all(std.path.parent("$to/$f") ?? "/")?
@@ -119,7 +119,7 @@ test "a release that GitHub does not show is explained, and so are wrong names" 
 test "nothing under a license is installed before it was accepted" {
     provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(A_MAC) } {
         let w = try { let _ = install_windows([.X64], false)?; "" } catch { t => message(t) }
-        assert w.contains("it was not accepted|Read https://go.microsoft.com/")
+        assert w.contains("they were not accepted|Read https://go.microsoft.com/")
         let a = try { let _ = install_android(false)?; "" } catch { t => message(t) }
         assert a.contains("they were not accepted|Read https://developer.android.com/")
         let s = try { let _ = install_winappsdk([.X64], false, .None)?; "" } catch { t => message(t) }
@@ -128,18 +128,54 @@ test "nothing under a license is installed before it was accepted" {
     } } }
 }
 
-test "xwin is called with words, and its folder counts only when it is whole" {
-    assert std.text.join(xwin_command("/bin/xwin", [.X64, .Arm64], "/kept/xwin-cache", "/kept/windows.new"), " ") == "/bin/xwin --accept-license --arch x86_64,aarch64 --cache-dir /kept/xwin-cache splat --output /kept/windows.new"
-    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")) } { provide { Pretends } { provide { Machine.Live(A_MAC) } {
-        std.sys.Fs.make_dir_all("/bin")?
-        std.sys.Fs.write("/bin/${Machine.host().program("xwin")}", std.bytes.of_str(""))?
-        assert install_windows([.X64], true)?.path == "/kept/windows"
-        assert install_windows([.X64], true)?.already
-        let why = try { let _ = install_windows([.X64, .Arm64], true)?; "" } catch { t => message(t) }
-        assert why.contains("there is no crt/lib/aarch64/msvcrt.lib")
+/// What a package of Microsoft has, of what is looked for.
+fn in_parts(name: str) -> Vec<str> {
+    let crt = "Contents/VC/Tools/MSVC/14.44.1"
+    if name.starts_with("win.sdk") { return ["c/Include/$WINDOWS_SDK.0/um/Windows.h", "c/Include/$WINDOWS_SDK.0/shared/WinDef.h", "c/Include/$WINDOWS_SDK.0/ucrt/stdio.h", "c/Include/$WINDOWS_SDK.0/winrt/Inspectable.h", "c/bin/x.exe"] }
+    if name.starts_with("win.crt.h") { return ["$crt/include/vcruntime.h"] }
+    let short = if name.contains("arm64") { "arm64" } else { "x64" }
+    if name.starts_with("win.crt.store") { return ["$crt/lib/$short/msvcrt.lib", "$crt/lib/$short/store/x.lib"] }
+    if name.starts_with("win.redist") { return ["Contents/VC/Redist/MSVC/14.44.2/$short/Microsoft.VC143.CRT/vcruntime140.dll", "Contents/VC/Redist/MSVC/v143/x.exe"] }
+    if name.starts_with("win.crt") { return ["$crt/lib/$short/LIBCMT.lib", "$crt/lib/$short/oldnames.lib", "$crt/lib/$short/vcruntime.lib", "$crt/lib/$short/libvcruntime.lib"] }
+    ["c/um/$short/kernel32.Lib", "c/um/$short/AdvAPI32.Lib", "c/ucrt/$short/ucrt.lib", "c/ucrt/$short/libucrt.lib"]
+}
+
+fn made_up_windows() -> WindowsParts {
+    WindowsParts { headers: nuget("win.sdk"), x64: nuget("win.lib.x64"), arm64: nuget("win.lib.arm64"), crt_headers: vs("win.crt.h"), crt_x64: [vs("win.crt.x64"), vs("win.crt.store.x64")], crt_arm64: [vs("win.crt.arm64"), vs("win.crt.store.arm64")], redist_x64: vs("win.redist.x64"), redist_arm64: vs("win.redist.arm64") }
+}
+
+fn nuget(id: str) -> Nuget { Nuget { id: id.clone(), version: "$WINDOWS_SDK.1", sha256: sum("z") } }
+fn vs(name: str) -> Part { Part { name: name.clone(), folder: "f", sha256: sum("z") } }
+
+test "Microsoft's packages become the folder that Blood looks in, and one processor more leaves the first" {
+    // The disk of these tests takes large and small letters for different ones, as Linux does.
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(Host { system: .Linux, arch: .Arm64 }) } {
+        for id in ["win.sdk", "win.lib.x64", "win.lib.arm64"] { http.ClientStubCtrl.on_get("/v3-flatcontainer/$id/$WINDOWS_SDK.1/$id.$WINDOWS_SDK.1.nupkg", 200, "z") }
+        for name in ["win.crt.h", "win.crt.x64", "win.crt.arm64", "win.crt.store.x64", "win.crt.store.arm64", "win.redist.x64", "win.redist.arm64"] { http.ClientStubCtrl.on_get("/download/pr/f/${sum("z")}/$name.vsix", 200, "z") }
+        let _ = install_parts(made_up_windows(), [.X64], true)?
         assert lacks_windows("/kept/windows", [.X64]) is .None
+        assert install_parts(made_up_windows(), [.X64], true)?.already
+        assert std.sys.Fs.exists("/kept/windows/sdk/lib/um/x86_64/advapi32.lib")?
+        assert find_redistributable("VCRUNTIME140.dll", .X64) == .Some("/kept/windows/redist/x64/Microsoft.VC143.CRT/vcruntime140.dll")
+        let _ = install_parts(made_up_windows(), [.Arm64], true)?
+        assert lacks_windows("/kept/windows", [.X64, .Arm64]) is .None
+        assert !std.sys.Fs.exists("/kept/windows.parts")? && !std.sys.Fs.exists("/kept/windows/sdk/bin")?
     } } }
 }
+
+test "on Linux a header is there in every way in which others ask for it" {
+    provide { std.sys.MemFs() } {
+        for d in ["crt/include", "sdk/include/ucrt", "sdk/include/um/GL", "sdk/include/shared", "sdk/include/winrt", "crt/lib/x86_64", "sdk/lib/ucrt/x86_64", "sdk/lib/um/x86_64"] { std.sys.Fs.make_dir_all("/w/$d")? }
+        std.sys.Fs.write("/w/sdk/include/um/Windows.h", std.bytes.of_str("#include <WinDef.h>\r\n# include \"gl\\GLu.h\"\n#include <None.h>\n"))?
+        std.sys.Fs.write("/w/sdk/include/shared/windef.h", std.bytes.of_str("int d;"))?
+        std.sys.Fs.write("/w/sdk/include/um/GL/GLU.h", std.bytes.of_str("int g;"))?
+        std.sys.Fs.write("/w/crt/lib/x86_64/libcmt.lib", std.bytes.of_str("l"))?
+        find_as_written("/w", [.X64])?
+        assert std.sys.Fs.read_text("/w/sdk/include/shared/WinDef.h")? == "int d;" && std.sys.Fs.read_text("/w/sdk/include/um/gl/GLu.h")? == "int g;"
+        assert std.sys.Fs.exists("/w/sdk/include/um/windows.h")? && std.sys.Fs.exists("/w/crt/lib/x86_64/LIBCMT.lib")? && !std.sys.Fs.exists("/w/sdk/include/um/None.h")?
+    }
+}
+
 test "a program that asks is told yes, and one that fails is not taken for done" {
     // Windows has no such shell.
     if std.os.windows() { return }
