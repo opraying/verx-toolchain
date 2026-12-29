@@ -5,6 +5,8 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_call:
+    inputs:
+      without-mac: { type: boolean, default: false, description: "Do not wait for a Mac, of which GitHub often has none" }
 permissions:
   contents: read
 concurrency:
@@ -15,13 +17,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # The tests compare with codesign byte by byte. What is built on macos-26 runs from macOS 15 on: see install.
+        host: ${{ fromJSON(inputs.without-mac == true && '["linux-x64", "linux-arm64", "windows-x64"]' || '["macos-arm64", "linux-x64", "linux-arm64", "windows-x64"]') }}
         include:
-          # The tests compare with codesign byte by byte. What is built runs from macOS 15 on: see install.
-          - { host: macos-arm64, runs-on: macos-26 }
           - { host: linux-x64, runs-on: ubuntu-24.04 }
           - { host: linux-arm64, runs-on: ubuntu-24.04-arm }
           - { host: windows-x64, runs-on: windows-2025 }
-    runs-on: ${{ matrix.runs-on }}
+    runs-on: ${{ matrix.runs-on || 'macos-26' }}
     timeout-minutes: 45
     defaults:
       run: { shell: bash }
@@ -63,6 +65,7 @@ jobs:
   # What was built is installed as somebody new does it, on machines without Blood, and packs a small app.
   install:
     needs: build
+    if: ${{ inputs.without-mac != true }}
     strategy:
       fail-fast: false
       matrix:

@@ -39,3 +39,4 @@ cat "$said"
 kill $dev 2>/dev/null || true
 sleep 3
 verx pack -t linux-x64 -f tar.gz -o "$out/packed"
+if [ -n "${PHONE:-}" ]; then verx pack -t android-arm64 -f apk -o "$out/packed"; fi

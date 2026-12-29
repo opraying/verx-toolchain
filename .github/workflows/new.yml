@@ -4,25 +4,27 @@ on:
   workflow_dispatch:
     inputs:
       ref: { description: "The branch or tag of verx", default: main }
+      mac: { description: "Also on a Mac, for which one may have to wait", type: boolean, default: true }
 permissions:
   contents: read
 jobs:
   build:
     uses: ./.github/workflows/build.yml
     permissions: { contents: write }
+    with: { without-mac: "${{ !inputs.mac }}" }
   day:
     needs: build
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
+        target: ${{ fromJSON(inputs.mac && '["macos-arm64", "linux-x64", "windows-x64"]' || '["linux-x64", "windows-x64"]') }}
         include:
-          - { on: macos-26, target: macos-arm64 }
           - { on: ubuntu-24.04, target: linux-x64 }
           - { on: windows-2025, target: windows-x64 }
     name: ${{ matrix.target }}
-    runs-on: ${{ matrix.on }}
-    timeout-minutes: 45
+    runs-on: ${{ matrix.on || 'macos-26' }}
+    timeout-minutes: 60
     defaults:
       run: { shell: bash }
     steps:
@@ -34,8 +36,8 @@ jobs:
       - uses: ./setup
         with:
           from: ${{ runner.temp }}/verx
-          targets: "${{ matrix.target }},linux-x64"
-          # The owner of this repository has accepted Microsoft's.
+          targets: "${{ matrix.target }},linux-x64,android-arm64"
+          # The owner of this repository has accepted Microsoft's and Google's.
           accept-licenses: true
           winappsdk: true
       - if: runner.os == 'Linux'
@@ -44,7 +46,7 @@ jobs:
       - env: { TOKEN: "${{ secrets.MBT_WORKSPACE_TOKEN }}" }
         run: |
           git config --global http.https://github.com/opraying/verx.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
-      - env: { REF: "${{ inputs.ref }}", GSK_RENDERER: cairo }
+      - env: { REF: "${{ inputs.ref }}", GSK_RENDERER: cairo, PHONE: "1" }
         run: |
           words=(bash scripts/try_new.sh https://github.com/opraying/verx "$REF" "$RUNNER_TEMP/day")
           if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1280x960x24" dbus-run-session -- "${words[@]}"; else "${words[@]}"; fi
@@ -58,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        from: [macos-arm64, linux-x64, windows-x64]
+        from: ${{ fromJSON(inputs.mac && '["macos-arm64", "linux-x64", "windows-x64"]' || '["linux-x64", "windows-x64"]') }}
     name: ${{ matrix.from }} for linux
     runs-on: ubuntu-24.04
     container: debian:12
@@ -72,3 +74,22 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v7
         with: { name: "opened-from-${{ matrix.from }}", path: shot.png }
+  # And the one for Android in an emulator.
+  phone:
+    needs: day
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        from: [linux-x64, windows-x64]
+    name: ${{ matrix.from }} for android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: "day-${{ matrix.from }}", path: day }
+      - run: bash scripts/try_android.sh day/packed/android-arm64/*.apk shot.png
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: "phone-from-${{ matrix.from }}", path: shot.png }
