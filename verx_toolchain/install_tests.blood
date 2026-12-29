@@ -176,6 +176,21 @@ test "on Linux a header is there in every way in which others ask for it" {
     }
 }
 
+test "a program that fails is run again, and not for ever" {
+    // Windows has no such shell.
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let dir = "tmp/again"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        // Each run leaves a line; the third one ends well.
+        let script = "echo x >>\"$$0\"; test $$(wc -l <\"$$0\") -ge 3"
+        assert (try again(["/bin/sh", "-c", script, "$dir/two"], 2)) is .Err
+        assert (try again(["/bin/sh", "-c", script, "$dir/three"], 3)) is .Ok
+    }
+}
+
 fn made_up(runtime: str) -> Nugets {
     Nugets {
         runtime: Nuget { id: "runtime.id", version: "1.8.1", sha256: sum(runtime) }

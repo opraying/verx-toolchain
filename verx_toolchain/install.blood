@@ -54,9 +54,15 @@ pub fn install_android(accepted: bool) -> Installed needs { Machine, http.Client
     // It asks nothing about the licenses: the terms were accepted before.
     let install: Vec<str> = [manager, "--sdk=$to", "sdk", "install", "--no-downgrade"]
     add(mut install, [p.replace(";", "/") for p in android_packages()])
-    let _ = run(command_of(install))?
+    let _ = again(install, 3)?
     if lacks_android(to) is .Some(dir) { fail Trouble { what: "Google's android ended well, and there is no $dir", fix: "Run ${std.text.join(install, " ")} yourself and see what it says." } }
     Installed { path: to, version: NDK_REVISION }
+}
+
+/// Runs a program up to so many times: the NDK has almost a gigabyte, and Google's program gives up when the connection breaks once.
+fn again(argv: Vec<str>, times: u32) -> str needs { std.sys.Process } fails { Trouble } {
+    for _ in 1..times { if try { run(command_of(argv.clone()))? } is .Ok(said) { return said } }
+    run(command_of(argv))?
 }
 
 fn lacks_android(root: str) -> Option<str> needs { Machine } {
