@@ -47,6 +47,8 @@ fn in_repository(path: str) -> bool needs { std.sys.Fs } {
     let at = verx_config.slashed(std.sys.Fs.resolve(path) ?? start)
     loop {
         at = std.path.parent(at) ?? return false
+        // Above the letter of a drive is nothing, and not this folder.
+        if at.is_empty() { return false }
         if there(std.path.join(at, ".git")) { return true }
         if (std.path.parent(at) ?? at.clone()) == at { return false }
     }

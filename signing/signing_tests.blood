@@ -274,6 +274,9 @@ fn told(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { s
     "${if out.status is .Code(0) { "ok" } else { "refused" }} ${out.stdout}${out.stderr}"
 }
 
+/// Whether codesign is of the version whose files ours are the same as, byte by byte. Those before lay a signature out otherwise.
+fn writes_as_we_do() -> bool needs { std.sys.Process } fails { std.sys.IoError } { (std.num.parse_u64(told("/usr/bin/sw_vers", ["-productVersion"])?.replace("ok ", "").split(".")[0]) ?? 0) >= 27 }
+
 test "codesign and lipo make the same files, and codesign takes ours and refuses what we refuse" {
     if !std.os.macos() { return }
     provide { std.sys.Host } {
@@ -295,10 +298,18 @@ test "codesign and lipo make the same files, and codesign takes ours and refuses
         std.sys.Fs.make_dir_all("$dir/theirs")?
         std.sys.Fs.write("$dir/theirs/tool", arm())?
         assert told("/usr/bin/codesign", ["--force", "--sign", "-", "$dir/theirs/tool"])?.starts_with("ok")
-        assert std.sys.Fs.read("$dir/theirs/tool")? == sign_file("tool", arm(), Options {})?
+        let same = writes_as_we_do()?
+        let plain = sign_file("tool", arm(), Options {})?
+        if same { assert std.sys.Fs.read("$dir/theirs/tool")? == plain }
         std.sys.Fs.write("$dir/theirs/tool", fat)?
         assert told("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", "--entitlements", "$dir/rights", "$dir/theirs/tool"])?.starts_with("ok")
-        assert std.sys.Fs.read("$dir/theirs/tool")? == sign_file("tool", fat, Options { hardened: true, rights: [Rights { path: "", xml: std.bytes.of_str(RIGHTS) }] })?
+        let hardened = sign_file("tool", fat, Options { hardened: true, rights: [Rights { path: "", xml: std.bytes.of_str(RIGHTS) }] })?
+        if same { assert std.sys.Fs.read("$dir/theirs/tool")? == hardened }
+        std.sys.Fs.make_dir_all("$dir/own")?
+        for bytes in [plain, hardened] {
+            std.sys.Fs.write("$dir/own/tool", bytes)?
+            assert told("/usr/bin/codesign", ["--verify", "--strict", "$dir/own/tool"])? == "ok "
+        }
 
         for f in mac_app() {
             for app in ["Ours.app", "Theirs.app"] {
@@ -309,7 +320,7 @@ test "codesign and lipo make the same files, and codesign takes ours and refuses
         }
         sign_folder("$dir/Ours.app", Options {})?
         assert told("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", "$dir/Theirs.app"])?.starts_with("ok")
-        assert read_sorted("$dir/Ours.app")? == read_sorted("$dir/Theirs.app")?
+        if same { assert read_sorted("$dir/Ours.app")? == read_sorted("$dir/Theirs.app")? }
         let check: Vec<str> = ["--verify", "--deep", "--strict", "$dir/Ours.app"]
         assert told("/usr/bin/codesign", check)? == "ok "
         std.sys.Fs.write("$dir/Ours.app/Contents/Resources/en.lproj/Main.strings", b"other")?
