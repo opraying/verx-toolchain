@@ -46,26 +46,26 @@ fn for_cloudflare(slug: str) -> [(str, str); 3] {
 
 /// The folder of hosts/web in the framework of this workspace.
 fn web_host(home: str) -> str needs { std.sys.Fs } fails { Failed } {
-    for f in frameworks_of(home) { if there("$home/${f}hosts/web/kit/package.blood") { return "$home/${f}hosts/web" } }
+    for f in frameworks_of(home) {
+        let host = "$home/${f}hosts/web"
+        if !there("$host/kit/package.blood") { continue }
+        // Without them it is from before the page read f/marks.json, and would not open.
+        for (_, file_) in SCRIPTS { if !there("$host/ui/built/$file_") { fail Failed { text: "the framework of this app is too old for verx pack -t web: it has no hosts/web/ui/built/$file_", hint: "take a newer commit of it" } } }
+        return host
+    }
     fail Failed { text: "the framework of this app has nothing for browsers", hint: "a newer one has hosts/web" }
 }
 
-/// One of the scripts. The framework has them finished; bun makes them anew for an app that brings controls of its own, and where the framework has only the sources.
-fn script(name: str, file_: str, host: str, own: str, work: str, marks: [(str, str)]) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
+/// One of the scripts. The framework has them finished; bun makes them anew for an app that brings controls of its own.
+fn script(name: str, file_: str, host: str, own: str, work: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
     let built = "$host/ui/built/$file_"
-    let brings = name != "work" && there(own)
     try {
-        if !brings && there(built) { return std.sys.Fs.read(built)? }
-        let bun = verx_toolchain.find_js("bun") catch { t => fail Failed { text: if brings { "$own is made into the page with bun, which is not here" } else { "the framework has no $built, and without bun it cannot be made" }, hint: t.fix } }
-        let start = "$host/ui/src/$name.ts"
-        if brings {
-            let both = "$work/$name.own.ts"
-            std.sys.Fs.write_atomic(both, "import ${quoted(own)}\nimport ${quoted(start)}\n")?
-            start = both
-        }
+        if name == "work" || !there(own) { return std.sys.Fs.read(built)? }
+        let bun = verx_toolchain.find_js("bun") catch { t => fail Failed { text: "$own is made into the page with bun, which is not here", hint: t.fix } }
+        let start = "$work/$name.own.ts"
+        std.sys.Fs.write_atomic(start, "import ${quoted(own)}\nimport ${quoted("$host/ui/src/$name.ts")}\n")?
         let to = "$work/$file_"
-        let of = std.text.join(["${quoted(n)}:${quoted(k)}" for (n, k) in marks if n != "ui_web.js"], ",")
-        let _ = told_by([bun, "build", start, "--minify", "--target=browser", "--define", "SERVED=false", "--define", "MARKS={\"of\":{$of},\"apart\":true}", "--outfile=$to"])?
+        let _ = told_by([bun, "build", start, "--minify", "--target=browser", "--outfile=$to"])?
         std.sys.Fs.read(to)?
     } catch {
         std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
@@ -98,7 +98,7 @@ fn pack_web(m: Manner, p: Project, format: Option<str>, host: Option<str>, out: 
     let tree = bundles.Tree.new()
     try {
         for (name, file_) in SCRIPTS {
-            let b = script(name, file_, ours, "$at/own.ts", work, marks.view_of())?
+            let b = script(name, file_, ours, "$at/own.ts", work)?
             if name == "embed" { tree.bytes(file_, b)?; continue }
             marks.push((file_.clone(), mark_of(b.view_of())))
             files.push((file_.clone(), b))

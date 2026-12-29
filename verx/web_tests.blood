@@ -15,6 +15,18 @@ test "what Cloudflare reads is JSON, whatever the app is called" {
     for (name, text) in for_cloudflare("my-app") { if name == "wrangler.jsonc" { assert std.json.Value.parse(text)?.is_object() && text.contains("\"name\": \"my-app\"") } }
 }
 
+test "a framework from before the finished scripts is refused, and not made into a page that stays empty" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/framework/hosts/web/kit")?
+        std.sys.Fs.make_dir_all("/w/framework/hosts/web/ui/built")?
+        std.sys.Fs.write("/w/framework/hosts/web/kit/package.blood", [1u8])?
+        std.sys.Fs.write("/w/workspace.blood", std.bytes.of_str("Workspace { members: [\"framework/core/*\", \"framework/hosts/web/*\"] }"))?
+        assert (try { web_host("/w")? } catch { Failed { text, .. } => text }).contains("too old")
+        for (_, file_) in SCRIPTS { std.sys.Fs.write("/w/framework/hosts/web/ui/built/$file_", [1u8])? }
+        assert web_host("/w")? == "/w/framework/hosts/web"
+    }
+}
+
 test "web is asked for like a system, and only packed" {
     provide { verx_toolchain.Machine.Drawing(verx_toolchain.Drawn { host: verx_toolchain.Host { system: .Linux, arch: .X64 } }) } {
         let a = asked_of(.Some("web"))?

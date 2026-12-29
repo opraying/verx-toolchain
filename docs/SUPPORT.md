@@ -36,7 +36,8 @@ For Linux verx uses zig, which has the C library of every Linux in it. What an a
 | When | What | How |
 | --- | --- | --- |
 | 2026-12-30 | verx 0.13.1 as everybody gets it | `released.yml` on GitHub's macos-15 with Xcode 26.3, ubuntu-24.04, ubuntu-24.04-arm and windows-2025, none with Blood before: the installer of the release, `verx new`, `verx pack`, `verx run`; the open window was right on screenshots of the Mac, Linux arm64 and Windows, and on Linux x64 with 0.13.0 |
-| 2026-12-30 | web on macOS | the website of verx with `verx pack -t web`, without its pages as HTML; its first page was right in Chrome on a screenshot. The scripts were made with bun, as the framework does not have them finished yet |
+| 2026-12-30 | web on macOS | the website of verx with `verx pack -t web`, without its pages as HTML; its first page was right in Chrome on a screenshot |
+| 2026-12-30 | web on macOS | what `verx new` makes, with a framework that has its scripts finished: opened in Chrome, clicked, the numbers were right and the console was empty |
 | 2026-12-29 | linux-arm64, linux-x64 on macOS | what `verx new` makes, with zig and no library of GTK. The one for arm64 was opened on Ubuntu 24.04 and on Debian 12, and its window was right on screenshots |
 | 2026-12-29 | android-arm64 on Windows x64 and Linux x64 | what `verx new` makes, as .apk with the debug key, on GitHub's windows-2025 and ubuntu-24.04; both opened in an emulator with Android 11 (x64, which translates arm64), and the screen was right. Not on a real phone |
 | 2026-12-29 | linux-x64 on Windows x64 | what `verx new` makes, on GitHub's windows-2025 with zig; opened on Debian 12, its window was right on a screenshot |
