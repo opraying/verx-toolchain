@@ -48,6 +48,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -qqy clang lld llvm xvfb imagemagick dbus-x11 libgtk-4-1 libadwaita-1-0 >/dev/null
           verx sdk install linux
+      # The newest Xcode, as verx doctor asks for: these machines have several.
+      - if: runner.os == 'macOS'
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_[0-9]*.app | grep -iv beta | sort -V | tail -1)" && xcodebuild -version
+      # The owner of this repository has accepted Microsoft's license.
+      - if: runner.os == 'Windows'
+        run: verx sdk install winappsdk --accept-license
       - run: verx new hello
       - run: verx doctor
         working-directory: hello

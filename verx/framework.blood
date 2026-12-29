@@ -67,6 +67,13 @@ fn phone_frameworks(home: str) -> Vec<str> needs { std.sys.Fs } fails { Failed }
     fail Failed { text: "no $ABOUT in $home or its framework says what an app for iPhone is linked with", hint: "is all of the framework there?" }
 }
 
+/// What is only a program without the framework is content with any Xcode.
+fn knows_apple(home: str, t: verx_toolchain.Target) needs { std.sys.Fs, verx_toolchain.Machine } fails { Failed } {
+    let sdk: verx_toolchain.AppleSdk = match t { .MacArm64 | .MacX64 => .Mac, .IosArm64 => .Phone, .IosSimArm64 => .Simulator, _ => return }
+    if !frameworks_of(home).any({ f => there("$home/${f}bindings/apple") }) { return }
+    verx_toolchain.check_apple(sdk) catch { t => fail trouble(t) }
+}
+
 /// Refuses to build with a framework that needs a newer verx. One that says nothing is taken as it is.
 fn suits(home: str) needs { std.sys.Fs } fails { Failed } {
     for f in frameworks_of(home) {

@@ -251,6 +251,19 @@ pub fn find_apple(which: AppleSdk) -> AppleTools needs { Machine } fails { Troub
     .Folder { sdk, clang: find_clang()? }
 }
 
+/// What the bindings of the framework name is in the SDKs from here on. An older one links nothing with a window, and says so only after minutes, with a long list of symbols.
+const LEAST_APPLE: u64 = 26
+
+/// Whether Xcode is new enough for the framework. A folder that was named is taken as it is.
+pub fn check_apple(which: AppleSdk) needs { Machine } fails { Trouble } {
+    if !(Machine.host().system is .MacOs) || first_variable(["DARWIN_SYSROOT", "MACOS_SYSROOT"]) is .Some(_) { return }
+    let version = (Machine.says(["xcrun", "--sdk", which.word(), "--show-sdk-version"]) ?? return).trim()
+    let major = std.num.parse_u64(version.split(".")[0]) ?? return
+    if major < LEAST_APPLE {
+        fail Trouble { what: "the SDK here is $version, and apps with the framework need that of Xcode $LEAST_APPLE or newer", fix: "Install a newer Xcode. If there is one beside the old one: sudo xcode-select -s /Applications/NAME.app" }
+    }
+}
+
 /// The path that Blood has for the program that makes static libraries for iOS. It is fixed.
 pub const LIBTOOL: str = "/usr/bin/libtool"
 

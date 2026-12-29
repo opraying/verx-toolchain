@@ -21,7 +21,9 @@ fn wanted_blood(folder: str) -> str needs { std.sys.Fs } {
 fn doctor(m: Manner, o: DoctorArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
     // A server needs what an app for the same system needs, and less.
     let target: Option<verx_toolchain.Target> = if o.target is .Some(_) { let a = asked_of(o.target)?; if !a.apps.is_empty() { .Some(a.apps[0]) } else if !a.servers.is_empty() { .Some(a.servers[0]) } else { .None } } else { .None }
-    let r = verx_toolchain.doctor(target, wanted_blood(or(o.place.project, ".")))
+    // Outside of an app it is about none in particular.
+    let winui = try { let w = Project.open(o.place)?.config.windows; w.ui_backend == "winui3" && w.winappsdk_mode != "framework-unpackaged" } catch { _ => false }
+    let r = verx_toolchain.doctor(target, wanted_blood(or(o.place.project, ".")), winui)
     report(if m.json { std.json.encode(r) } else if o.all || target is .Some(_) { r.text() } else { r.brief() })?
     if r.ok { 0u8 } else { 1u8 }
 }

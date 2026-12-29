@@ -58,6 +58,27 @@ test "another Blood than the workspace asks for is only a warning" {
     assert same.probes[0].ok
 }
 
+test "an Xcode that is too old for the framework is said before anything is built" {
+    let path = "/Applications/Xcode.app/MacOSX.sdk"
+    for (version, good) in [("15.5", false), ("26.0", true), ("27.2", true)] {
+        let it = Drawn {
+            host: Host { system: .MacOs, arch: .Arm64 }, variables: [("PATH", "/bin")], files: [("$path/SDKSettings.json", "")]
+            programs: [("xcrun --sdk macosx --show-sdk-path", "$path\n"), ("xcrun --sdk macosx --show-sdk-version", "$version\n")]
+        }
+        let r = provide { Machine.Drawing(it) } { doctor(.Some(.MacArm64), "") }
+        for p in r.probes { if p.name == "apple-macos-sdk" { assert p.ok == good && (good || p.detail.contains("the SDK here is 15.5")) } }
+        assert good || r.matrix[0].fix.contains("Xcode 26 or newer")
+    }
+}
+
+test "an app with WinUI cannot do without the Windows App SDK" {
+    let it = Drawn { host: Host { system: .Windows, arch: .X64 }, variables: [("PATH", "C:\\bin"), ("LOCALAPPDATA", "C:\\L")] }
+    let without = provide { Machine.Drawing(it) } { doctor(.None, "") }
+    assert !without.brief().contains("winappsdk")
+    let text = (provide { Machine.Drawing(it) } { doctor(.None, "", true) }).brief()
+    assert text.contains("[missing] winappsdk-x64") && text.contains("verx sdk install winappsdk --arch x64 --accept-license") && !text.contains("winappsdk-arm64")
+}
+
 test "the JSON has the fields that mx had" {
     let r = provide { Machine.Drawing(bare()) } { doctor(.Some(.LinuxX64), "") }
     let json = std.json.encode(r)
