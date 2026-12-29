@@ -1,0 +1,163 @@
+/// What is said about a version of an app.
+namespace updates
+
+/// Signed together with a release, so that one of a guest cannot stand for it.
+const APP: str = "app-update\0"
+
+/// Why a version is not taken, or cannot be. `words` says it to people.
+@derive(Eq, Show)
+pub enum Refused {
+    /// The signature is not of this app, or of a key that was replaced.
+    Unsigned
+    /// It cannot be read, or is of another app.
+    Unreadable
+    /// The file is not the one that was signed, or not all of it.
+    Damaged
+    /// There was a newer one, or this one was tried before.
+    Old
+    /// It does not run on this computer, or is not what the release says.
+    NotForUs(str)
+    /// The app cannot be replaced where it lies.
+    Stuck(Stuck)
+    /// The one that runs is on trial: first it has to show that it is well.
+    OnTrial
+    /// It could not be written.
+    Disk(str)
+    /// It did not come, or not in time, or it was too much.
+    Net(str)
+}
+
+@derive(Eq, Copy, Show)
+pub enum Stuck {
+    /// The program is in no app, as when it was just built.
+    NoApp
+    /// It runs from a disk image, or another place that nobody can write to.
+    ReadOnly
+    /// The system runs what was downloaded from another place, until it is moved.
+    Moved
+    /// This user may not change the folder that the app is in, or the app itself.
+    NotYours
+    /// It was opened inside an archive, and lies in a folder that is soon gone.
+    Packed
+    /// It lies on another computer, where others may be running it.
+    Shared
+}
+
+/// For the user, in English. An app in another language has its own words for each.
+pub fn Refused.words(r: Refused) -> str {
+    match r {
+        .Unsigned | .Unreadable | .Damaged => "The update is not one that the maker of this app has signed, and was thrown away."
+        .Old => "There is no newer version."
+        .NotForUs(_) => "The newest version does not run on this computer."
+        .Stuck(.NoApp) => "This program is not an app that can be updated."
+        .Stuck(.ReadOnly) => "The app runs from a disk image or another place that cannot be changed. Move it to Applications and open it there."
+        .Stuck(.Moved) => "The app has not been moved since it was downloaded. Move it to Applications in the Finder, and open it again."
+        .Stuck(.NotYours) => "You may not change the folder that the app is in. Ask whoever installed it to update it."
+        .Stuck(.Packed) => "The app runs from inside an archive. Extract all of it to a folder of its own and open it there."
+        .Stuck(.Shared) => "The app is on another computer. Copy it to this one to have it updated."
+        .OnTrial => "The app was just updated. Try again in a minute."
+        .Disk(_) => "The update could not be saved. Is there enough space?"
+        .Net(_) => "The update could not be downloaded."
+    }
+}
+
+/// The app for one system and processor: a .tar.gz with nothing but the app in it.
+@derive(Eq, Show)
+pub struct File {
+    /// Such as `macos-arm64`.
+    pub platform: str
+    /// The oldest version of the system that it runs on.
+    pub oldest: str
+    pub url: str
+    pub sha256: str
+    pub size: u64
+}
+
+/// `number` only grows, and never stands for two versions.
+@derive(Eq, Show)
+pub struct Release { pub number: u64, pub version: str, pub notes: str = "", pub files: Vec<File> }
+
+/// The app that asks.
+@derive(Eq, Show)
+pub struct App {
+    pub id: str
+    pub version: str
+    pub number: u64
+    /// The public key that signed when the app was built, the last one in `updates.keys` then.
+    pub key: str
+    pub platform: str
+    /// The version of the system that it runs on.
+    pub system: str
+}
+
+/// The text of a release, signed with the last of the keys.
+pub fn publish(seed: [u8; 32], keys: [Handed], id: str, r: Release) -> str {
+    let rows: Vec<str> = []
+    for f in r.files { rows.push("{\"platform\":${quoted(f.platform)},\"oldest\":${quoted(f.oldest)},\"url\":${quoted(f.url)},\"sha256\":${quoted(f.sha256)},\"size\":${f.size}}") }
+    seal(seed, keys, APP, "{\"format\":1,\"id\":${quoted(id)},\"number\":${r.number},\"version\":${quoted(r.version)},\"notes\":${quoted(r.notes)},\"files\":[${std.text.join(rows, ",")}]}")
+}
+
+/// A release that is of this app, and the keys that lead to it.
+pub struct Read { pub release: Release, pub keys: Vec<str> }
+
+/// Nothing is said yet about whether it is newer, or for this computer.
+pub fn read(id: str, key: str, text: str) -> Read fails { Refused } {
+    let Opened { body, keys } = open(id, key, APP, text) catch { e => fail if e is .Unsigned { Refused.Unsigned } else { Refused.Unreadable } }
+    Read { release: release_in(body) ?? fail Refused.Unreadable, keys }
+}
+
+fn release_in(b: std.json.Value) -> Option<Release> {
+    let files: Vec<File> = []
+    match b.get_view("files") {
+        .Some(.List { items }) => for i in 0..items.len() {
+            let f = File { platform: text_at(items[i], "platform")?, oldest: text_at(items[i], "oldest")?, url: text_at(items[i], "url")?, sha256: text_at(items[i], "sha256")?, size: number_at(items[i], "size")? }
+            if !f.url.starts_with("https://") || f.sha256.len() != 64 || system_parts(f.oldest) is .None { return .None }
+            files.push(f)
+        }
+        _ => return .None
+    }
+    let version = text_at(b, "version")?
+    let _ = Version.of(version)?
+    .Some(Release { number: number_at(b, "number")?, version, notes: text_at(b, "notes")?, files })
+}
+
+/// The file for this computer.
+pub fn Release.file_for(r: Release, app: App) -> File fails { Refused } {
+    let f = r.files.find({ f => f.platform == app.platform }) ?? fail Refused.NotForUs("there is none for ${app.platform}")
+    if is_older_system(app.system, f.oldest) { fail Refused.NotForUs("it needs version ${f.oldest} of the system, and this is ${app.system}") }
+    f.clone()
+}
+
+/// Whether this one comes after the app, in its number and in its version: who has a newer app from elsewhere keeps it.
+pub fn Release.is_after(r: Release, app: App) -> bool {
+    let (there, here) = (Version.of(r.version) ?? return false, Version.of(app.version) ?? return false)
+    r.number > app.number && there.is_newer(here)
+}
+
+/// A file that comes in pieces, of which none is kept here: whether it is the one that was signed.
+pub struct Sum { priv size: u64, priv sha256: str, priv got: u64 = 0, priv hash: std.crypto.Sha256 = std.crypto.Sha256.new() }
+
+pub fn File.sum(f: File) -> Sum { Sum { size: f.size, sha256: f.sha256.clone() } }
+
+/// From 0 to 1.
+pub fn Sum.part(s: Sum) -> f64 { if s.size == 0 { 1.0 } else { s.got.to_f64() / s.size.to_f64() } }
+
+/// Fails at once when there is more than was announced.
+pub fn Sum.take(mut s: Sum, piece: [u8]) fails { Refused } {
+    if piece.len > s.size - s.got { fail Refused.Damaged }
+    s.hash.update(piece)
+    s.got += piece.len
+}
+
+/// Once all of it is there.
+pub fn Sum.finish(mut s: Sum) fails { Refused } {
+    let hash = s.hash.finish()
+    if s.got != s.size || std.enc.hex_str(hash) != s.sha256 { fail Refused.Damaged }
+}
+
+/// Whether this is the file that was signed, and all of it.
+pub fn is_whole(file: [u8], sha256: str, size: u64) -> bool {
+    let hash = [0u8; 32]
+    std.crypto.sha256_into(file, mut hash)
+    file.len() == size && std.enc.hex_str(hash) == sha256
+}

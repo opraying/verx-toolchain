@@ -1,0 +1,47 @@
+namespace signing
+
+/// What Apple's server answered to the one query that these tests lead to, on 2026-12-28. The signature is always the same, so the answer fits.
+layer Recorded(move said: Vec<u8>): Stamps { fn answer(_query: [u8]) -> Option<Vec<u8>> { .Some(said.clone()) } }
+
+fn stamped(name: str, said: Vec<u8>) -> Result<Vec<u8>, SignError> needs { std.sys.Fs } fails { SignError, std.sys.IoError } {
+    let who = identity(name)?
+    provide { Recorded(said.clone()) } { try file_signed("tool", arm(), Options { hardened: true, identity: .Some(who.clone()) }) }
+}
+
+fn no_stamped(name: str, said: Vec<u8>) -> str needs { std.sys.Fs } fails { SignError, std.sys.IoError } { match stamped(name, said)? { .Ok(_) => "", .Err(e) => e.why.clone() } }
+
+test "a signature with a time stamp" {
+    provide { std.sys.Host } {
+        let said = read_data("stamp.tsr")?
+        let .Ok(made) = stamped("developer_id", said)? else { fail bad("no stamp") }
+        let plain = sign_file("tool", arm(), Options { hardened: true, identity: .Some(identity("developer_id")?) })?
+        let (with, without) = (look(made)?[0].signature.clone() ?? (fail bad("")), look(plain)?[0].signature.clone() ?? (fail bad("")))
+        // 2026-12-28, some time of the day. What stands for the program is the same.
+        assert with.stamped_at is .Some(t) && t / 86_400 == 20_815 && without.stamped_at is .None && with.cdhash == without.cdhash && with.names == without.names
+        assert made.len() == plain.len() && verify_file("tool", made).is_empty()
+        if std.os.macos() {
+            let dir = "tmp/signing-stamp"
+            if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+            std.sys.Fs.make_dir_all(dir)?
+            defer { let _ = try std.sys.Fs.remove_tree(dir) }
+            std.sys.Fs.write("$dir/tool", made)?
+            std.sys.Fs.write("$dir/plain", plain)?
+            assert told("/usr/bin/codesign", ["--verify", "--strict", "-vv", "$dir/tool"])?.contains("valid on disk")
+            // It writes "Signed Time" for the time that the signer says, and "Timestamp" for one that it has checked.
+            let (a, b) = (told("/usr/bin/codesign", ["-dvv", "$dir/tool"])?, told("/usr/bin/codesign", ["-dvv", "$dir/plain"])?)
+            assert a.contains("\nTimestamp=") && !a.contains("Signed Time=") && b.contains("\nSigned Time=") && !b.contains("Timestamp=")
+        }
+    }
+}
+
+test "an answer that is none ends the signing" {
+    provide { std.sys.Host } {
+        let said = read_data("stamp.tsr")?
+        // It is about the signature of another.
+        assert no_stamped("apple", said)?.contains("for something else")
+        assert no_stamped("developer_id", [])?.contains("no answer that can be read") && no_stamped("developer_id", std.bytes.of_str("<html>"))?.contains("no answer that can be read")
+        assert no_stamped("developer_id", der(DER_SEQUENCE, [der(DER_SEQUENCE, [der(DER_INTEGER, [b"\x02"])])]))?.contains("refused")
+        // Cut off anywhere it is never taken, and nothing crashes.
+        for n in 0..said.len() { if stamp_in(said.view_of()[31..31 + (said.len() - 31) * n / said.len()]) is .Some(_) { fail bad("$n") } }
+    }
+}

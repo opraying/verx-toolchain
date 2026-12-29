@@ -1,0 +1,182 @@
+/// From the package that starts an app to its program: Blood compiles, the tools of the system link.
+namespace verx
+
+@derive(cli.Command)
+struct BuildArgs {
+    place: Place
+    common: Common
+    @cli.Command(short: "t", value_name: "TARGET", help: "The systems, with commas between them (default: this one); server or server-linux-x64 is the server of the app")
+    target: Option<str>
+    @cli.Command(help: "Small and fast, instead of quickly built")
+    release: bool
+}
+
+/// A program that was made, and where.
+struct Built { target: verx_toolchain.Target, program: str, work: str }
+
+fn trouble(t: verx_toolchain.Trouble) -> Failed { Failed { text: t.what.clone(), hint: t.fix.clone() } }
+
+fn unwritten(e: std.sys.IoError) -> Failed { Failed { text: "${e.path}: ${e.kind.message()}" } }
+
+/// The targets that were asked for, each once.
+fn targets_of(asked: Option<str>) -> Vec<verx_toolchain.Target> needs { verx_toolchain.Machine } fails { Failed } {
+    let words = or(asked, "")
+    if words.is_empty() {
+        let host = verx_toolchain.Machine.host()
+        return [match (host.system, host.arch) {
+            (.MacOs, .Arm64) => .MacArm64
+            (.MacOs, .X64) => .MacX64
+            (.Linux, .Arm64) => .LinuxArm64
+            (.Linux, .X64) => .LinuxX64
+            (.Windows, .Arm64) => .WindowsArm64
+            (.Windows, .X64) => .WindowsX64
+        }]
+    }
+    let out: Vec<verx_toolchain.Target> = []
+    for w in words.split(",") {
+        let t = try { verx_toolchain.Target.parse(w)? } catch { e => fail Failed { text: e.what, hint: e.fix, usage: true } }
+        if t is .Wasm32 { fail Failed { text: "wasm32 is no system to give an app out for", hint: "guests are made with every app that has some", usage: true } }
+        if !out.contains(t) { out.push(t) }
+    }
+    out
+}
+
+/// The folder that starts the app on this system.
+fn entry_of(e: verx_config.Entry, t: verx_toolchain.Target) -> str fails { Failed } {
+    let (key, found) = match t.family() {
+        .MacOs => ("macos", or(e.macos, or(e.default, "")))
+        .Ios => ("ios", or(e.ios, or(e.default, "")))
+        .Android => ("android", or(e.android, or(e.default, "")))
+        .Linux => ("linux", or(e.linux, or(e.default, "")))
+        .Windows => ("windows", or(e.windows, or(e.default, "")))
+        .Wasm => ("wasm", "")
+    }
+    if found.is_empty() { fail Failed { text: "the app has no entry for ${t.name()}", hint: "name a folder in \"entry.$key\"", usage: true } }
+    found
+}
+
+fn oldest_of(c: verx_config.Config, t: verx_toolchain.Target) -> str {
+    match t.family() { .MacOs => c.apple.macos.min_os.clone(), .Ios => c.apple.ios.min_os.clone(), .Android => "${c.android.min_sdk}", .Linux => c.linux.min_glibc.clone(), .Windows | .Wasm => "" }
+}
+
+/// The workspace that a folder is in, and the way there from it.
+fn workspace_of(folder: str) -> (str, str) needs { std.sys.Fs } fails { Failed } {
+    let at = folder.clone()
+    loop {
+        if there("$at/workspace.blood") { return (at.clone(), if folder == at { "." } else { folder[at.len() + 1..folder.len()].clone() }) }
+        let up = std.path.parent(at) ?? "/"
+        if up == at || up.is_empty() || up == "/" { break }
+        at = up
+    }
+    fail Failed { text: "$folder is in no workspace of Blood", hint: "there has to be a workspace.blood above it that names its packages" }
+}
+
+fn whole(path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    try { verx_config.slashed(std.sys.Fs.resolve(path)?) } catch { e => fail unwritten(e) }
+}
+
+fn Manner.step(m: Manner, what: str) needs { std.sys.Stdio } { if !m.json { std.sys.Stdio.eprintln("${m.paint("36", "::")} $what") } }
+
+fn make(m: Manner, p: Project, t: verx_toolchain.Target, release: bool, near: Option<Near> = .None) -> Built needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    let folder = whole(p.folder)?
+    let entry = entry_of(p.config.entry, t)?
+    let start = whole(beside(folder, entry))?
+    suits(workspace_of(start)?.0)?
+    let (workspace, package) = match near { .Some(n) => (n.folder.clone(), workspace_of(start)?.1), .None => home_of(p, t, start)? }
+    let work = "$folder/.verx/${t.name()}-${if release { "release" } else { "debug" }}"
+    try { std.sys.Fs.make_dir_all(work)? } catch { e => fail unwritten(e) }
+    let library = t.family() is .Android
+    let program = if t.family() is .Windows { "${p.config.app.slug}.exe" } else if library { "libapp.so" } else { p.config.app.slug.clone() }
+    let out = "$work/$program"
+    // What takes the names out again is Apple's, and only on a Mac.
+    let keeps = release && !library && (t.family() is .MacOs | .Ios) && verx_toolchain.Machine.host().system is .MacOs
+    m.step("${t.name()}: building $package")
+    try {
+        // That of the last build has other names.
+        if keeps && there("$out.dSYM") { try { std.sys.Fs.remove_tree("$out.dSYM")? } catch { e => fail unwritten(e) } }
+        let plan = verx_toolchain.plan(verx_toolchain.Ask { target: t, product: if library { .Library } else { .Program }, release, symbols: keeps, oldest: oldest_of(p.config, t), work: work.clone() })?
+        for n in plan.notes { m.step("${t.name()}: $n") }
+        plan.prepare()?
+        let raw = if plan.ending is .Some(_) { "$work/app.a" } else { out.clone() }
+        let _ = verx_toolchain.run(plan.command(verx_toolchain.find_blood()?, verx_toolchain.Job { workspace, package: "$package/", output: raw.clone() }))?
+        if plan.ending is .Some(e) {
+            m.step("${t.name()}: linking")
+            let rights = "$work/simulated.xcent"
+            let simulated = t is .IosSimArm64
+            // A simulator gives an app its keychain by this section of the program.
+            if simulated { try { std.sys.Fs.write_atomic(rights, simulated_rights(p)?)? } catch { std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind }), Failed { text, .. } => fail Failed { text } } }
+            let names = phone_frameworks(workspace_of(start)?.0)?
+            // Then the linker refuses what an extension may not call.
+            let more: Vec<str> = if p.extension is .Some(_) { ["-fapplication-extension"] } else { [] }
+            e.link(raw, more, names, if simulated { .Some(rights) } else { .None }, out)?
+        }
+        if keeps { m.step("${t.name()}: the names for `verx symbolize` are in ${keep_symbols(folder, out)?}") }
+    } catch {
+        verx_toolchain.Trouble { what, fix } => fail Failed { text: what, hint: fix }
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+    Built { target: t, program: out, work }
+}
+
+/// Where the names of all releases lie, each under the UUID of its program: a report of a crash says no more of it.
+const SYMBOLS: str = ".verx/symbols"
+
+/// Puts the names of a program aside and takes them out of it, and answers where they are. The UUID stays, and is the same in both.
+fn keep_symbols(folder: str, program: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Failed, verx_toolchain.Trouble } {
+    let made = "$program.dSYM"
+    // Blood makes it where it links the program itself.
+    if !there(made) { let _ = xcrun(["dsymutil", program.clone(), "-o", made.clone()])? }
+    let image = read_all(program)?
+    let all = signing.look(image) catch { e => fail Failed { text: "$program: ${e.why}" } }
+    if all.is_empty() || all[0].uuid.is_empty() { fail Failed { text: "$program has no UUID, by which its names could be found" } }
+    let at = "$folder/$SYMBOLS/${all[0].uuid}.dSYM"
+    try {
+        std.sys.Fs.make_dir_all("$folder/$SYMBOLS")?
+        if there(at) { std.sys.Fs.remove_tree(at)? }
+        std.sys.Fs.rename(made, at)?
+    } catch { e => fail unwritten(e) }
+    let _ = xcrun(["strip", "-S", "-x", program.clone()])?
+    at
+}
+
+fn xcrun(words: [str]) -> str needs { std.sys.Process } fails { verx_toolchain.Trouble } {
+    let c = std.sys.command("xcrun")
+    for w in words { std.sys.arg(mut c, w) }
+    verx_toolchain.run(c)?
+}
+
+fn simulated_rights(p: Project) -> str fails { Failed } {
+    let rows: Vec<(str, plist.Value)> = [("application-identifier", .Text(p.config.app.id.clone()))]
+    // The folders that an app shares are only there for one that says so here.
+    if !p.config.apple.groups.is_empty() { let all: Vec<plist.Value> = [plist.Value.Text(g.clone()) for g in p.config.apple.groups]; rows.push((GROUPS, .List(all))) }
+    try { plist.write_xml(plist.dict(rows))? } catch { e => fail Failed { text: e.why } }
+}
+
+fn build(m: Manner, o: BuildArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    let asked = asked_of(o.target)?
+    let p = Project.open(o.place)?
+    let rows: Vec<str> = []
+    if !asked.apps.is_empty() { let _ = p.renew(m)?; let _ = p.serves(m)? }
+    for t in asked.apps {
+        let programs: Vec<Project> = [p.clone()]
+        programs.append_move(p.extensions(t))
+        for one in programs {
+            let made = make(m, one, t, o.release)?
+            if m.json { rows.push("    { \"target\": \"${t.name()}\", \"path\": ${quoted(made.program)} }") } else { report(made.program)? }
+        }
+    }
+    for t in asked.servers {
+        let made = make_server(m, p, t, o.release)?
+        if m.json { rows.push("    { \"target\": \"${server_name(t)}\", \"path\": ${quoted(made.program)} }") } else { report(made.program)? }
+    }
+    if !asked.hosts.is_empty() {
+        let wasm = make_server_guest(m, p, o.release)?
+        for h in asked.hosts {
+            let to = "${whole(p.folder)?}/.verx/${h.name()}"
+            make_host(m, p, h, wasm, o.release, to)?
+            if m.json { rows.push("    { \"target\": \"${h.name()}\", \"path\": ${quoted(to)} }") } else { report(to)? }
+        }
+    }
+    if m.json { report("{\n  \"ok\": true,\n  \"artifacts\": [\n${std.text.join(rows, ",\n")}\n  ]\n}")? }
+    0u8
+}

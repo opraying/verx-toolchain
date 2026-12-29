@@ -1,0 +1,67 @@
+namespace verx
+
+fn brings(name: str, text: str) -> Bringer fails { verx_config.Wrong } { Bringer { name: name.clone(), says: verx_config.read_native(text)? } }
+
+fn app_with(more: str) -> Project fails { verx_config.Wrong } {
+    Project { folder: "/a", config: verx_config.read("{ \"schema_version\": 1, \"app\": { \"name\": \"Demo\", \"id\": \"org.example.demo\" }, \"entry\": { \"macos\": \"m\" }$more }")? }
+}
+
+fn said(o: Option<view std.json.Value>) -> str { match o { .Some(v) => v.as_str() ?? "?", .None => "" } }
+
+const PLACE: str = "{ \"apple\": { \"usage\": { \"NSWhere\": \"location\" } }, \"macos\": { \"entitlements\": [\"e.where\"] } }"
+const EAR: str = "{ \"when\": { \"microphone\": { \"apple\": { \"usage\": { \"NSMic\": \"microphone\" } } } } }"
+
+test "the app writes the sentence, and the packages the keys" {
+    let p = app_with(", \"capabilities\": { \"reasons\": { \"location\": \"The weather here.\", \"camera\": \"x\" } }, \"apple\": { \"macos\": { \"info_plist\": { \"NSOwn\": \"y\" }, \"entitlements\": { \"e.own\": true } } }")?
+    let all = [brings("place", PLACE)?, brings("place_too", PLACE)?, brings("ear", EAR)?]
+    let j = join(all, p.config.capabilities, false, [])?
+    j.refuse()?
+    // Nobody records, so nobody has to say what the microphone is for.
+    assert j.because == [("NSWhere", ["place", "place_too"]), ("e.where", ["place", "place_too"])] && j.idle == ["camera"]
+    let made = j.into(p, false, []).config.apple.macos
+    assert said(made.info_plist.get_view("NSWhere")) == "The weather here." && said(made.info_plist.get_view("NSOwn")) == "y"
+    assert made.entitlements.get_view("e.where") is .Some(_) && made.entitlements.get_view("e.own") is .Some(_)
+}
+
+test "without the sentence nothing is packed, unless the app has the key itself" {
+    let p = app_with("")?
+    let all = [brings("place", PLACE)?]
+    let why = try { join(all, p.config.capabilities, true, [])?.refuse()?; "" } catch { f => "${f.text} ${f.hint}" }
+    for s in ["place", "NSWhere", "\"location\""] { assert why.contains(s) }
+    let own = join(all, p.config.capabilities, true, ["NSWhere"])?
+    own.refuse()?
+    assert own.usage.is_empty()
+}
+
+test "two packages do not want one key explained in two ways" {
+    let all = [brings("a", PLACE)?, brings("b", "{ \"apple\": { \"usage\": { \"NSWhere\": \"camera\" } } }")?]
+    assert (try { let _ = join(all, app_with("")?.config.capabilities, true, [])?; "" } catch { Failed { text, .. } => text.clone(), verx_config.Wrong { text } => text.clone() }).contains("another package")
+}
+
+fn row(list: plist.Value, i: u64) -> str {
+    if list.at(ACCESSED) is .Some(.List(rows)) && i < rows.len() {
+        let out = rows[i].text_at("NSPrivacyAccessedAPIType") ?? ""
+        if rows[i].at("NSPrivacyAccessedAPITypeReasons") is .Some(.List(why)) { for w in why { if w is .Text(t) { out = "$out $t" } } }
+        return out
+    }
+    ""
+}
+
+test "the privacy manifest has the reasons of all packages, those of the app, and what nobody explained is told" {
+    let called = explained_in(b"\0_fstat\0_open\0systemUptime\0_statfs\0my_statvfs\0")
+    assert called == [(FILE_TIMES, "_fstat"), ("NSPrivacyAccessedAPICategorySystemBootTime", "systemUptime"), ("NSPrivacyAccessedAPICategoryDiskSpace", "_statfs")]
+    let brought = [verx_config.Access { category: FILE_TIMES, reasons: ["3B52.1"] }]
+    let boot = plist.dict([("NSPrivacyAccessedAPIType", .Text("NSPrivacyAccessedAPICategorySystemBootTime")), ("NSPrivacyAccessedAPITypeReasons", .List([.Text("35F9.1")]))])
+    let own = plist.dict([("NSPrivacyTracking", .Flag(true)), (ACCESSED, .List([boot]))])
+    let (list, open) = privacy_manifest(brought, called, own)
+    assert row(list, 0) == "$FILE_TIMES 3B52.1 C617.1" && row(list, 1) == "NSPrivacyAccessedAPICategorySystemBootTime 35F9.1" && row(list, 2).is_empty()
+    assert list.is_true("NSPrivacyTracking") && list.at("NSPrivacyCollectedDataTypes") is .Some(_)
+    assert open == [("NSPrivacyAccessedAPICategoryDiskSpace", "_statfs")]
+}
+
+test "a reason is idle only if no system has anybody who reads it" {
+    assert idle_in_all([.Some(["camera", "speech"]), .Some(["speech"])]) == ["speech"]
+    assert idle_in_all([.Some(["camera"])]) == ["camera"] && idle_in_all([]).is_empty()
+    // Of the second it could not be told.
+    assert idle_in_all([.Some(["camera"]), .None]).is_empty() && idle_in_all([.None, .Some(["camera"])]).is_empty()
+}

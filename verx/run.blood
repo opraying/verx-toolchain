@@ -1,0 +1,121 @@
+/// Makes the app and opens it: on this machine, in a simulator of an iPhone, on an iPhone (see `run_on_phone`), or on Android (see `run_on_android`).
+namespace verx
+
+@derive(cli.Command)
+struct RunArgs {
+    place: Place
+    common: Common
+    @cli.Command(short: "t", value_name: "TARGET", help: "One system (default: this one), or server for the server of the app")
+    target: Option<str>
+    @cli.Command(short: "d", value_name: "ID", help: "Which simulator, iPhone, iPad or Android device, by its id or name (default: one that is on; of Android devices the only one, or the one in ANDROID_SERIAL)")
+    device: Option<str>
+    @cli.Command(help: "Small and fast, instead of quickly built")
+    release: bool
+    @cli.Command(help: "Build nothing: open what `verx pack -f app` made, in dist; for Android -f apk")
+    no_build: bool
+    @cli.Command(positional: true, value_name: "WORD", help: "Words for the app, after --")
+    words: Vec<str>
+}
+
+/// A simulator as `simctl list devices available -j` tells of it.
+@derive(Eq, Show)
+struct Simulator { id: str, name: str, on: bool }
+
+fn text_at(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(.Str { value }) => value.clone(), _ => "" } }
+
+fn simulators(said: str) -> Vec<Simulator> fails { Failed } {
+    let strange = Failed { text: "simctl did not answer as it is known to" }
+    let v = std.json.decode<std.json.Value>(said) catch { _ => fail strange }
+    let out: Vec<Simulator> = []
+    if v.get_view("devices") is .Some(.Object { values, .. }) {
+        for i in 0..values.len() {
+            if values[i] is .List { items } {
+                for k in 0..items.len() {
+                    let d = items[k]
+                    out.push(Simulator { id: text_at(d, "udid"), name: text_at(d, "name"), on: text_at(d, "state") == "Booted" })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The one that was asked for, or one that is on, or else the first iPhone.
+fn simulator_of(all: [Simulator], asked: Option<str>) -> Simulator fails { Failed } {
+    if asked is .Some(id) {
+        for s in all { if s.id == id || s.name == id { return s.clone() } }
+        fail Failed { text: "there is no simulator \"$id\"", hint: "xcrun simctl list devices available", usage: true }
+    }
+    for s in all { if s.on { return s.clone() } }
+    for s in all { if s.name.starts_with("iPhone") { return s.clone() } }
+    fail Failed { text: "there is no simulator of an iPhone", hint: "Xcode, Settings, Components" }
+}
+
+fn told_by(words: Vec<str>) -> str needs { std.sys.Process } fails { Failed } {
+    let c = std.sys.command(words[0])
+    c.args = [words[i].clone() for i in 1..words.len()]
+    try { verx_toolchain.run(c)? } catch { t => fail trouble(t) }
+}
+
+fn in_simulator(m: Manner, p: Project, app: str, device: Option<str>, words: [str], live: Option<str>) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Failed } {
+    let s = simulator_of(simulators(told_by(["xcrun", "simctl", "list", "devices", "available", "-j"])?)?, device)?
+    if !s.on {
+        m.step("starting ${s.name}")
+        let _ = told_by(["xcrun", "simctl", "bootstatus", s.id.clone(), "-b"])?
+    }
+    let _ = told_by(["xcrun", "simctl", "install", s.id.clone(), app.clone()])?
+    let line: Vec<str> = ["xcrun", "simctl", "launch", "--terminate-running-process", s.id.clone(), p.config.app.id.clone()]
+    for w in words { line.push(w.clone()) }
+    let c = std.sys.command(line[0])
+    c.args = [line[i].clone() for i in 1..line.len()]
+    // What begins so goes on to the app, and the simulator reads the files of this Mac.
+    if live is .Some(at) { c.env = .Some(env_with("SIMCTL_CHILD_VERX_DEV", at)) }
+    try { let _ = verx_toolchain.run(c)? } catch { t => fail trouble(t) }
+    m.step("${p.config.app.name} is open in ${s.name}")
+}
+
+/// The one system that was asked for, if this machine can open an app of it.
+fn opens_here(targets: Vec<verx_toolchain.Target>) -> verx_toolchain.Target needs { verx_toolchain.Machine } fails { Failed } {
+    if targets.len() != 1 { fail Failed { text: "the app is opened on one system", usage: true } }
+    let t = targets[0]
+    let host = verx_toolchain.Machine.host()
+    if host.system is .MacOs && match t { .MacArm64 => host.arch is .Arm64, .MacX64 | .IosSimArm64 => true, _ => false } { return t }
+    fail Failed { text: "verx cannot open an app for ${t.name()} on this machine yet", hint: "verx pack makes it", usage: true }
+}
+
+/// The app to open: made now, or by `verx pack` before.
+fn app_for(m: Manner, p: Project, t: verx_toolchain.Target, o: RunArgs) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
+    let folder = whole(p.folder)?
+    if o.no_build { return made_before(p, t, beside(folder, "dist"))? }
+    let held = Held {}
+    let made = packed(m, p, [t], .Some(if t.family() is .Android { "apk" } else { "app" }), o.release, "$folder/.verx/run", mut held)?
+    made[0].1.clone()
+}
+
+fn made_before(p: Project, t: verx_toolchain.Target, out: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let android = t.family() is .Android
+    let app = "$out/${t.name()}/${if android { android_name(p.config, t, "apk") } else { "${p.config.app.name}.app" }}"
+    if !there(app) { fail Failed { text: "there is no $app", hint: "verx pack -f ${if android { "apk" } else { "app" }} -t ${t.name()} makes it", usage: true } }
+    app
+}
+
+/// Answers with what the app ends with.
+fn run_app(m: Manner, o: RunArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
+    let asked = asked_of(o.target)?
+    if asked.hosts.len() == 1 && asked.apps.is_empty() && asked.servers.is_empty() { return run_host(m, o, asked.hosts[0])? }
+    if !asked.servers.is_empty() || !asked.hosts.is_empty() { return run_server(m, o, server_here(asked)?)? }
+    let targets = asked.apps
+    if targets.len() == 1 && targets[0] is .IosArm64 { return run_on_phone(m, o)? }
+    if targets.len() == 1 && targets[0].family() is .Android { return run_on_android(m, o, targets[0])? }
+    let t = opens_here(targets)?
+    let p = Project.open(o.place)?
+    let app = app_for(m, p, t, o)?
+    if t is .IosSimArm64 { in_simulator(m, p, app, o.device, o.words, .None)?; return 0u8 }
+    let c = std.sys.command("$app/Contents/MacOS/${p.config.app.slug}")
+    c.args = [w.clone() for w in o.words]
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    m.step("${p.config.app.name} is open")
+    let done = std.sys.Process.run_status(c) catch { e => fail unwritten(e) }
+    match done.status { .Code { code } => code, _ => 1u8 }
+}

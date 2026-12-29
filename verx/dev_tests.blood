@@ -1,0 +1,58 @@
+namespace verx
+
+test "what an editor leaves beside a file starts nothing" {
+    for path in ["ui/a.blood", "verx.jsonc", "apps/x/pictures/a.png"] { assert is_source(path) }
+    for path in ["ui/.a.blood.swp", "ui/a.blood~", "ui/#a.blood#", "ui/.DS_Store", "apps/x/.verx/near/a.blood", ".git/index", ".scratch/a.blood", "apps/x/dist/a.png"] { assert !is_source(path) }
+}
+
+test "the small workspace grants what no package of ours in it names" {
+    let known = verx_guest.Known { packages: [
+        verx_guest.Package { name: "app", shown: "apps/app", deps: ["http", "tls"] },
+        verx_guest.Package { name: "http", deps: ["schedule", "tls", "html"], caps: ["Net"] },
+        verx_guest.Package { name: "tls", caps: ["Fs"] },
+        verx_guest.Package { name: "schedule", caps: ["Clock"], allow_ffi: true },
+        verx_guest.Package { name: "html" },
+    ] }
+    let ours: Vec<verx_guest.Package> = [known.packages[0].clone()]
+    let others: Vec<verx_guest.Package> = [known.packages[i].clone() for i in 1..5]
+    assert near_workspace("0.0.23", ours, others, known) == "Workspace {\n    members: [\"apps/app\"]\n    toolchain: \"0.0.23\"\n    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock], allow_ffi: true }\n    ]\n}\n"
+}
+
+test "the small lock has only what is used, word for word" {
+    let one = "    LockedDep {\n      name: \"tls\"\n      hash: \"a\"\n    }\n"
+    let two = "    LockedDep {\n      name: \"tls.io\"\n      ref: \"t\"\n      hash: \"b\"\n    }\n"
+    let ours: Vec<verx_guest.Package> = [verx_guest.Package { name: "app", deps: ["tls.io"] }]
+    let used: Vec<verx_guest.Package> = [verx_guest.Package { name: "tls.io" }]
+    assert near_lock("Lock {\n  deps: [\n$one$two  ]\n}\n", ours, used) == "Lock {\n  deps: [\n$two  ]\n}\n"
+    let nobody: Vec<verx_guest.Package> = []
+    assert !near_lock(two, nobody, used).contains("ref:")
+}
+
+test "the package of a function is one of these" {
+    assert may_hold("reader_host.check.main") == ["reader_host", "reader_host.check"]
+    assert may_hold("main") == []
+}
+
+test "a package of the copy does not ask for what its tests need" {
+    assert untested("Package {\n    deps: [\"a\"]\n    test_deps: [Dep { name: \"b\", caps: [.Fs] }, \"c\"]\n    ffi: Ffi { symbols: [\"d\"] }\n}") == "Package {\n    deps: [\"a\"]\n    \n    ffi: Ffi { symbols: [\"d\"] }\n}"
+    assert untested("Package { deps: [] }") == "Package { deps: [] }"
+}
+
+test "the toolchain is the one of the whole workspace" {
+    assert toolchain_of("Workspace {\n    toolchain: \"0.0.23\"\n}") == .Some("0.0.23")
+    assert toolchain_of("Workspace {}") == .None
+}
+
+test "what an app says of its new guest" {
+    assert answer_in("3 ok") == .Some((3, "ok")) && answer_in("0 ready\n") == .Some((0, "ready"))
+    assert answer_in("12 End.Crashed { how: Stop.Unreachable }") == .Some((12, "End.Crashed { how: Stop.Unreachable }"))
+    assert answer_in("") is .None && answer_in("ok") is .None && answer_in("x ok") is .None
+}
+
+test "only the copy that verx dev makes takes another guest" {
+    let text = "namespace guest_dev\n\npub const ON: bool = false\n"
+    assert !guest_dev_is_on(text) && guest_dev_is_on(switched_on(text)?)
+    // Else the app would open, and never take what is saved.
+    assert (try switched_on("pub const ON = false\n")) is .Err(Failed { text: said, .. }) && said.contains("guest_dev")
+}
+fn guest_dev_is_on(text: str) -> bool { text.contains("pub const ON: bool = true") }

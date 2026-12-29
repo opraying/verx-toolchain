@@ -1,0 +1,73 @@
+namespace verx
+
+const WITH_SHARE: str = "\"groups\": [\"group.org.example.demo\"], \"extensions\": { \"share\": { \"accepts\": [\"text\", \"url\"], \"ios\": \"cmd/share\", \"macos\": \"cmd/share_mac\" } }"
+
+/// The folders that the entitlements of a program name.
+fn groups_in(rights: [signing.Rights]) -> Vec<str> fails { plist.BadPlist } {
+    let out: Vec<str> = []
+    for r in rights { if plist.read(r.xml)?.at(GROUPS) is .Some(.List(all)) { for g in all { if g is .Text(t) { out.push(t.clone()) } } } }
+    out
+}
+
+test "an extension is an app of its own, inside the other" {
+    provide { std.sys.Host } {
+        let p = signed_app(WITH_SHARE)?
+        p.config.app.assets = ["pages"]
+        p.config.app.resources = .Some("pictures")
+        assert p.extensions(.LinuxX64).is_empty()
+        let phone = p.extensions(.IosArm64)
+        assert phone.len() == 1 && phone[0].config.app.id == "org.example.demo.share" && phone[0].config.app.slug == "demo-share" && phone[0].config.app.assets.is_empty() && phone[0].config.app.resources is .None
+        assert entry_of(phone[0].config.entry, .IosArm64)? == "cmd/share" && phone[0].place(.IosArm64) == "PlugIns/demo-share.appex" && p.place(.IosArm64).is_empty()
+        let mac = p.extensions(.MacArm64)
+        assert entry_of(mac[0].config.entry, .MacArm64)? == "cmd/share_mac" && mac[0].place(.MacArm64) == "Contents/PlugIns/demo-share.appex"
+        // Both may use the folder; the sandbox is only for the extension.
+        let (outer, inner) = (signer_of(p, .MacArm64, Papers {}, NOW)?, signer_of(mac[0], .MacArm64, Papers {}, NOW)?)
+        assert groups_in(outer.rights)? == ["group.org.example.demo"] && groups_in(inner.rights)? == ["group.org.example.demo"]
+        assert !plist.read(outer.rights[0].xml)?.is_true("com.apple.security.app-sandbox") && plist.read(inner.rights[0].xml)?.is_true("com.apple.security.app-sandbox")
+        assert simulated_rights(phone[0])?.contains("org.example.demo.share") && simulated_rights(phone[0])?.contains("group.org.example.demo")
+    }
+}
+
+test "an extension without a profile of its own is refused, and it is said how to name one" {
+    provide { std.sys.Host } {
+        let one = signed_app(WITH_SHARE)?.extensions(.IosArm64)[0].clone()
+        let said = try { let _ = signer_of(one, .IosArm64, papers("apple"), NOW)?; "" } catch { f => "${f.text}; ${f.hint}" }
+        assert said.contains("for the extension \"share\"") && said.contains("apple.extensions.share.mobileprovision") && said.contains("VERX_APPLE_MOBILEPROVISION_SHARE")
+    }
+}
+
+test "codesign leaves an extension the rights that are its own" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.os.temp_dir("tmp", "verx-codesign")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let app = tiny_app(dir, false)?
+        let one = fn_rights("com.example.outer")?
+        let two = fn_rights("com.example.inner")?
+        let options = signing.Options { rights: [signing.Rights { path: "", xml: one }, signing.Rights { path: "Contents/PlugIns/Share.appex", xml: two }] }
+        signing.sign_folder(app, options)?
+        sign_by_codesign(app, "-", options, false, dir)?
+        let _ = told_by(["codesign", "--verify", "--deep", "--strict", app.clone()])?
+        let (outer, inner) = (told_by(["codesign", "-d", "--entitlements", "-", "--xml", app.clone()])?, told_by(["codesign", "-d", "--entitlements", "-", "--xml", "$app/Contents/PlugIns/Share.appex"])?)
+        assert outer.contains("com.example.outer") && !outer.contains("com.example.inner")
+        assert inner.contains("com.example.inner") && !inner.contains("com.example.outer")
+    }
+}
+
+fn fn_rights(key: str) -> Vec<u8> fails { plist.BadPlist } { std.bytes.of_str(plist.write_xml(plist.dict([(key.clone(), .Flag(true))]))?) }
+
+test "an extension that is in no app, or not there, is told before anything is built" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/cmd/share")?
+        put("/a/cmd/share/package.blood", "Package {}")
+        let p = signed_app(WITH_SHARE)?
+        p.folder = "/a"
+        let f = Findings {}
+        look_at_extensions(mut f, p)
+        assert f.count(.Ok) == 1 && f.count(.Error) == 1 && f.all.any({ x => x.message.contains("apple.extensions.share.macos") })
+        p.config.entry.default = .None
+        let g = Findings {}
+        look_at_extensions(mut g, p)
+        assert g.all.any({ x => x.message.contains("there is no app for that system") })
+    }
+}

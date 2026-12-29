@@ -1,0 +1,49 @@
+namespace verx
+
+fn phone(id: str, state: str) -> Device { Device { id: id.clone(), name: "Phone $id", platform: "ios", kind: "device", state: state.clone(), arch: "arm64" } }
+
+fn no_phone(all: [Device], asked: Option<str>) -> str { try { let _ = phone_of(all, asked)?; "" } catch { f => "${f.text}; ${f.hint}" } }
+
+test "an app goes to the phone that was asked for, never to another one instead" {
+    let watch = Device { platform: "watchos", ..phone("W", "ready") }
+    let simulated = Device { kind: "simulator", ..phone("S", "ready") }
+    let all = [watch, simulated, phone("A", "unavailable"), phone("B", "ready"), phone("C", "ready")]
+    assert phone_of(all, .None)?.id == "B" && phone_of(all, .Some("Phone C"))?.id == "C"
+    assert no_phone(all, .Some("A")).contains("Phone A is unavailable") && no_phone(all, .Some("W")).contains("there is no iPhone or iPad")
+    assert no_phone(all[0..3], .None).contains("no iPhone or iPad is attached")
+    let line = launch_words(phone("B", "ready"), "org.example.demo", ["--page", "2"])
+    assert std.text.join(line, " ") == "xcrun devicectl device process launch --console --terminate-existing --device B org.example.demo -- --page 2"
+}
+
+fn unfit(profile: str, id: str) -> str {
+    let bytes: Option<Vec<u8>> = if profile.is_empty() { .None } else { .Some(std.bytes.of_str(profile)) }
+    try { fits(bytes, phone(id, "ready"))?; "" } catch { f => f.text.clone() }
+}
+
+test "a phone that is not in the profile is refused before anything is built" {
+    provide { std.sys.Host } {
+        let store = test_profile()?
+        let some = store.replace("<key>UUID</key>", "<key>ProvisionedDevices</key><array><string>B</string></array><key>UUID</key>")
+        assert unfit(some, "B").is_empty() && unfit(some, "C").contains("Phone C is not in the provisioning profile \"Test\"")
+        assert unfit(store, "B").contains("for the store") && unfit("", "B").contains("no provisioning profile")
+    }
+}
+
+test "codesign signs what lies in the app and the app, with the rights of the profile" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.os.temp_dir("tmp", "verx-codesign")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.write("$dir/test.mobileprovision", std.bytes.of_str(test_profile()?))?
+        let p = signed_app("\"ios\": { \"mobileprovision\": \"$dir/test.mobileprovision\" }")?
+        assert signer_of(p, .IosArm64, Papers { keychain: "auto" }, NOW)?.by_codesign.len() == 40
+        // `-` is ad hoc: no keychain is asked.
+        let Signer { rights, by_codesign, .. } = move signer_of(p, .IosArm64, Papers { keychain: "-" }, NOW)?
+        let app = tiny_app(dir, false)?
+        let options = signing.Options { hardened: true, rights }
+        signing.sign_folder(app, options)?
+        sign_by_codesign(app, by_codesign, options, true, dir)?
+        let _ = told_by(["codesign", "--verify", "--deep", "--strict", app.clone()])?
+        assert told_by(["codesign", "-d", "--entitlements", "-", "--xml", app.clone()])?.contains("9TESTTEAM1.org.example.demo")
+    }
+}

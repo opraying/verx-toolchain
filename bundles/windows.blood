@@ -1,0 +1,113 @@
+/// Apps of Windows: which file lies where, and the manifest of the program.
+namespace bundles
+
+/// What Windows wants to know of a program before it starts.
+pub struct Manifest {
+    /// The name of the program, without `.exe`.
+    pub name: str
+    pub description: str
+    /// Up to four numbers; what comes after a `-` or `+` is left out.
+    pub version: str
+    /// `x64` or `arm64`.
+    pub arch: str
+    /// `per-monitor-v2`, `per-monitor`, `system` or `unaware`.
+    pub dpi_awareness: str
+    pub utf8: bool
+    /// The classes of the libraries beside the program: Windows finds them by nothing else.
+    pub served: Vec<Served> = []
+}
+
+/// A library, by its path from the program, and the names of the classes of the Windows Runtime in it, each with its threads: `both`…
+@derive(Eq, Show)
+pub struct Served { pub file: str, pub classes: Vec<(str, str)> }
+
+fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+/// `1.4.0-beta` as 1, 4, 0 and 0.
+fn numbers(version: str) -> Vec<u32> fails { Wrong } {
+    let parts = ((version.split("-"))[0].split("+"))[0].split(".")
+    let text = "\"$version\" in \"app.version\" cannot be the version of a program for Windows: it takes up to four numbers, each 65535 at most"
+    if parts.len() > 4 { fail wrong(text) }
+    let out: Vec<u32> = []
+    for i in 0..4u64 { out.push(if i < parts.len() { (try { std.num.parse_u16(parts[i])? } catch { _ => fail wrong(text) }).to_u32() } else { 0 }) }
+    out
+}
+
+fn four(version: str) -> str fails { Wrong } { let n = numbers(version)?; "${n[0]}.${n[1]}.${n[2]}.${n[3]}" }
+
+pub fn Manifest.xml(m: Manifest) -> str fails { Wrong } {
+    let processor = match m.arch { "x64" => "amd64", "arm64" => "arm64", _ => fail wrong("\"${m.arch}\" is no processor that an app for Windows is made for: x64 or arm64") }
+    let dpi = match m.dpi_awareness {
+        "per-monitor-v2" => "PerMonitorV2"
+        "per-monitor" => "PerMonitor"
+        "system" => "System"
+        "unaware" => "unaware"
+        _ => fail wrong("\"${m.dpi_awareness}\" in \"windows.dpi_awareness\" is not known: per-monitor-v2, per-monitor, system or unaware")
+    }
+    // For Windows from before it knew the other one.
+    let old = match m.dpi_awareness { "system" => "true", "unaware" => "false", _ => "true/pm" }
+    let page = if m.utf8 { "\n      <activeCodePage xmlns=\"http://schemas.microsoft.com/SMI/2019/WindowsSettings\">UTF-8</activeCodePage>" } else { "" }
+    let served = ""
+    for s in m.served {
+        served.push("\n  <file name=\"${xml(s.file)}\">")
+        for c in s.classes { served.push("\n    <activatableClass name=\"${xml(c.0)}\" threadingModel=\"${xml(c.1)}\" xmlns=\"urn:schemas-microsoft-com:winrt.v1\"/>") }
+        served.push("\n  </file>")
+    }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>
+<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">
+  <assemblyIdentity version=\"${four(m.version)?}\" processorArchitecture=\"$processor\" name=\"${xml(m.name)}\" type=\"win32\"/>
+  <description>${xml(m.description)}</description>$served
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>
+    </dependentAssembly>
+  </dependency>
+  <compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\">
+    <application>
+      <supportedOS Id=\"{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\"/>
+      <maxversiontested Id=\"10.0.26100.0\"/>
+    </application>
+  </compatibility>
+  <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">
+    <windowsSettings>
+      <dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">$old</dpiAware>
+      <dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">$dpi</dpiAwareness>$page
+      <longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>
+"
+}
+
+/// The parts of an app for Windows.
+pub struct WindowsApp {
+    /// The file name of the program, without `.exe`.
+    pub slug: str
+    pub program: Source
+    /// The file .ico, for what shows it without looking into the program.
+    pub icon: Option<Vec<u8>>
+    /// What lies beside the program: the app finds it there.
+    pub files: Tree
+    /// The libraries that the app brings along.
+    pub libraries: Tree
+}
+
+/// The app in one folder that runs wherever it is unpacked.
+pub fn WindowsApp.portable(move a: WindowsApp, folder: str) -> Tree fails { Wrong } {
+    one_name("the name of the program", a.slug)?
+    one_name("the folder of the app", folder)?
+    let WindowsApp { slug, program, icon, files, libraries } = move a
+    let t = Tree.new()
+    t.add("$slug.exe", move program, PROGRAM)?
+    if move icon is .Some(i) { t.bytes("$slug.ico", move i)? }
+    t.take(move files, "")?
+    t.take(move libraries, "")?
+    (move t).within(folder)?
+}

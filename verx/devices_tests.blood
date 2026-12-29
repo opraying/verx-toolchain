@@ -1,0 +1,43 @@
+namespace verx
+
+fn ids(all: Vec<Device>) -> Vec<str> { ["${d.platform} ${d.kind} ${d.state} ${d.id} ${d.name}" for d in all] }
+
+test "simulators, with their system and whether they are on" {
+    let said = "{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-27-2\":[{\"udid\":\"A\",\"state\":\"Booted\",\"name\":\"iPhone 18\"},{\"udid\":\"B\",\"state\":\"Shutdown\",\"name\":\"iPad\"}],\"com.apple.CoreSimulator.SimRuntime.xrOS-27-2\":[{\"udid\":\"C\",\"state\":\"Shutdown\",\"name\":\"Vision\"}]}}"
+    let all = simulators_in(said, "arm64")?
+    assert ids(all) == ["ios simulator ready A iPhone 18", "ios simulator shutdown B iPad", "visionos simulator shutdown C Vision"] && all[0].os == "27.2"
+    assert (try { let _ = simulators_in("{}", "arm64")?; "" } catch { f => f.text.clone() }).contains("simctl did not answer")
+}
+
+/// A device as devicectl tells of it today.
+fn told_phone(id: str, tunnel: str, way: str, reality: str) -> str { "{\"hardwareProperties\":{\"udid\":\"$id\",\"platform\":\"iOS\",\"reality\":\"$reality\"},\"deviceProperties\":{\"name\":\"Phone $id\",\"osVersionNumber\":\"27.0\"},\"connectionProperties\":{\"tunnelState\":\"$tunnel\",\"pairingState\":\"paired\"$way}}" }
+
+test "attached phones, and none that is only simulated" {
+    let way = ",\"transportType\":\"wired\""
+    let newer = "{\"properties\":{\"hardware\":{\"udid\":\"N\",\"platform\":\"iOS\",\"reality\":\"physical\"},\"software\":{\"name\":\"Phone N\"},\"connection\":{\"state\":\"connected\",\"transportType\":\"wired\",\"pairingState\":\"paired\"}}}"
+    let said = "{\"result\":{\"devices\":[${told_phone("A", "connected", way, "physical")},${told_phone("B", "disconnected", way, "physical")},${told_phone("C", "unavailable", "", "physical")},${told_phone("S", "disconnected", way, "simulated")},$newer]}}"
+    assert ids(phones_in(said)?) == ["ios device ready A Phone A", "ios device ready B Phone B", "ios device unavailable C Phone C", "ios device ready N Phone N"]
+    assert (try { let _ = phones_in("no")?; "" } catch { f => f.text.clone() }).contains("devicectl did not answer")
+}
+
+test "what adb tells, without its heading" {
+    let said = "* daemon started successfully\nList of devices attached\nemulator-5554          device product:sdk model:sdk_gphone64 device:emu transport_id:1\nR58 unauthorized usb:1\n\n"
+    assert ids(androids_in(said)) == ["android emulator ready emulator-5554 sdk gphone64", "android device unauthorized R58 R58"]
+}
+
+test "what adb tells of devices that are not ready, and of one in the network" {
+    let said = "List of devices attached\r\nadb-R58-abc (2)._adb-tls-connect._tcp device product:p model:Pixel_9 device:tokay transport_id:4\r\nR59  no permissions (user in plugdev group; are your udev rules wrong?); see [http://developer.android.com/tools/device.html] usb:1-1\r\nR60 offline device:tokay\r\nadb server version (41) doesn't match this client (39); killing...\r\n"
+    assert ids(androids_in(said)) == ["android device ready adb-R58-abc (2)._adb-tls-connect._tcp Pixel 9", "android device no permissions R59 R59", "android device offline R60 tokay"]
+    assert arch_of("arm64-v8a") == "arm64" && arch_of("armeabi-v7a") == "arm" && arch_of("x86_64") == "x86_64"
+}
+
+test "this machine is always there, and adb is looked for where the SDK is" {
+    let linux = verx_toolchain.Host { system: .Linux, arch: .X64 }
+    provide { verx_toolchain.Machine.Drawing(verx_toolchain.Drawn { host: linux, variables: [("ANDROID_HOME", "/sdk"), ("PATH", "/bin:/usr/bin")], files: [("/sdk/platform-tools/adb", "")] }) } { assert adb() == .Some("/sdk/platform-tools/adb") }
+    provide { verx_toolchain.Machine.Drawing(verx_toolchain.Drawn { host: linux, variables: [("PATH", "/bin:/usr/bin")], files: [("/usr/bin/adb", "")] }) } { assert adb() == .Some("/usr/bin/adb") }
+    provide { verx_toolchain.Machine.Drawing(verx_toolchain.Drawn { host: linux }) } { assert adb() is .None }
+    let a = Around { all: [this_one(linux)], troubles: ["iPhones: \"x\""] }
+    let v = std.json.Value.parse(a.json())?
+    assert v.get("ok")?.as_bool() == .Some(true) && v.get("count")?.as_u64() == .Some(1) && v.get("devices")?.at(0)?.get("id")?.as_str() == .Some("linux-x64") && v.get("warnings")?.len() == 1
+    assert a.text().contains("[ready] linux-x64 (desktop, linux/x64) — Local Linux (x64)")
+}

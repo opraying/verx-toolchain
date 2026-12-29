@@ -1,0 +1,68 @@
+namespace bundles
+
+/// Writes down what `std.sys.MemFs` cannot do, and does nothing.
+layer Disk.Noted: Disk {
+    fn link(_to: str, _path: str) fails { std.sys.IoError } {}
+    fn allow(_file: std.os.Fd, _mode: u32) fails { std.sys.IoError } {}
+}
+
+/// The name is one that tar on a Mac does not write in another way: it would take ä apart.
+fn small() -> Tree fails { Wrong } {
+    let t = Tree.new()
+    t.text("bin/run", "#!/bin/sh\necho it runs\n", PROGRAM)?
+    t.text("share/画 b.txt", "text")?
+    t.text("share/none", "")?
+    t.folder("share/empty")?
+    t.link("share/run", "../bin/run")?
+    t
+}
+
+test "a folder is replaced as a whole, and what fails leaves the old one" {
+    provide { std.sys.MemFs, Disk.Noted } {
+        std.sys.Fs.make_dir_all("/out/App")?
+        std.sys.Fs.write("/out/App/old", [1u8])?
+        let bad = small()?
+        bad.file("gone", "/no/such/file")?
+        assert (try { bad.write_to("/out/App")?; "" } catch { w => w.text.clone() }).contains("/no/such/file")
+        assert std.sys.Fs.exists("/out/App/old")? && std.sys.Fs.list("/out")?.len() == 1
+        small()?.write_to("/out/App")?
+        assert !std.sys.Fs.exists("/out/App/old")? && std.sys.Fs.read_text("/out/App/share/画 b.txt")? == "text"
+        assert std.sys.Fs.list("/out")?.len() == 1 && std.sys.Fs.exists("/out/App/share/empty")?
+    }
+}
+
+test "an archive that fails leaves no file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out")?
+        let t = small()?
+        t.file("gone", "/no/such/file")?
+        assert !(try { t.write_zip("/out/a.zip")?; "" } catch { w => w.text.clone() }).is_empty()
+        assert !(try { t.write_tar_gz("/out/a.tar.gz")?; "" } catch { w => w.text.clone() }).is_empty()
+        assert std.sys.Fs.list("/out")?.is_empty()
+    }
+}
+
+test "the same files are the same archive, wherever they come from" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/in/d")?
+        std.sys.Fs.write("/in/d/b", std.bytes.of_str("bb"))?
+        std.sys.Fs.write("/in/a", [0xCFu8, 0xFA, 0xED, 0xFE, 0, 0, 0, 0])?
+        let t = Tree.new()
+        t.collect("", "/in")?
+        // The first bytes say that it is a program.
+        assert paths(t) == ["a", "d", "d/b"] && t.items()[0].mode == PROGRAM && t.items()[2].mode == PLAIN
+        let u = Tree.new()
+        u.bytes("a", [0xCFu8, 0xFA, 0xED, 0xFE, 0, 0, 0, 0], PROGRAM)?
+        u.folder("d")?
+        u.text("d/b", "bb")?
+        t.write_zip("/1.zip")?
+        u.write_zip("/2.zip")?
+        assert std.sys.Fs.read("/1.zip")? == std.sys.Fs.read("/2.zip")?
+        t.write_tar_gz("/1.tgz")?
+        u.write_tar_gz("/2.tgz")?
+        assert std.sys.Fs.read("/1.tgz")? == std.sys.Fs.read("/2.tgz")?
+        t.write_deb(deb(), "/1.deb")?
+        u.write_deb(deb(), "/2.deb")?
+        assert std.sys.Fs.read("/1.deb")? == std.sys.Fs.read("/2.deb")?
+    }
+}

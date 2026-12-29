@@ -1,0 +1,116 @@
+/// JSON with comments and with commas after the last item.
+namespace verx_config
+
+/// What is wrong with a file, for whoever wrote it.
+@derive(Eq, Show)
+pub struct Wrong { pub text: str }
+
+const QUOTE: u8 = 34u8
+const BACKSLASH: u8 = 92u8
+const SLASH: u8 = 47u8
+const STAR: u8 = 42u8
+const NEWLINE: u8 = 10u8
+const SPACE: u8 = 32u8
+
+fn is_space(b: u8) -> bool { b == SPACE || b == 9u8 || b == 13u8 || b == NEWLINE }
+
+/// "line 3, column 7" of a place in the text.
+fn place(bytes: [u8], at: u64) -> str {
+    let line = 1u64
+    let column = 1u64
+    let i = 0u64
+    while i < at && i < bytes.len() {
+        if bytes[i] == NEWLINE { line += 1; column = 1 } else { column += 1 }
+        i += 1
+    }
+    "line $line, column $column"
+}
+
+/// The end of the string that begins at `from`, after its closing quote.
+fn after_string(bytes: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < bytes.len() {
+        if bytes[i] == BACKSLASH { i += 2; continue }
+        if bytes[i] == QUOTE { return i + 1 }
+        i += 1
+    }
+    bytes.len()
+}
+
+/// The same text as JSON. What goes is replaced by spaces, so that every place stays what it was.
+fn plain(bytes: [u8]) -> Vec<u8> fails { Wrong } {
+    let out: Vec<u8> = [b for b in bytes]
+    let n = bytes.len()
+    let i = 0u64
+    if n >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+        while i < 3 { out[i] = SPACE; i += 1 }
+    }
+    // The last comma, as long as nothing but spaces and comments came after it.
+    let comma: Option<u64> = .None
+    while i < n {
+        let b = bytes[i]
+        if b == QUOTE { comma = .None; i = after_string(bytes, i); continue }
+        if b == SLASH && i + 1 < n && bytes[i + 1] == SLASH {
+            while i < n && bytes[i] != NEWLINE { out[i] = SPACE; i += 1 }
+            continue
+        }
+        if b == SLASH && i + 1 < n && bytes[i + 1] == STAR {
+            let from = i
+            i += 2
+            while i + 1 < n && !(bytes[i] == STAR && bytes[i + 1] == SLASH) { i += 1 }
+            if i + 1 >= n { fail Wrong { text: "${place(bytes, from)}: this comment has no end" } }
+            i += 2
+            let j = from
+            while j < i { if bytes[j] != NEWLINE { out[j] = SPACE }; j += 1 }
+            continue
+        }
+        if b == 44u8 { comma = .Some(i) } else if b == 125u8 || b == 93u8 {
+            if comma is .Some(c) { out[c] = SPACE }
+            comma = .None
+        } else if !is_space(b) { comma = .None }
+        i += 1
+    }
+    out
+}
+
+/// Two members with one name: which of them counts would be a guess.
+fn once(v: std.json.Value, at: str) fails { Wrong } {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let here = under(at, keys[i])
+                for j in 0..i { if keys[j] == keys[i] { fail Wrong { text: "\"$here\" is written twice" } } }
+                once(values[i], here)?
+            }
+        }
+        .List { items } => { for i in 0..items.len() { once(items[i], "$at[$i]")? } }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {}
+    }
+}
+
+/// "line 3, column 7" of the first text that says `value` after the key `section`, for what is found wrong only later. Nothing if it is not there.
+pub fn place_of(text: str, section: str, value: str) -> Option<str> {
+    let bytes = std.bytes.of_str(text)
+    let clean = plain(bytes) catch { _ => return .None }
+    let (inside, i) = (false, 0u64)
+    while i < clean.len() {
+        if clean[i] != QUOTE { i += 1; continue }
+        let end = after_string(clean, i)
+        let said = if end > i + 2 { std.bytes.to_str(clean[i + 1..end - 1].to_vec()) ?? "" } else { "" }
+        if inside && said == value { return .Some(place(bytes, i)) }
+        if said == section { inside = true }
+        i = end
+    }
+    .None
+}
+
+fn under(at: str, key: str) -> str { if at.is_empty() { key.clone() } else { "$at.$key" } }
+
+/// The value that the text has.
+pub fn parse(text: str) -> std.json.Value fails { Wrong } {
+    let bytes = std.bytes.of_str(text)
+    let clean = plain(bytes)?
+    let v = try { std.json.Value.parse_bytes(clean)? } catch { bad => fail Wrong { text: "${place(bytes, bad.at)}: this is not JSON" } }
+    once(v, "")?
+    v
+}

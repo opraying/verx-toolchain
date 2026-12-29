@@ -1,0 +1,206 @@
+/// What can be read off programs and apps that are there: how they were signed, by whom, and for what they were built.
+/// Nothing is checked here, that is `verify.blood`.
+namespace signing
+
+/// The signature of one program. `names` are those of the certificates in it, the one that signed first; none if it is ad hoc.
+@derive(Eq, Show)
+pub struct Signature {
+    pub identifier: str
+    pub names: Vec<str>
+    pub team: str
+    pub hardened: bool
+    /// Seconds since 1970, as a server of Apple's saw the signature; none without a time stamp.
+    pub stamped_at: Option<i64> = .None
+    /// The entitlements, in XML; empty if there are none.
+    pub rights: Vec<u8>
+    /// Whether they are there in DER too, which iOS 15 and later read.
+    pub in_der: bool
+    /// The hash that stands for the program, in hexadecimal.
+    pub cdhash: str
+}
+
+/// A program for one processor. The versions are empty if it does not say them.
+@derive(Eq, Show)
+pub struct Program {
+    pub processor: str
+    /// `macos`, `ios`, `ios-simulator` and so on.
+    pub system: str
+    pub oldest: str
+    pub sdk: str
+    /// As crash reports write it: small letters with four dashes. Empty if there is none.
+    pub uuid: str
+    pub is_library: bool
+    /// None if it was never signed.
+    pub signature: Option<Signature>
+}
+
+/// Whether the file is a program or a library of a system of Apple.
+pub fn is_program(bytes: [u8]) -> bool { is_macho(bytes) }
+
+/// The programs in an image, one for each processor, in the order of the file.
+pub fn look(image: [u8]) -> Vec<Program> fails { SignError } {
+    let out: Vec<Program> = []
+    for s in slices(image)? {
+        let part = image[s.offset..s.offset + s.size]
+        let file = binfmt.parse_macho64(part) ?? (fail bad("a damaged Mach-O file; build it again"))
+        let (system, oldest, sdk) = built_for(part, file)
+        out.push(Program {
+            processor: processor(s), system, oldest, sdk
+            uuid: match file.uuid { .Some(u) => dashed(std.enc.hex_str(u)), .None => "" }
+            is_library: file.header.filetype != binfmt.MH_EXECUTE
+            signature: signature_of(part, file)
+        })
+    }
+    out
+}
+
+/// The one of them that speaks for all, as `codesign` chooses it.
+pub fn speaking(all: Vec<Program>) -> u64 {
+    let best = 0
+    for i in 1..all.len() { if all[i].processor.starts_with("arm64") && (!all[best].processor.starts_with("arm64") || all[i].processor > all[best].processor) { best = i } }
+    best
+}
+
+fn dashed(hex: str) -> str { "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}" }
+
+/// 14.2.1 as `14.2.1`, and 14.0.0 as `14.0`.
+fn version_text(v: u32) -> str {
+    let last = v & 255
+    "${v >> 16}.${v >> 8 & 255}${if last == 0 { "" } else { ".$last" }}"
+}
+
+fn built_for(image: [u8], file: binfmt.Mach64File) -> (str, str, str) {
+    if file.build is .Some(b) {
+        let system = match b.platform {
+            1 => "macos", 2 => "ios", 3 => "tvos", 4 => "watchos", 6 => "mac-catalyst", 7 => "ios-simulator"
+            8 => "tvos-simulator", 9 => "watchos-simulator", 11 => "visionos", 12 => "visionos-simulator", _ => "platform ${b.platform}"
+        }
+        return (system, version_text(b.minos), version_text(b.sdk))
+    }
+    // Older programs say it in a command for each system.
+    let old: [(u32, str); 4] = [(0x24, "macos"), (0x25, "ios"), (0x2F, "tvos"), (0x30, "watchos")]
+    for o in old {
+        if command_at(image, file, o.0) is .Some(at) { return (o.1.clone(), version_text(binfmt.u32_le(image, at + 8) ?? 0), version_text(binfmt.u32_le(image, at + 12) ?? 0)) }
+    }
+    ("", "", "")
+}
+
+fn text_from(bytes: [u8], at: u64) -> str {
+    let end = at
+    while end < bytes.len && bytes[end] != 0 { end += 1 }
+    if at > bytes.len { "" } else { std.text.from_utf8_lossy(bytes[at..end]) }
+}
+
+fn signature_of(image: [u8], file: binfmt.Mach64File) -> Option<Signature> {
+    if file.code_signature.is_none() { return .None }
+    let parts = binfmt.signature_parts(file)?
+    let table = binfmt.span(image, parts.dataoff, parts.datasize)?
+    if binfmt.u32_be(table, 0)? != binfmt.CS_SUPERBLOB_MAGIC { return .None }
+    // One that has only SHA-1 is old, but it still says who signed.
+    let cd = directory_of(table) ?? blob_at(table, 0)?
+    if cd.len < 44 { return .None }
+    let team_at = if binfmt.u32_be(cd, 8)? >= 0x2_0200 { binfmt.u32_be(cd, 48)?.to_u64() } else { 0 }
+    let hash = if cd[37] == binfmt.CS_HASHTYPE_SHA256 { std.enc.hex_str(std.crypto.sha256(cd))[0..40].clone() } else { std.enc.hex_str(std.crypto.sha1(cd)) }
+    let rights: Vec<u8> = []
+    if blob_at(table, SLOT_ENTITLEMENTS) is .Some(b) && b.len > 8 { rights = b[8..b.len].to_vec() }
+    let names: Vec<str> = []
+    let stamped: Option<i64> = .None
+    if blob_at(table, SLOT_CMS) is .Some(b) && b.len > 8 {
+        names = names_in(b[8..b.len]) ?? []
+        stamped = stamped_at(b[8..b.len])
+        // Something signed, though it cannot be told who.
+        if names.is_empty() { names.push("a certificate that cannot be read") }
+    }
+    .Some(Signature {
+        identifier: text_from(cd, binfmt.u32_be(cd, 20)?.to_u64()), names
+        team: if team_at == 0 { "" } else { text_from(cd, team_at) }
+        hardened: binfmt.u32_be(cd, 12)? & RUNTIME != 0
+        stamped_at: stamped
+        rights, in_der: blob_at(table, SLOT_ENTITLEMENTS_DER).is_some(), cdhash: hash
+    })
+}
+
+/// A value as `piece_at` reads it, and where the next one begins. Apple's own tools leave the length of the outer values open,
+/// which DER does not know: such a value goes on until one that is all zero.
+fn open_at(src: [u8], at: u64, end: u64, depth: u64) -> Option<(Piece, u64)> {
+    if at + 2 > end || end > src.len || depth > 16 { return .None }
+    if src[at + 1] != 0x80 {
+        let p = piece_at(src, at, end)?
+        return .Some((p, p.end))
+    }
+    let next = at + 2
+    while next + 2 <= end {
+        if src[next] == 0 && src[next + 1] == 0 { return .Some((Piece { tag: src[at], from: at, body: at + 2, end: next }, next + 2)) }
+        next = open_at(src, next, end, depth + 1)?.1
+    }
+    .None
+}
+
+fn within(src: [u8], p: Piece) -> Option<Vec<Piece>> {
+    let out: Vec<Piece> = []
+    let at = p.body
+    while at < p.end {
+        let (found, next) = open_at(src, at, p.end, 0)?
+        out.push(found)
+        at = next
+    }
+    .Some(out)
+}
+
+/// The names of the certificates in a CMS message: the one that signed, the one that signed that, and so on.
+fn names_in(src: [u8]) -> Option<Vec<str>> {
+    let (whole, _) = open_at(src, 0, src.len, 0)?
+    let message = within(src, within(src, whole)?.get(1) ?? (return .None))?.get(0) ?? (return .None)
+    let parts = within(src, message)?
+    let there: Vec<Certificate> = []
+    for p in parts {
+        if p.tag != DER_FIRST { continue }
+        for c in within(src, p)? { if certificate_of(src[c.from..c.end]) is .Some(read) { there.push(read) } }
+    }
+    let signer = within(src, parts[parts.len() - 1])?.get(0) ?? (return .None)
+    let by = within(src, within(src, signer)?.get(1) ?? (return .None))?
+    if by.len() != 2 { return .None }
+    let out: Vec<str> = []
+    let next = there.find_index { c => std.bytes.eq(c.issuer, src[by[0].from..by[0].end]) && std.bytes.eq(c.serial, src[by[1].from..by[1].end]) }
+    while next is .Some(at) && out.len() < 16 {
+        out.push(there[at].name.clone())
+        if there[at].issuer == there[at].subject { break }
+        next = there.find_index { c => c.subject == there[at].issuer }
+    }
+    .Some(out)
+}
+
+/// Code in an app that has a signature of its own, by its path in the app; the app itself is `""`.
+pub struct Code {
+    pub path: str
+    /// The file with its program, and the property list if it is a bundle.
+    pub program: str
+    pub info: Option<str>
+    pub is_library: bool
+    pub signature: Option<Signature>
+}
+
+/// All code of an app, each before what is in it. What is signed again gets back what this says it had.
+pub fn code_in(mut files: Vec<Entry>) -> Vec<Code> fails { SignError } {
+    sort_files(mut files)?
+    let out: Vec<Code> = []
+    code_at(files, "", mut out)?
+    out
+}
+
+fn code_at(files: Vec<Entry>, base: str, mut out: Vec<Code>) fails { SignError } {
+    let l = layout_of(files, base, false)?
+    let main = under(l.root, l.main)
+    out.push(code_of(files, base, main, .Some(under(l.root, l.info)))?)
+    for i in inner_code(files, l) {
+        let path = under(l.root, i.path)
+        if i.is_bundle { code_at(files, path, mut out)? } else { out.push(code_of(files, path, path, .None)?) }
+    }
+}
+
+fn code_of(files: Vec<Entry>, path: str, program: str, info: Option<str>) -> Code fails { SignError } {
+    let all = try { look(file_at(files, program) ?? b"")? } catch { SignError { why, .. } => fail SignError { path: program.clone(), why } }
+    let at = speaking(all)
+    let is_library = all[at].is_library
+    Code { path: path.clone(), program: program.clone(), info: match info { .Some(i) => .Some(i.clone()), .None => .None }, is_library, signature: match all[at].signature { .Some(s) => .Some(s.clone()), .None => .None } }
+}

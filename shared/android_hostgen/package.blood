@@ -1,0 +1,7 @@
+/// Writes the classes that go into an app for Android: `scripts/android.py`, and later mbt-xtool.
+Package {
+    name: "android_hostgen"
+    version: "0.1.0"
+    entry: "android_hostgen.main"
+    deps: []
+}

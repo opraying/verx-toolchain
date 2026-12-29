@@ -1,0 +1,29 @@
+namespace verx
+
+fn words_of(text: str) -> Vec<str> { match worded(text, 3) { .Some(w) => w.words.clone(), .None => [] } }
+
+test "a value in a function can be another without compiling, and what is compared or fixed cannot" {
+    let text = "namespace a\n/// \"no\"\nconst A: str = \"fixed\"\nstruct S { a: str = \"fixed\" }\n@export(\"fixed\")\nfn f(m: M, mut u: ui.Ui) -> str needs { X } {\n    u.text(\"one\", \"\")\n    let b = Button { label: if m.on { \"two\" } else { \"three\" }, kind: .Big }\n    match m.s { \"fixed\" => \"four\", .Some(\"fixed\") => {}, B { a: \"fixed\" } => .Some(\"five\"), _ => {} }\n    if m.s is .Some(\"fixed\") || m.s is \"fixed\" { c\"fixed\" }\n    for x in [(\"six\", 1)] {}\n    \"fixed\"\n}\n"
+    assert words_of(text) == ["one", "", "two", "three", "four", "five", "six"]
+}
+
+test "what stands between the values of a string is a word, and the values are code" {
+    let text = "fn f() { u.text(\"a $$n b $${if x { \"c\" } else { g(\"d\") }}, $$$$1\\n\", s) }"
+    assert words_of(text) == ["a ", " b ", "c", "d", ", $$1\n"]
+}
+
+test "other words leave the code as it is, and other code does not" {
+    let one = "fn f() { u.text(\"Read it\", \"p-2\") }\n"
+    let (file, none) = renewed(one, .None, 7)
+    assert none is .None && file.starts_with("fn f() { u.text(verx_word_7(0), verx_word_7(1)) }\n")
+    let (after, some) = renewed(one.replace("Read it", "\\\"读\\\" $$$$ \\\\ a longer one"), .Some(file.clone()), 7)
+    let .Some(f) = some else { assert false; return }
+    assert table_in(file) == .Some(f.was.clone()) && table_in(after) == .Some(f.now.clone()) && f.now.contains("\"读\" $$ \\ a longer one")
+    assert renewed(one.replace("text", "test"), .Some(file.clone()), 7).1 is .None
+    assert renewed(one.replace("p-2", std.text.repeat("p", 9000)), .Some(file.clone()), 7).1 is .None
+    let guest = std.bytes.of_str("xx${f.was}yy")
+    let fresh = [f.clone()]
+    assert put_words(mut guest, fresh) && std.text.from_utf8_lossy(guest.view_of()) == "xx${f.now}yy"
+    // It is another guest now.
+    assert !put_words(mut guest, fresh)
+}

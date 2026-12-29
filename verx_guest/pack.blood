@@ -1,0 +1,238 @@
+/// What is done to a guest after the compiler, for our interpreter.
+///
+/// Blood's runtime has functions whose meaning is fixed and which run very often. A build with symbols says which they are: their numbers go into a section of our own,
+/// `blood.native` (pairs of the number of a function and its place in `natives.tsv` of `guest_vm`, then where the allocator keeps its list), and the names are taken out again. The functions
+/// stay in the file, so any other engine runs it as before, and ours too, if it does not know the number.
+namespace verx_guest
+
+/// An instruction, as far as it is told apart here.
+@derive(Eq)
+enum Step { Local(u64, u8), Plain(u8), With(u8, i64), Memory(u8, u64, u64), Jumps(Vec<u64>), Vector(Vec<u64>), Lanes(u64, str) }
+
+/// The function as a list of instructions; none if it has one that is not expected here.
+fn steps(d: [u8]) -> Option<Vec<Step>> fails { Damaged } {
+    let out: Vec<Step> = []
+    let at: u64 = 0
+    for _ in 0..number(d, mut at)? { let n = number(d, mut at)?; out.push(.Local(n, byte(d, mut at)?)) }
+    while at < d.len() {
+        let op = byte(d, mut at)?
+        if op >= 0x02u8 && op <= 0x04u8 { out.push(.With(op, byte(d, mut at)?.to_i64())) }
+        else if op == 0x0cu8 || op == 0x0du8 || op == 0x10u8 || op >= 0x20u8 && op <= 0x24u8 || op == 0x3fu8 || op == 0x40u8 { out.push(.With(op, number(d, mut at)?.to_i64())) }
+        else if op >= 0x28u8 && op <= 0x3eu8 { let align = number(d, mut at)?; out.push(.Memory(op, align, number(d, mut at)?)) }
+        else if op == 0x41u8 || op == 0x42u8 { out.push(.With(op, signed(d, mut at)?)) }
+        else if op == 0x0eu8 { let to: Vec<u64> = []; for _ in 0..number(d, mut at)? + 1 { to.push(number(d, mut at)?) }; out.push(.Jumps(to)) }
+        else if op == 0xfcu8 {
+            let n = number(d, mut at)?
+            if n != 10 && n != 11 { return .None }
+            for _ in 0..12 - n { let _ = byte(d, mut at)? }
+            out.push(.With(op, n.to_i64()))
+        }
+        else if op == 0xfdu8 {
+            let n = number(d, mut at)?
+            if n < 12 || n == 92 || n == 93 { let align = number(d, mut at)?; out.push(.Vector([n, align, number(d, mut at)?])) }
+            else if n == 12 || n == 13 {
+                let lanes: Vec<u8> = []
+                for _ in 0..16 { lanes.push(byte(d, mut at)?) }
+                out.push(.Lanes(n, std.enc.hex_str(lanes.view_of())))
+            }
+            else if n >= 21 && n <= 34 { out.push(.Vector([n, byte(d, mut at)?.to_u64()])) }
+            else if n >= 84 && n <= 91 { return .None }
+            else { out.push(.Vector([n])) }
+        }
+        else if op <= 0x01u8 || op == 0x05u8 || op == 0x0bu8 || op == 0x0fu8 || op == 0x1au8 || op == 0x1bu8 || op >= 0x45u8 && op <= 0xc4u8 { out.push(.Plain(op)) }
+        else { return .None }
+    }
+    .Some(out)
+}
+
+/// Written as Python wrote it, for the prints above were made of that.
+fn Step.written(s: Step) -> str {
+    match s {
+        .Local(n, t) => "('local', $n, $t)", .Plain(op) => "($op,)", .With(op, n) => "($op, $n)", .Memory(op, align, offset) => "($op, $align, $offset)"
+        .Jumps(to) => "(14, ${std.text.join(to.map({ n => "$n" }), ", ")})", .Vector(all) => "(253, ${std.text.join(all.map({ n => "$n" }), ", ")})", .Lanes(n, hex) => "(253, $n, '$hex')"
+    }
+}
+
+/// A print of a function and of the helpers it calls. Where its data lies and the numbers of functions differ from guest to guest and are not in it.
+///
+/// LLVM writes the jumps of the one that calls others a little differently in each guest. Of that one the print has only what it reads, writes and calls, which is how its arguments and
+/// its answer lie in memory; what it finds is decided in the helpers, and those have to be the same, instruction by instruction.
+fn print_of(d: [u8], p: Parts, table: Natives, called: Map<u64, str>, f: u64, params: u64) -> str fails { Damaged } {
+    if f < p.hosts || f - p.hosts >= p.codes.len() { fail Damaged {} }
+    let (from, end) = p.codes[f - p.hosts]
+    let listed = steps(d[from..end])? ?? return ""
+    let helpers: Vec<(str, u64)> = []
+    let read: Vec<u64> = []
+    for s in listed {
+        if s is .With(0x10u8, n) && called.lookup(n.to_u64()) is .Some(name) && table.is_helper(name) && !helpers.any({ h => h.1 == n.to_u64() }) { helpers.push((name.clone(), n.to_u64())) }
+        if s is .With(0x20u8, n) && n.to_u64() < params && !read.contains(n.to_u64()) { read.push(n.to_u64()) }
+    }
+    // An argument that nobody reads is not passed properly either.
+    if read.len() != params { return "" }
+    let words: Vec<str> = []
+    if helpers.is_empty() {
+        for s in listed {
+            words.push(match s { .With(0x10u8, _) => "(16, 'function')", .With(0x41u8, n) if n >= 1024 && n < 536_870_912 => "(65, 'data')", _ => s.written() })
+        }
+    } else {
+        for s in listed {
+            let word = match s {
+                .With(0x10u8, n) => "(16, '${match called.lookup(n.to_u64()) { .Some(name) => name.clone(), .None => "function" }}')"
+                .Memory(_, _, _) | .Vector(_) | .Lanes(_, _) | .With(0xfcu8, _) => s.written()
+                _ => continue
+            }
+            if !words.contains(word) { words.push(word) }
+        }
+        words.sort()
+        // As Python writes a text in a list.
+        words = [if w.contains("'") { "\"$w\"" } else { "'$w'" } for w in words]
+        for name in table.helpers { for h in helpers { if h.0 == name { words.push("'${print_of(d, p, table, called, h.1, 0)?}'") } } }
+    }
+    let hash: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(std.bytes.of_str("[${std.text.join(words, ", ")}]").view_of(), mut hash)
+    std.enc.hex_str(hash)[0..32].clone()
+}
+
+/// Static data begins here; what is below are small numbers.
+const DATA: u64 = 1024
+
+/// Where the list of free blocks lies for an allocator's function, and a print of all else in it. Addresses of data and numbers of functions differ from guest to guest; everything that
+/// decides what the function does is in the print.
+fn heap_of(d: [u8]) -> Option<(u64, str)> fails { Damaged } {
+    let listed = steps(d)? ?? return .None
+    let top: u64 = 0
+    for s in listed { if s is .Memory(_, _, offset) && offset >= DATA && offset > top { top = offset } }
+    if top == 0 { return .None }
+    // The last of its parts, the map of the bins, is the only one of 64 bits.
+    if top < 232 { return .None }
+    let base = top - 232
+    // Written as Python wrote it, for the prints above were made of that.
+    let words = [match s {
+        .With(op, n) => if op == 0x10u8 { "(16, 'function')" } else if op == 0x41u8 && n >= 1024 && n < 536_870_912 { "(65, '${part(base, n.to_u64(), "data")}')" } else { "($op, $n)" }
+        .Memory(op, align, offset) => if offset >= DATA { "($op, $align, '${part(base, offset, "elsewhere")}')" } else { "($op, $align, $offset)" }
+        _ => s.written()
+    } for s in listed]
+    let text = "[${std.text.join(words, ", ")}]"
+    let hash: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(std.bytes.of_str(text).view_of(), mut hash)
+    .Some((base, std.enc.hex_str(hash)[0..32].clone()))
+}
+
+fn part(base: u64, at: u64, other: str) -> str {
+    if at == base { "start" } else if at == base + 4 { "bump" } else if at == base + 8 { "top_free" } else if at == base + 12 { "bins" } else if at == base + 232 { "map" } else { other.clone() }
+}
+
+fn named(p: Parts, short: Map<str, u64>, name: str) -> Option<u64> { match p.names.lookup(name) { .Some(f) => .Some(f), .None => short.lookup(name) } }
+
+/// A guest as it goes into an app, but for what it asks for: see `with_needs`.
+pub struct Packed {
+    pub bytes: Vec<u8>
+    /// The functions that the interpreter does itself.
+    pub native: Vec<str>
+    /// Worth saying, though the guest is right.
+    pub notes: Vec<str>
+}
+
+/// The guest without its names and with our section.
+pub fn pack(d: [u8], p: Parts, table: Natives) -> Packed fails { Damaged, Trouble } {
+    // LLVM puts `.llvm.` and a number behind the names of some functions that only one file knows.
+    let short: Map<str, u64> = Map.new()
+    for name in p.names.keys() { if place_of(name, ".llvm.") is .Some(i) { short.insert(name[0..i].clone(), p.names.get(name) ?? 0) } }
+    // Behind the name of a function of Blood stands `$` and a number that is another in each guest.
+    let called: Map<u64, str> = Map.new()
+    for name in p.names.keys() {
+        let words = name.split("$")
+        if words.len() < 2 || !name.starts_with("blood$$std.") { continue }
+        let plain = "${words[0]}$$${words[1]}"
+        let f = p.names.get(name) ?? 0
+        if table.is_read(plain) { short.insert(plain.clone(), f); called.insert(f, plain) } else if plain.starts_with("blood$$std.json_") { called.insert(f, plain) }
+    }
+    let notes: Vec<str> = []
+    let bases: Vec<u64> = []
+    let parts: u64 = 0
+    for n in table.all {
+        if n.sure != Sure.Heap { continue }
+        parts += 1
+        let name = n.name
+        let f = named(p, short, name) ?? continue
+        if f < p.hosts || f - p.hosts >= p.codes.len() { fail Damaged {} }
+        let (from, end) = p.codes[f - p.hosts]
+        match heap_of(d[from..end])? {
+            .Some((base, print)) if n.prints.contains(print) => bases.push(base)
+            .Some((_, print)) => notes.push("$name is not the one that gen/guest_vm/heap.c was written after: $print")
+            .None => notes.push("$name is not the one that gen/guest_vm/heap.c was written after")
+        }
+    }
+    // All or none: they work on the same list.
+    let whole = !bases.is_empty() && bases.len() == parts && bases.all({ b => b == bases[0] })
+    let content: Vec<u8> = []
+    let found: Vec<str> = []
+    for n in table.all {
+        let f = named(p, short, n.name) ?? continue
+        if !whole && n.sure == Sure.Heap { continue }
+        if f >= p.of.len() { fail Damaged {} }
+        let t = p.types[p.of[f]].clone()
+        if n.sure == Sure.Reads {
+            let print = if t.params == n.params && t.results == n.results { print_of(d, p, table, called, f, n.params.len())? } else { "another type" }
+            if !n.prints.contains(print) { notes.push("${n.name} is not the one that gen/guest_vm/json.c was written after: $print"); continue }
+        }
+        if t.params != n.params || t.results != n.results { fail trouble("${n.name} has another type than it should", "This Blood compiles it otherwise than the one that the interpreter was written for: compare it with guest/vm") }
+        put_number(f, mut content)
+        put_number(n.place, mut content)
+        found.push(n.name.clone())
+    }
+    let ours: Vec<u8> = []
+    put_number(found.len(), mut ours)
+    ours.push_bytes(content.view_of())
+    put_number(if whole { bases[0] } else { 0 }, mut ours)
+    let out = d[0..HEAD].to_vec()
+    for s in p.all { if s.kind != 0u8 { out.push_bytes(d[s.from..s.end]) } }
+    put_section("blood.native", ours.view_of(), mut out)
+    Packed { bytes: out, native: found, notes }
+}
+
+/// The guest with a section that says which operations its code asks for. `guest_host` asks no further then. In another one those that it can do without.
+pub fn with_needs(packed: [u8], needs: [crossing.Op], may: [crossing.Op]) -> Vec<u8> {
+    let out = packed.to_vec()
+    put_section("blood.needs", crossing.bytes_of_ops(needs).view_of(), mut out)
+    if !may.is_empty() { put_section("blood.may", crossing.bytes_of_ops(may).view_of(), mut out) }
+    put_section(ID, std.crypto.sha256(out)[0..8], mut out)
+    out
+}
+
+/// Tells one guest from another, for the names that are kept of it: the first bytes of the sum of all before it.
+const ID: str = "blood.id"
+
+/// 16 digits, as reports say it: `guest 0123456789abcdef: …`. None in a guest that was not made in full.
+pub fn id_of(d: [u8]) -> Option<str> {
+    let p = Parts.read(d) catch { _ => return .None }
+    for s in p.all { if s.kind == 0u8 && s.name == ID && s.end - s.from >= 8 { return .Some(std.enc.hex_str(d[s.end - 8..s.end])) } }
+    .None
+}
+
+/// How many bytes of code each package has in the guest, the largest first. What belongs to none of them, like the allocator, is the standard library's.
+pub fn shares(p: Parts, packages: [str]) -> Vec<(str, u64)> {
+    let known = packages.to_vec()
+    // The longest first: `blood$guest_ui.…` is not of `ui`.
+    known.sort_by(|a: str, b: str| b.len().cmp(a.len()))
+    let sizes: Map<str, u64> = Map.new()
+    for name in p.names.keys() {
+        let f = p.names.get(name) ?? 0
+        if f < p.hosts || f - p.hosts >= p.codes.len() { continue }
+        let (from, end) = p.codes[f - p.hosts]
+        let owner = "std"
+        for k in known { if belongs(name, k) { owner = k.clone(); break } }
+        let was = sizes.get(owner) ?? 0
+        sizes.insert(owner, was + (end - from))
+    }
+    let out = [(k.clone(), sizes.get(k) ?? 0) for k in sizes.keys()]
+    out.sort_by(|a: (str, u64), b: (str, u64)| b.1.cmp(a.1))
+    out
+}
+
+/// `blood$PACKAGE_…` or `blood$PACKAGE.SPACE_…`
+fn belongs(name: str, package: str) -> bool {
+    let n = START.len() + package.len()
+    name.len() > n && name.starts_with(START) && name[START.len()..n] == package && (name.byte(n) == '.' || name.byte(n) == '_')
+}
+const START: str = "blood$$"

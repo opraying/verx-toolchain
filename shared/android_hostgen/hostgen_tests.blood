@@ -1,0 +1,40 @@
+namespace android_hostgen
+
+const VIEW: str = "class blood/sub/View\nsuper android/view/View\nctor (Landroid/content/Context;)V\nmethod onDraw (Landroid/graphics/Canvas;)V on_draw super\nmethod shown ([JZ)I shown abstract Landroid/webkit/JavascriptInterface;\n"
+
+test "a stub is read" {
+    let read = read_stub(VIEW)
+    let .Some(s) = read else {
+        assert false
+        return
+    }
+    assert s.name == "blood/sub/View" && s.parent == "android/view/View"
+    assert s.methods.len() == 2 && s.methods[1].annotations.len() == 1
+    assert s.table() == "onDraw (Landroid/graphics/Canvas;)V s\nshown ([JZ)I a\n"
+}
+
+test "what is no stub is not" {
+    assert read_stub("class a/B\nsuper c/D\n") is .None
+    assert read_stub("class a/B\nsuper c/D\nctor ()V\nmethod only two\n") is .None
+}
+
+test "the types of a signature" {
+    let all = takes("(I[JLjava/lang/String;[[Lx/Y;D)V")
+    assert all.len() == 5
+    assert all[1] == "[J" && all[2] == "Ljava/lang/String;" && all[3] == "[[Lx/Y;" && all[4] == "D"
+}
+
+test "a class file begins as one" {
+    let read = read_stub(VIEW)
+    let .Some(s) = read else {
+        assert false
+        return
+    }
+    let b = s.class_file("app")
+    assert b[0] == 0xca && b[1] == 0xfe && b[2] == 0xba && b[3] == 0xbe && b[7] == 49
+}
+
+test "only whole names count as used" {
+    assert has(std.bytes.of_str("x blood.sub.View\0"), "blood.sub.View")
+    assert !has(std.bytes.of_str("x blood.sub.ViewGroup"), "blood.sub.View")
+}

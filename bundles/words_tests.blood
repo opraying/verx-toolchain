@@ -1,0 +1,124 @@
+namespace bundles
+
+fn deb() -> Deb { Deb { package: "field-notes", version: "1.4.0", arch: "arm64", maintainer: "A B <a@example.org>", depends: ["libgtk-4-1", "libasound2 | libasound2t64"], description: "Notes from outside\nWith pictures.\n\nAnd sound." } }
+
+fn refusal(d: Deb) -> str { try { let _ = d.control(1)?; "" } catch { w => w.text.clone() } }
+
+test "the control file of a .deb" {
+    assert deb().control(1025)? == "Package: field-notes\nVersion: 1.4.0\nArchitecture: arm64\nMaintainer: A B <a@example.org>\nInstalled-Size: 2\nDepends: libgtk-4-1, libasound2 | libasound2t64\nSection: misc\nPriority: optional\nDescription: Notes from outside\n With pictures.\n .\n And sound.\n"
+    let d = deb()
+    d.maintainer = "A\nDepends: evil"
+    assert refusal(d).contains("one line")
+    d.maintainer = ""
+    assert refusal(d).contains("linux.maintainer")
+    d = deb()
+    d.version = "v1"
+    assert refusal(d).contains("app.version")
+    d = deb()
+    d.arch = "x64"
+    assert refusal(d).contains("amd64")
+    d = deb()
+    d.depends = ["a, b"]
+    assert refusal(d).contains("linux.depends")
+    assert deb_name("field_notes")? == "field-notes" && (try { deb_name("x")? } catch { w => w.text.clone() }).contains("app.slug")
+}
+
+test "the packages that a program needs" {
+    let n = needs_of(["libgtk-4.so.1", "libgio-2.0.so.0", "libglib-2.0.so.0", "libc.so.6", "libfoo.so.3"], ["libsoup-3.0-0", "libgtk-4-1"])
+    assert n.packages == ["libsoup-3.0-0", "libgtk-4-1", "libglib2.0-0"] && n.unknown == ["libfoo.so.3"]
+}
+
+fn linux(slug: str) -> LinuxApp {
+    LinuxApp { name: "Field \\ Notes", slug: slug.clone(), id: "org.example.notes", description: "Notes\nmore", categories: ["Office", "GTK"], wm_class: "org.example.notes", program: .Bytes { data: [1u8] }, icon: .None, files: Tree.new(), libraries: Tree.new() }
+}
+
+fn paths(t: Tree) -> Vec<str> { [i.path.clone() for i in t.items()] }
+
+fn content(t: Tree, path: str) -> str { match t.find(path) { .Some(i) => match i.source { .Bytes { data } => std.text.from_utf8(data) ?? "", _ => "" }, .None => "" } }
+
+test "an app for Linux, unpacked and installed" {
+    let a = linux("field notes")
+    a.files.text("notes.wasm", "w")?
+    let t = (move a).portable("field-notes-linux-x64")?
+    assert paths(t) == ["field-notes-linux-x64/bin/field notes", "field-notes-linux-x64/share/field notes/notes.wasm", "field-notes-linux-x64/share/applications/org.example.notes.desktop"]
+    assert content(t, "field-notes-linux-x64/share/applications/org.example.notes.desktop") == "[Desktop Entry]\nType=Application\nVersion=1.0\nName=Field \\\\ Notes\nComment=Notes\nExec=\"field notes\"\nTerminal=false\nCategories=Office;GTK;\nStartupWMClass=org.example.notes\n"
+    let b = linux("notes")
+    b.files.text("notes.wasm", "w")?
+    b.libraries.text("libfoo.so.3", "l")?
+    b.icon = .Some(.Svg { data: std.bytes.of_str("<svg/>") })
+    let u = (move b).installed("notes")?
+    assert paths(u) == ["usr/bin/notes", "usr/lib/notes/lib/notes", "usr/lib/notes/lib/libfoo.so.3", "usr/lib/notes/share/notes/notes.wasm", "usr/share/applications/org.example.notes.desktop", "usr/share/icons/hicolor/scalable/apps/org.example.notes.svg"]
+    assert content(u, "usr/bin/notes").contains("exec \"$$home/lib/notes\" \"$$@\"") && content(u, "usr/share/applications/org.example.notes.desktop").contains("Icon=org.example.notes")
+    for bad in ["a$$(id)", "a\"b", "-a", "a/b"] { assert !(try { let _ = linux(bad).portable("x")?; "" } catch { w => w.text.clone() }).is_empty() }
+}
+
+fn manifest() -> Manifest { Manifest { name: "notes", description: "Notes & <more>", version: "1.4.0-beta", arch: "x64", dpi_awareness: "per-monitor-v2", utf8: true } }
+
+fn unfit(m: Manifest) -> str { try { let _ = m.xml()?; "" } catch { w => w.text.clone() } }
+
+test "the manifest of a program for Windows" {
+    let s = manifest().xml()?
+    for part in ["version=\"1.4.0.0\" processorArchitecture=\"amd64\"", "Notes &amp; &lt;more&gt;", ">PerMonitorV2<", ">UTF-8<", ">true/pm<", "longPathAware"] { assert s.contains(part) }
+    let m = manifest()
+    m.utf8 = false
+    assert !m.xml()?.contains("UTF-8<")
+    m.version = "1.70000"
+    assert unfit(m).contains("app.version")
+    m = manifest()
+    m.dpi_awareness = "some"
+    assert unfit(m).contains("windows.dpi_awareness")
+}
+
+fn info() -> AppleInfo { AppleInfo { name: "Notes", id: "org.example.notes", version: "1.4.0", build: 7, slug: "notes", min_os: "15.0", copyright: "", reasons: [("NSCameraUsageDescription", "for covers")], has_icon: true } }
+
+test "what an app says of itself to macOS and iOS" {
+    let m = info().mac("public.app-category.productivity")
+    assert m.get_view("CFBundleVersion") is .Some(.Str { value }) && value == "7"
+    assert m.get_view("CFBundleIconFile") is .Some(.Str { value }) && value == "notes.icns"
+    assert m.get_view("NSCameraUsageDescription") is .Some(_) && m.get_view("NSHumanReadableCopyright") is .None
+    let p = PhoneInfo { simulator: true, devices: ["iphone", "ipad"], orientations: ["portrait"], multiple_scenes: false }
+    let v = info().phone(p)?
+    let icons = v.get_view("CFBundleIcons~ipad") ?? return assert false
+    assert std.text.show(icons).contains("AppIcon83.5x83.5") && std.text.show(v).contains("\"UIDeviceFamily\":[1,2]")
+    assert v.get_view("ITSAppUsesNonExemptEncryption") is .None
+    p.orientations = ["sideways"]
+    assert (try { let _ = info().phone(p)?; "" } catch { w => w.text.clone() }).contains("apple.ios.orientations")
+}
+
+test "what the file of an app says goes over what we say" {
+    let v = merged(std.json.Value.parse("{\"a\":{\"b\":1,\"c\":2},\"d\":[1]}")?, std.json.Value.parse("{\"a\":{\"c\":3,\"e\":4},\"d\":[2],\"f\":true}")?)
+    assert std.text.show(v) == "{\"a\":{\"b\":1,\"c\":3,\"e\":4},\"d\":[2],\"f\":true}"
+}
+
+fn apple() -> AppleApp { AppleApp { name: "Notes", slug: "notes", program: .Bytes { data: [1u8] }, info: [2u8], icon: .None, files: Tree.new(), frameworks: Tree.new() } }
+
+test "where the files of an app for macOS and iOS lie" {
+    let a = apple()
+    a.files.text("notes.wasm", "w")?
+    a.frameworks.text("F.framework/F", "f", PROGRAM)?
+    assert paths((move a).mac()?) == ["Notes.app/Contents/MacOS/notes", "Notes.app/Contents/Resources/notes.wasm", "Notes.app/Contents/Frameworks/F.framework/F", "Notes.app/Contents/Info.plist", "Notes.app/Contents/PkgInfo"]
+    let b = apple()
+    b.files.text("notes.wasm", "w")?
+    let p = PhoneParts { profile: .Some(.Bytes { data: [] }) }
+    assert paths((move b).phone(move p)?) == ["Notes.app/notes", "Notes.app/embedded.mobileprovision", "Notes.app/notes.wasm", "Notes.app/Info.plist", "Notes.app/PkgInfo"]
+    let c = apple()
+    c.files.text("info.plist", "")?
+    assert (try { let _ = (move c).phone(PhoneParts {})?; "" } catch { w => w.text.clone() }).contains("one file")
+    let d = apple()
+    d.name = "a/b"
+    assert (try { let _ = (move d).mac()?; "" } catch { w => w.text.clone() }).contains("without /")
+}
+
+test "an extension says what it takes, and lies in the app as an app of its own" {
+    let e = ExtensionInfo { kind: "share", class: "Take", accepts: ["text", "image"] }
+    let v = info().extension(e, .Some(PhoneInfo { simulator: false, devices: ["ipad"], orientations: [], multiple_scenes: false }))?
+    let said = std.text.show(v)
+    assert said.contains("\"CFBundlePackageType\":\"XPC!\"") && said.contains("\"NSExtensionPrincipalClass\":\"Take\"") && said.contains("com.apple.share-services")
+    assert said.contains("NSExtensionActivationSupportsText\":true") && said.contains("NSExtensionActivationSupportsImageWithMaxCount") && !said.contains("SupportsFile")
+    assert v.get_view("UILaunchScreen") is .None && v.get_view("UIDeviceFamily") is .Some(_) && info().extension(e, .None)?.get_view("LSMinimumSystemVersion") is .Some(_)
+    e.accepts = ["smell"]
+    assert (try { let _ = info().extension(e, .None)?; "" } catch { w => w.text.clone() }).contains("smell")
+    let a = apple()
+    a.ending = ".appex"
+    assert paths((move a).phone(PhoneParts {})?) == ["Notes.appex/notes", "Notes.appex/Info.plist"]
+}

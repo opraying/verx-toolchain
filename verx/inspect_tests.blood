@@ -1,0 +1,174 @@
+namespace verx
+
+/// The words of a program as a linker leaves it: for arm64, with a UUID, the system that it is for, and the names of two functions.
+/// `first` is 0x800 behind its start, `second` 0x40 further.
+fn tiny_program(platform: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_words(mut b, [0xFEED_FACF, 0x0100_000C, 0, 2, 7, 392, 0x85, 0])
+    tiny_segment(mut b, "__PAGEZERO", 0, 0x1_0000_0000, 0, 0, 0)
+    tiny_segment(mut b, "__TEXT", 0x1_0000_0000, 0x4000, 0, 0x4000, 1)
+    tiny_name(mut b, "__text")
+    tiny_name(mut b, "__TEXT")
+    for n in [0x1_0000_0800u64, 0x100] { b.push_u64_le(n) }
+    push_words(mut b, [0x800, 2, 0, 0, 0x8000_0400, 0, 0, 0])
+    tiny_segment(mut b, "__LINKEDIT", 0x1_0000_4000, 0x4000, 0x4000, 24, 0)
+    push_words(mut b, [0x1B, 24])
+    for i in 0..16u64 { b.push_byte(i.to_u8() + 1) }
+    push_words(mut b, [0x32, 24, platform, 0xF_0000, 0x1B_0200, 0])
+    push_words(mut b, [0x8000_0028, 24, 0x800, 0, 0, 0])
+    push_words(mut b, [2, 24, 0x1000, 2, 0x1100, 15])
+    b.resize(0x4018, 0)
+    let names: [(u64, u32); 2] = [(0x800, 1), (0x840, 8)]
+    for i in 0..2u64 {
+        b.put_u32_le(0x1000 + 16 * i, names[i].1)
+        b.put_u32_le(0x1004 + 16 * i, 0x010F)
+        b.put_u64_le(0x1008 + 16 * i, 0x1_0000_0000 + names[i].0)
+    }
+    let out = b.into_vec()
+    let text = b"\0_first\0second\0"
+    for i in 0..text.len { out[0x1100 + i] = text[i] }
+    out
+}
+
+fn push_words(mut b: std.bytes.Bytes, all: [u32]) { for w in all { b.push_u32_le(w) } }
+
+fn tiny_segment(mut b: std.bytes.Bytes, name: str, address: u64, size: u64, offset: u64, length: u64, sections: u32) {
+    b.push_u32_le(0x19)
+    b.push_u32_le(72 + 80 * sections)
+    tiny_name(mut b, name)
+    for n in [address, size, offset, length] { b.push_u64_le(n) }
+    for n in [5u32, 5, sections, 0] { b.push_u32_le(n) }
+}
+
+fn tiny_name(mut b: std.bytes.Bytes, name: str) {
+    b.push_str(name)
+    for _ in name.len()..16 { b.push_byte(0) }
+}
+
+fn tiny_info(id: str, program: str) -> str { "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>$program</string><key>CFBundleIdentifier</key><string>$id</string><key>CFBundleName</key><string>Demo</string><key>CFBundleShortVersionString</key><string>1.2</string><key>CFBundleVersion</key><string>7</string><key>LSMinimumSystemVersion</key><string>15.0</string></dict></plist>" }
+
+const SMALL_RIGHTS: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>com.apple.security.device.camera</key><true/></dict></plist>\n"
+
+/// A guest without functions that says it asks for two operations and can do without a third.
+fn tiny_guest() -> Vec<u8> {
+    let ops: Vec<crossing.Op> = [crossing.Op { id: i, name: "a.B.c$i" } for i in 1..4u64]
+    verx_guest.with_needs(b"\0asm\x01\0\0\0", ops.view_of()[0..2], ops.view_of()[2..3])
+}
+
+/// An app for macOS or an iPhone at `dir/Demo.app`, with an extension in it. Not signed.
+fn tiny_app(dir: str, phone: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let app = "$dir/Demo.app"
+    let (root, programs) = if phone { (app.clone(), app.clone()) } else { ("$app/Contents", "$app/Contents/MacOS") }
+    let more = "$root/PlugIns/Share.appex"
+    let inner = if phone { more.clone() } else { "$more/Contents" }
+    for d in ["$programs", "$root/Resources", if phone { inner.clone() } else { "$inner/MacOS" }] { std.sys.Fs.make_dir_all(d)? }
+    put("$root/Info.plist", tiny_info("org.example.demo", "demo"))
+    put("$inner/Info.plist", tiny_info("org.example.demo.share", "share"))
+    std.sys.Fs.write("$programs/demo", tiny_program(if phone { 2 } else { 1 }))?
+    std.sys.Fs.write(if phone { "$inner/share" } else { "$inner/MacOS/share" }, tiny_program(if phone { 2 } else { 1 }))?
+    std.sys.Fs.write("$root/Resources/notes.wasm", tiny_guest())?
+    app
+}
+
+fn not_seen(path: str) -> str needs { std.sys.Fs } { try { let _ = see(path, NOW)?; "" } catch { f => "${f.text}; ${f.hint}" } }
+
+test "an app is told of, and it is seen when it was changed after it was signed" {
+    provide { std.sys.MemFs } {
+        let app = tiny_app("/a", false)?
+        assert see(app, NOW)?.field("signed") == "false" && see(app, NOW)?.field("signature_valid").is_empty()
+        signing.sign_folder(app, signing.Options { hardened: true, rights: [signing.Rights { path: "", xml: std.bytes.of_str(SMALL_RIGHTS) }] })?
+        let s = see(app, NOW)?
+        for f in [("bundle_id", "org.example.demo"), ("version", "1.2 (7)"), ("min_os", "15.0"), ("macho_platform", "macos"), ("architectures", "arm64"), ("signature", "ad hoc"), ("hardened_runtime", "true"), ("signature_valid", "true"), ("name", "Demo"), ("sdk", "27.2")] { assert s.field(f.0) == f.1 }
+        assert s.guests.len() == 1 && s.guests[0].needs == .Some(2) && s.guests[0].may == 1 && s.guests[0].size == tiny_guest().len()
+        let v = std.json.Value.parse(s.json(app))?
+        assert v.get("ok")?.as_bool() == .Some(true) && v.get("entitlements")?.get("com.apple.security.device.camera")?.as_bool() == .Some(true)
+        assert v.get("fields")?.get("bundle_id")?.as_str() == .Some("org.example.demo") && v.get("guests")?.at(0)?.get("operations")?.as_u64() == .Some(2)
+        assert s.text(app).contains("asks for 2 operations and can do without 1 more")
+
+        put("$app/Contents/Resources/notes.wasm", "x")
+        let bent = see(app, NOW)?
+        assert bent.field("signature_valid") == "false" && bent.problems[0].path == "Contents/Resources/notes.wasm" && bent.warnings[0].contains("no Wasm")
+        assert bent.text(app).contains("[BROKEN] Contents/Resources/notes.wasm: changed")
+    }
+}
+
+test "an iPhone app that the store put on a Mac is found in its wrapper" {
+    provide { std.sys.MemFs } {
+        let own = tiny_app("/w/Demo.app/Wrapper", true)?
+        put("/w/Demo.app/Wrapper/iTunesMetadata.plist", "x")
+        signing.sign_folder(own, signing.Options {})?
+        let s = see("/w/Demo.app", NOW)?
+        assert s.field("layout") == "iOS (.app)" && s.field("signature_valid") == "true" && s.field("cdhash") == see(own, NOW)?.field("cdhash")
+    }
+}
+
+test "in an .ipa and a disk image it is the same app" {
+    provide { std.sys.MemFs } {
+        for phone in [false, true] {
+            let app = tiny_app(if phone { "/p" } else { "/m" }, phone)?
+            signing.sign_folder(app, signing.Options {})?
+            let own = see(app, NOW)?
+            let t = bundles.Tree.new()
+            for e in signing.read_folder(app)? { if e.content is .File(b) { t.bytes("Demo.app/${e.path}", b.clone(), if e.executable { bundles.PROGRAM } else { bundles.PLAIN })? } }
+            let package = if phone { "/a.ipa" } else { "/a.dmg" }
+            if phone { bundles.write_ipa(move t, package)? } else { t.write_dmg("Demo 1.2", package)? }
+            let s = see(package, NOW)?
+            for k in ["bundle_id", "cdhash", "signature_valid", "size", "macho_platform"] { assert s.field(k) == own.field(k) && !s.field(k).is_empty() }
+            assert s.field("bundle") == "Demo.app" && s.guests.len() == 1
+            if phone { assert s.warnings.any({ w => w.contains("no provisioning profile") }) } else { assert s.field("volume") == "Demo 1.2" }
+        }
+    }
+}
+
+test "packages for Linux say what they need" {
+    provide { std.sys.MemFs } {
+        let elf = b"\x7fELF\x02\x01\x01".to_vec()
+        while elf.len() < 18 { elf.push(0) }
+        elf.push_bytes([183u8, 0])
+        while elf.len() < 64 { elf.push(0) }
+        elf.push_bytes("\0GLIBC_2.17\0GLIBC_2.34\0GLIBC_2.4\0")
+        let t = bundles.Tree.new()
+        t.bytes("usr/bin/demo", elf, bundles.PROGRAM)?
+        t.text("usr/share/applications/org.example.demo.desktop", "[Desktop Entry]\nName=Demo App\n")?
+        t.write_tar_gz("/a.tar.gz")?
+        t.write_deb(bundles.Deb { package: "demo", version: "1.2.0", arch: "arm64", maintainer: "A <a@example.org>", depends: ["libc6"], description: "x" }, "/a.deb")?
+        for path in ["/a.tar.gz", "/a.deb"] {
+            let s = see(path, NOW)?
+            assert s.field("architectures") == "aarch64" && s.field("min_glibc") == "2.34" && s.field("binaries") == "usr/bin/demo"
+            assert s.field("bundle_id") == if path == "/a.deb" { "demo" } else { "org.example.demo" }
+        }
+        assert see("/a.deb", NOW)?.field("depends") == "libc6" && see("/a.tar.gz", NOW)?.field("name") == "Demo App"
+    }
+}
+
+test "what cannot be read is said, and why" {
+    provide { std.sys.MemFs } {
+        for name in ["/a.apk", "/a.msix", "/a.rpm"] { put(name, "x"); assert not_seen(name).contains("yet") }
+        put("/a.exe", "x")
+        assert not_seen("/a.exe").contains("no program for Windows")
+        put("/a.txt", "x")
+        assert not_seen("/a.txt").contains("does not know what") && not_seen("/none").contains("there is no /none")
+        for name in ["/a.ipa", "/a.dmg", "/a.deb", "/a.tar.gz", "/a.wasm"] { put(name, "nothing of the kind"); assert not_seen(name).contains(name) }
+        std.sys.Fs.make_dir_all("/b.app/Contents")?
+        put("/b.app/Contents/x", "x")
+        assert not_seen("/b.app").contains("no Info.plist")
+        put("/a.plist", tiny_info("a", "b"))
+        assert see("/a.plist", NOW)?.json("/a.plist").contains("\"CFBundleIdentifier\": \"a\"")
+    }
+}
+
+test "codesign and plutil say the same of an app of the system" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let app = "/System/Applications/Calculator.app"
+        if !there(app) { return }
+        let s = see(app, NOW)?
+        let c = std.sys.command("/bin/sh")
+        c.args = ["-c", "codesign -dv --verbose=4 \"$$1\" 2>&1; plutil -extract CFBundleIdentifier raw -o - \"$$1/Contents/Info.plist\"", "sh", app.clone()]
+        let said = std.sys.Process.run_status(c)?.stdout
+        let lines = said.split("\n")
+        for f in [("Identifier=", "signature_id"), ("CDHash=", "cdhash"), ("", "bundle_id")] { assert lines.contains("${f.0}${s.field(f.1)}") && !s.field(f.1).is_empty() }
+        assert lines.contains("Authority=${s.field("signature")}")
+        assert s.field("architectures").contains("arm64e")
+    }
+}

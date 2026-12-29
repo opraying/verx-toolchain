@@ -1,0 +1,427 @@
+/// Where the tools are. Each rule says where it looked when it finds nothing, and never takes an old one in silence.
+namespace verx_toolchain
+
+/// What a program is called on the way to it, when several versions are installed beside each other.
+const NEWEST_LLVM: u64 = 30
+const OLDEST_LLVM: u64 = 19
+
+pub const NDK_MAJOR: u64 = 30
+pub const NDK_REVISION: str = "30.0.16248370"
+pub const BUILD_TOOLS: str = "35.0.0"
+pub const PLATFORM: str = "android-35"
+
+fn is_file(path: str) -> bool needs { Machine } { Machine.at(path) is .Some(.File) }
+fn is_folder(path: str) -> bool needs { Machine } { Machine.at(path) is .Some(.Folder) }
+
+/// The first of these variables that is set, and its name.
+fn first_variable(names: [str]) -> Option<(str, str)> needs { Machine } {
+    for n in names { if Machine.variable(n) is .Some(v) { return .Some((n.clone(), v)) } }
+    .None
+}
+
+/// The folders of PATH.
+fn on_path() -> Vec<str> needs { Machine } {
+    match Machine.variable("PATH") { .Some(p) => std.path.split_paths_in(Machine.host().flavor(), p), .None => [] }
+}
+
+/// Folders with LLVM, the one that was named first, then PATH, then where packages of a system put it.
+fn llvm_folders() -> Vec<str> needs { Machine } {
+    let host = Machine.host()
+    let out: Vec<str> = []
+    for v in ["VERX_LLVM_BIN", "DEV_LLVM_BIN"] { if Machine.variable(v) is .Some(dir) { out.push(dir) } }
+    // Apple's clang knows neither Wasm nor lld, so the folder of the system comes last on a Mac.
+    for dir in on_path() { if !(host.system is .MacOs && dir == "/usr/bin") { out.push(dir.clone()) } }
+    match host.system {
+        .MacOs => {
+            for n in Machine.names("/nix/store") { if n.contains("dev-llvm") { out.push("/nix/store/$n/bin") } }
+            for n in ["llvm", "lld", "lld@23"] { out.push("/opt/homebrew/opt/$n/bin") }
+            out.push("/usr/bin")
+        }
+        .Linux => for n in Machine.names("/usr/lib") { if n.starts_with("llvm-") { out.push("/usr/lib/$n/bin") } }
+        .Windows => if Machine.variable("ProgramFiles") is .Some(p) { out.push(host.join(p, "LLVM/bin")) }
+    }
+    out
+}
+
+/// A program of LLVM. `VERX_` with its name in capitals says which one to take.
+pub fn find_llvm(name: str) -> str needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    let variable = "VERX_${std.text.upper(name.replace("-", "_"))}"
+    if Machine.variable(variable) is .Some(path) {
+        if is_file(path) { return path }
+        fail Trouble { what: "$variable is $path, and there is no such file", fix: "Correct $variable or unset it." }
+    }
+    let folders = llvm_folders()
+    for dir in folders {
+        let path = host.join(dir, host.program(name))
+        if is_file(path) { return path }
+    }
+    // Debian and Ubuntu put the number of the version behind the name.
+    if host.system is .Linux {
+        for i in 0..NEWEST_LLVM - OLDEST_LLVM + 1 {
+            for dir in folders {
+                let path = host.join(dir, "$name-${NEWEST_LLVM - i}")
+                if is_file(path) { return path }
+            }
+        }
+    }
+    let how = match host.system { .MacOs => "brew install llvm lld", .Linux => "apt install clang-20 lld-20 llvm-20", .Windows => "winget install LLVM.LLVM" }
+    fail Trouble { what: "$name is not on PATH nor where LLVM usually is", fix: "Install LLVM: $how. VERX_LLVM_BIN names a folder with it, $variable the program itself." }
+}
+
+/// The first whole number behind the word "version" or "LLD", as the programs of LLVM say it.
+pub fn major_version(said: str) -> Option<u64> {
+    for word in ["version ", "LLD "] {
+        let at = said.find(word) ?? continue
+        let from = at + word.len()
+        let to = from
+        while to < said.len() && said.byte(to) >= '0' && said.byte(to) <= '9' { to += 1 }
+        if to > from { return .Some(std.text.parse_u64(said[from..to]) ?? (return .None)) }
+    }
+    .None
+}
+
+fn at_least(path: str, name: str, least: u64) needs { Machine } fails { Trouble } {
+    let said = Machine.says([path.clone(), "--version"]) ?? (fail Trouble { what: "$path does not run", fix: "Install LLVM again, or name another $name with VERX_${std.text.upper(name.replace("-", "_"))}." })
+    let has = major_version(said) ?? 0
+    if has < least { fail Trouble { what: "$path is version $has, and $least or newer is needed", fix: "Install a newer LLVM; VERX_LLVM_BIN names the folder with it." } }
+}
+
+/// The clang that reads what Blood writes for another system.
+pub fn find_clang() -> str needs { Machine } fails { Trouble } {
+    let path = find_llvm("clang")?
+    at_least(path, "clang", OLDEST_LLVM)?
+    path
+}
+
+/// The linker for Wasm. On Linux 20 is enough; elsewhere what Blood writes needs 23.
+pub fn find_wasm_linker() -> str needs { Machine } fails { Trouble } {
+    let least: u64 = if Machine.host().system is .Linux { 20 } else { 23 }
+    if Machine.variable("BLOOD_WASM_LD") is .Some(path) {
+        if !is_file(path) { fail Trouble { what: "BLOOD_WASM_LD is $path, and there is no such file", fix: "Correct BLOOD_WASM_LD or unset it." } }
+        at_least(path, "wasm-ld", least)?
+        return path
+    }
+    // An older one may be earlier on PATH than the one that Homebrew keeps aside.
+    let aside = "/opt/homebrew/opt/lld@23/bin/wasm-ld"
+    let path = if Machine.host().system is .MacOs && Machine.variable("VERX_WASM_LD") is .None && is_file(aside) { aside } else { find_llvm("wasm-ld")? }
+    at_least(path, "wasm-ld", least)?
+    path
+}
+
+/// The program `blood`.
+pub fn find_blood() -> str needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    if Machine.variable("VERX_BLOOD") is .Some(path) {
+        if is_file(path) { return path }
+        fail Trouble { what: "VERX_BLOOD is $path, and there is no such file", fix: "Correct VERX_BLOOD or unset it." }
+    }
+    let folders = on_path()
+    if home() is .Some(h) { folders.push(host.join(h, ".blood/bin")) }
+    for dir in folders {
+        let path = host.join(dir, host.program("blood"))
+        if is_file(path) { return path }
+    }
+    fail Trouble { what: "blood is neither on PATH nor in ~/.blood/bin", fix: "Install Blood, or name the program with VERX_BLOOD." }
+}
+
+/// A program that runs JavaScript, `bun` or `node`. Bun also makes one file of many.
+pub fn find_js(name: str) -> str needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    let variable = "VERX_${std.text.upper(name)}"
+    if Machine.variable(variable) is .Some(path) {
+        if is_file(path) { return path }
+        fail Trouble { what: "$variable is $path, and there is no such file", fix: "Correct $variable or unset it." }
+    }
+    let folders = on_path()
+    if home() is .Some(h) { folders.push(host.join(h, ".$name/bin")) }
+    for dir in folders {
+        let path = host.join(dir, host.program(name))
+        if is_file(path) { return path }
+    }
+    fail Trouble { what: "$name is neither on PATH nor in ~/.$name/bin", fix: "Install it, or name the program with $variable." }
+}
+
+fn home() -> Option<str> needs { Machine } { Machine.variable(if Machine.host().system is .Windows { "USERPROFILE" } else { "HOME" }) }
+
+/// The folder in which verx keeps what it installs.
+pub fn sdk_folder() -> str needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    if Machine.variable("VERX_SDK_DIR") is .Some(dir) { return dir }
+    if host.system is .Windows {
+        if Machine.variable("LOCALAPPDATA") is .Some(dir) { return host.join(dir, "verx/sdk") }
+    } else {
+        if Machine.variable("XDG_CACHE_HOME") is .Some(dir) { return host.join(dir, "verx/sdk") }
+        if home() is .Some(h) { return host.join(h, ".cache/verx/sdk") }
+    }
+    fail Trouble { what: "there is no folder for SDKs: neither the home folder nor VERX_SDK_DIR is known", fix: "Set VERX_SDK_DIR to a folder." }
+}
+
+// Apple.
+
+@derive(Eq, Copy, Show)
+pub enum AppleSdk { Mac, Phone, Simulator }
+
+/// What the folder of an SDK begins with.
+pub fn AppleSdk.prefix(s: AppleSdk) -> str { match s { .Mac => "MacOSX", .Phone => "iPhoneOS", .Simulator => "iPhoneSimulator" } }
+/// The name that xcrun has for it.
+pub fn AppleSdk.word(s: AppleSdk) -> str { match s { .Mac => "macosx", .Phone => "iphoneos", .Simulator => "iphonesimulator" } }
+
+pub enum AppleTools {
+    /// Those of Xcode, which Blood finds by itself.
+    Xcode { sdk: str }
+    /// An SDK in a folder, with the clang and lld of LLVM.
+    Folder { sdk: str, clang: str }
+}
+
+/// The SDK in a folder that was unpacked, or in an Xcode.app.
+fn sdk_below(root: str, which: AppleSdk) -> Option<str> needs { Machine } {
+    let host = Machine.host()
+    let platform = "Platforms/${which.prefix()}.platform/Developer/SDKs"
+    if sdk_in(root, which) is .Some(sdk) { return .Some(sdk) }
+    for inner in ["Xcode.app/Contents/Developer/$platform", "Contents/Developer/$platform", platform, "SDKs"] {
+        if sdk_in(host.join(root, inner), which) is .Some(sdk) { return .Some(sdk) }
+    }
+    // The variable may name the SDK itself.
+    let name = std.path.file_name_in(host.flavor(), root) ?? ""
+    if name.starts_with(which.prefix()) && is_sdk(root) { .Some(root.clone()) } else { .None }
+}
+
+fn sdk_in(dir: str, which: AppleSdk) -> Option<str> needs { Machine } {
+    for n in Machine.names(dir) {
+        let sdk = Machine.host().join(dir, n)
+        if n.starts_with(which.prefix()) && n.ends_with(".sdk") && is_sdk(sdk) { return .Some(sdk) }
+    }
+    .None
+}
+
+fn is_sdk(dir: str) -> bool needs { Machine } {
+    is_file(Machine.host().join(dir, "SDKSettings.json")) || is_folder(Machine.host().join(dir, "System/Library/Frameworks"))
+}
+
+/// Apple's SDK and who compiles with it. A folder that was named comes before Xcode.
+pub fn find_apple(which: AppleSdk) -> AppleTools needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    if first_variable(["DARWIN_SYSROOT", "MACOS_SYSROOT"]) is .Some(named) {
+        let (variable, root) = named
+        let sdk = sdk_below(root, which) ?? (fail Trouble { what: "$variable is $root, and there is no ${which.prefix()}*.sdk in it", fix: "Correct $variable, or unset it." })
+        return .Folder { sdk, clang: find_clang()? }
+    }
+    if host.system is .MacOs {
+        if Machine.says(["xcrun", "--sdk", which.word(), "--show-sdk-path"]) is .Some(said) {
+            if is_sdk(said.trim()) { return .Xcode { sdk: said.trim() } }
+        }
+        fail Trouble { what: "xcrun knows no SDK ${which.word()}", fix: if which is .Mac { "Run xcode-select --install, or install Xcode." } else { "Install Xcode and its platform for iOS, then run sudo xcode-select -s /Applications/Xcode.app." } }
+    }
+    let kept = host.join(sdk_folder()?, "darwin")
+    let sdk = sdk_below(kept, which) ?? (fail Trouble { what: "there is no ${which.prefix()}*.sdk in $kept", fix: "Run verx sdk install darwin, or set DARWIN_SYSROOT to a folder with Apple's SDKs." })
+    .Folder { sdk, clang: find_clang()? }
+}
+
+/// The path that Blood has for the program that makes static libraries for iOS. It is fixed.
+pub const LIBTOOL: str = "/usr/bin/libtool"
+
+/// Whether the program at LIBTOOL can do it: Apple's, or LLVM's under that name.
+pub fn check_libtool() needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    match host.system {
+        .MacOs => {}
+        .Windows => fail Trouble { what: "Blood calls $LIBTOOL to make the library of an iOS app, and Windows has no such path", fix: "Build for iOS on a Mac or on Linux." }
+        .Linux => {
+            if Machine.says([LIBTOOL, "--version"]) is .Some(said) { if said.contains("LLVM") { return } }
+            let tool = find_llvm("llvm-libtool-darwin")?
+            fail Trouble { what: "Blood calls $LIBTOOL to make the library of an iOS app, and that is not LLVM's", fix: "Run sudo ln -sf $tool $LIBTOOL." }
+        }
+    }
+}
+
+// Android.
+
+@derive(Eq, Show)
+pub struct Ndk {
+    pub path: str
+    pub revision: str
+    /// The folder with its programs and its libraries.
+    pub inside: str
+}
+
+/// The folder of the Android SDK. A variable that is set counts, right or wrong.
+pub fn find_android() -> str needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    if first_variable(["ANDROID_HOME", "ANDROID_SDK_ROOT"]) is .Some(named) {
+        let (variable, dir) = named
+        if is_folder(dir) { return dir }
+        fail Trouble { what: "$variable is $dir, and there is no such folder", fix: "Correct $variable or unset it." }
+    }
+    let tried: Vec<str> = [host.join(sdk_folder()?, "android")]
+    match host.system {
+        .MacOs => tried.push("/opt/homebrew/share/android-commandlinetools")
+        .Windows => if Machine.variable("LOCALAPPDATA") is .Some(d) { tried.push(host.join(d, "Android/Sdk")) }
+        .Linux => {}
+    }
+    if home() is .Some(h) { for d in ["Library/Android/sdk", "Android/Sdk"] { tried.push(host.join(h, d)) } }
+    for dir in tried { if is_folder(dir) { return dir.clone() } }
+    fail Trouble { what: "there is no Android SDK in ${std.text.join(tried, ", ")}", fix: "Run verx sdk install android, or set ANDROID_HOME." }
+}
+
+/// What an app for Android is packed with.
+pub struct AndroidTools {
+    /// The folder with `aapt2`, and with `d8` and `apksigner` as programs for Java.
+    pub build_tools: str
+    /// The classes of the system, `android.jar`.
+    pub platform: str
+}
+
+pub fn find_android_tools() -> AndroidTools needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    let sdk = find_android()?
+    let build_tools = host.join(sdk, "build-tools/$BUILD_TOOLS")
+    let platform = host.join(sdk, "platforms/$PLATFORM/android.jar")
+    if !is_folder(build_tools) { fail Trouble { what: "there is no $build_tools", fix: "Run verx sdk install android, or sdkmanager \"build-tools;$BUILD_TOOLS\"." } }
+    if !is_file(platform) { fail Trouble { what: "there is no $platform", fix: "Run verx sdk install android, or sdkmanager \"platforms;$PLATFORM\"." } }
+    AndroidTools { build_tools, platform }
+}
+
+fn revision_of(ndk: str) -> Option<str> needs { Machine } {
+    let text = Machine.text(Machine.host().join(ndk, "source.properties")) ?? (return .None)
+    for line in text.split("\n") {
+        if line.starts_with("Pkg.Revision") { return .Some((line.split("=").get(1) ?? (return .None)).trim()) }
+    }
+    .None
+}
+
+fn ndk_at(path: str, revision: str) -> Ndk needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    // Google makes one for each system, all of them for x64.
+    let system = match host.system { .MacOs => "darwin", .Linux => "linux", .Windows => "windows" }
+    let inside = host.join(path, "toolchains/llvm/prebuilt/$system-x86_64")
+    if !is_folder(host.join(inside, "sysroot")) { fail Trouble { what: "the NDK in $path has no $inside/sysroot", fix: "It is for another system or cut off: install ndk;$NDK_REVISION again." } }
+    Ndk { path: path.clone(), revision: revision.clone(), inside }
+}
+
+fn is_right_ndk(revision: str) -> bool { revision.starts_with("$NDK_MAJOR.") }
+
+/// The NDK. Only version 30 will do; an older one is named in the answer, not used.
+pub fn find_ndk() -> Ndk needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    let install = "Install it with sdkmanager \"ndk;$NDK_REVISION\" or verx sdk install android."
+    if first_variable(["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"]) is .Some(named) {
+        let (variable, dir) = named
+        let revision = revision_of(dir) ?? (fail Trouble { what: "$variable is $dir, and there is no NDK in it", fix: "Correct $variable or unset it. $install" })
+        if !is_right_ndk(revision) { fail Trouble { what: "$variable is $dir, NDK $revision, and version $NDK_MAJOR is needed", fix: "Correct $variable or unset it. $install" } }
+        return ndk_at(dir, revision)?
+    }
+    let folder = host.join(find_android()?, "ndk")
+    let best: Option<(str, str, u64)> = .None
+    let others: Vec<str> = []
+    for n in Machine.names(folder) {
+        let dir = host.join(folder, n)
+        let revision = revision_of(dir) ?? continue
+        if !is_right_ndk(revision) { others.push(revision); continue }
+        let build = std.text.parse_u64(revision.split(".").get(2) ?? "0") ?? 0
+        let newer = if best is .Some(b) { build > b.2 } else { true }
+        if newer { best = .Some((dir, revision, build)) }
+    }
+    match best {
+        .Some(b) => ndk_at(b.0, b.1)?
+        .None => fail Trouble { what: "there is no NDK $NDK_MAJOR in $folder${if others.is_empty() { "" } else { "; there is ${std.text.join(others, ", ")}, which is not used" }}", fix: install }
+    }
+}
+
+/// The folder of Java.
+pub fn find_java() -> str needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    if Machine.variable("JAVA_HOME") is .Some(dir) {
+        let path = host.join(dir, "bin/${host.program("java")}")
+        if is_file(path) { return path }
+        fail Trouble { what: "JAVA_HOME is $dir, and there is no $path", fix: "Correct JAVA_HOME or unset it." }
+    }
+    for dir in on_path() {
+        let path = host.join(dir, host.program("java"))
+        // macOS has a program of this name that only says where to get Java.
+        if path != "/usr/bin/java" && is_file(path) { return path }
+    }
+    fail Trouble { what: "there is no Java: JAVA_HOME is not set and java is not on PATH", fix: "Install a JDK, version 17 or newer, and set JAVA_HOME." }
+}
+
+// Linux.
+
+pub enum LinuxTools {
+    /// The headers and the libraries, or stubs of them, in a folder.
+    Sysroot { dir: str, clang: str }
+    /// zig has glibc in it; clang compiles what Blood writes, which zig does not take.
+    Zig { zig: str, clang: str }
+    /// What is installed here, for this machine's own kind.
+    Own
+}
+
+/// The program zig itself, not one of the packages that have it in their name.
+pub fn find_zig() -> Option<str> needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    if first_variable(["VERX_ZIG", "ZIG"]) is .Some(named) {
+        let (variable, path) = named
+        if is_file(path) { return .Some(path) }
+        fail Trouble { what: "$variable is $path, and there is no such file", fix: "Correct $variable or unset it." }
+    }
+    let folders = on_path()
+    for n in Machine.names("/nix/store") { if n.contains("-zig-") { folders.push("/nix/store/$n/bin") } }
+    for dir in folders {
+        let path = host.join(dir, host.program("zig"))
+        if is_file(path) { return .Some(path) }
+    }
+    .None
+}
+
+fn arch_word(a: Arch) -> str { match a { .Arm64 => "aarch64", .X64 => "x86_64" } }
+
+/// The libraries of a Linux: a folder with stubs, then zig, then this machine if it is such a Linux.
+pub fn find_linux(arch: Arch) -> LinuxTools needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    let short = match arch { .Arm64 => "arm64", .X64 => "x64" }
+    if Machine.variable("VERX_LINUX_SYSROOT") is .Some(root) {
+        // It may have a folder for each kind of processor.
+        let inner = host.join(root, short)
+        let dir = if is_folder(inner) { inner } else { root }
+        if !is_folder(host.join(dir, "usr/lib")) && !is_folder(host.join(dir, "lib")) { fail Trouble { what: "VERX_LINUX_SYSROOT is $root, and neither usr/lib nor lib is in it", fix: "Correct VERX_LINUX_SYSROOT or unset it." } }
+        return .Sysroot { dir, clang: find_clang()? }
+    }
+    let kept = host.join(sdk_folder()?, "linux/$short")
+    if is_folder(kept) { return .Sysroot { dir: kept, clang: find_clang()? } }
+    // Windows starts programs only, and what zig does not understand is taken out by a script.
+    if !(host.system is .Windows) { if find_zig()? is .Some(zig) { return .Zig { zig, clang: find_clang()? } } }
+    if host.system is .Linux && host.arch == arch { return .Own }
+    fail Trouble {
+        what: "there are no libraries of a Linux for ${arch_word(arch)}: VERX_LINUX_SYSROOT is not set, $kept is not there${if host.system is .Windows { "" } else { ", and zig is not on PATH" }}"
+        fix: if host.system is .Windows { "Set VERX_LINUX_SYSROOT to a folder with them, or build in WSL." } else { "Install zig, or set VERX_LINUX_SYSROOT to a folder with them." }
+    }
+}
+
+// Windows.
+
+pub enum WindowsTools {
+    /// Visual Studio's build tools, which clang finds by itself.
+    Installed { clang: str }
+    /// What xwin unpacked.
+    Xwin { dir: str, clang: str }
+}
+
+fn windows_word(a: Arch) -> str { match a { .Arm64 => "aarch64", .X64 => "x86_64" } }
+
+/// What must be in the folder of xwin before it counts as whole.
+pub fn xwin_files(arch: Arch) -> Vec<str> {
+    let a = windows_word(arch)
+    ["crt/include/vcruntime.h", "sdk/include/ucrt/stdio.h", "sdk/include/um/windows.h", "crt/lib/$a/msvcrt.lib", "sdk/lib/ucrt/$a/ucrt.lib", "sdk/lib/um/$a/kernel32.lib"]
+}
+
+/// Microsoft's headers and libraries.
+pub fn find_windows(arch: Arch) -> WindowsTools needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    if host.system is .Windows {
+        return .Installed { clang: find_clang()? }
+    }
+    let named = first_variable(["VERX_XWIN_DIR", "XWIN_DIR", "XWIN_SDK_DIR", "XWIN_CACHE_DIR"])
+    let (from, dir) = match named { .Some(n) => n, .None => ("verx's folder of SDKs", host.join(sdk_folder()?, "windows")) }
+    let missing: Vec<str> = [f.clone() for f in xwin_files(arch) if !is_file(host.join(dir, f))]
+    if missing.is_empty() { return .Xwin { dir, clang: find_clang()? } }
+    fail Trouble { what: "Microsoft's libraries for ${windows_word(arch)} are not in $dir ($from): there is no ${missing[0]}", fix: "Run verx sdk install windows, which asks you to accept Microsoft's license, or set XWIN_DIR to what xwin splat wrote." }
+}

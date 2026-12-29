@@ -1,0 +1,163 @@
+/// Signs an app that is there again, where it lies: ad hoc, or with the certificate that the variables name.
+namespace verx
+
+@derive(cli.Command)
+struct SignArgs {
+    common: Common
+    @cli.Command(positional: true, value_name: "PATH", help: "An .app for macOS or iOS")
+    path: str
+    @cli.Command(value_name: "FILE", help: "The entitlements of the app (default: those that it has)")
+    entitlements: Option<str>
+    @cli.Command(help: "Turn on the hardened runtime, which notarization asks for. An app that has it keeps it")
+    hardened: bool
+    @cli.Command(help: "Without a certificate, even if VERX_APPLE_CERT_PEM names one")
+    adhoc: bool
+    @cli.Command(help: "Do not ask Apple for time stamps, which signatures with a Developer ID get and notarization needs")
+    no_timestamp: bool
+    @cli.Command(help: "Sign nothing, only look whether the signature holds")
+    verify: bool
+}
+
+const MAC_PROFILE: str = "Contents/embedded.provisionprofile"
+
+/// What is done to an app, worked out before anything of it is touched.
+struct SignPlan { options: signing.Options, more: Vec<signing.Entry> = [], notes: Vec<str> = [] }
+
+fn sign(m: Manner, o: SignArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, signing.Stamps } fails { Failed } {
+    let path = without_slash(o.path)
+    if !there(path) { fail Failed { text: "there is no $path", usage: true } }
+    if !path.lower().ends_with(".app") {
+        for end in [".dmg", ".pkg", ".ipa", ".deb"] { if path.lower().ends_with(end) { fail Failed { text: "$path: verx does not sign $end files yet, only apps (.app)", usage: true } } }
+        refuse_others(path, "sign")?
+        fail Failed { text: "$path is no .app", usage: true }
+    }
+    let now = seconds_now()
+    if o.verify { return signed_state(m, path, now, [])? }
+    let given = if o.adhoc { Papers {} } else { Papers.told() }
+    let p = sign_plan(path, given, o.entitlements, o.hardened, now)?
+    let SignPlan { options, more, notes } = move p
+    if !m.json { for n in notes { std.sys.Stdio.eprintln("${m.paint("33", "warning:")} $n") } }
+    m.step("signing $path ${match options.identity { .Some(who) => "as ${who.name()}", .None => "ad hoc" }}")
+    try { if wants_stamp(options.identity) { signing.sign_folder_stamped(path, options, move more)? } else { signing.sign_folder(path, options, move more)? } } catch { e => fail unsigned(path, e) }
+    signed_state(m, path, now, notes)?
+}
+
+fn unsigned(path: str, e: signing.SignError) -> Failed { Failed { text: if e.path.is_empty() || e.path == path { "$path: ${e.why}" } else if e.path.starts_with(path) { "${e.path}: ${e.why}" } else { "$path: ${e.path}: ${e.why}" } } }
+
+/// How to sign the app at `path`. All code in it keeps the entitlements that it has; `own` is a file with others for the app itself.
+fn sign_plan(path: str, given: Papers, own: Option<str>, hardened: bool, now: i64) -> SignPlan needs { std.sys.Fs } fails { Failed } {
+    try {
+        let files = signing.read_folder(path)?
+        let code = signing.code_in(mut files)?
+        let programs = signing.look(file_in(files, code[0].program))?
+        let system = programs[signing.speaking(programs)].system.clone()
+        let phone = !files.any({ f => f.path.starts_with("Contents/") })
+        let notes: Vec<str> = []
+        // A simulator takes no other signature.
+        let who: Option<signing.Identity> = if system.ends_with("-simulator") || given.name_nobody() { .None } else { .Some(given.identity(path, "there is no certificate", now)?) }
+        let hard = hardened || code[0].signature is .Some(s) && s.hardened
+        let rights: Vec<signing.Rights> = []
+        let more: Vec<signing.Entry> = []
+        for c in code {
+            let xml: Vec<u8> = if c.signature is .Some(s) && !c.is_library { s.rights.clone() } else { [] }
+            if c.path.is_empty() && own is .Some(file) { xml = asked_rights(file)? }
+            if phone && who is .Some(i) && !c.is_library && c.info is .Some(info) {
+                let at = if c.path.is_empty() { "embedded.mobileprovision" } else { "${c.path}/embedded.mobileprovision" }
+                let profile = file_in(files, at)
+                if c.path.is_empty() && !given.profile.is_empty() {
+                    profile = read_named(given.profile, "VERX_APPLE_MOBILEPROVISION")?
+                    more.push(signing.Entry { path: at.clone(), content: .File(profile.clone()) })
+                }
+                if profile.is_empty() { fail Failed { text: "$path: there is no $at in it, and no iPhone takes the app without one", hint: "name the profile of the app in VERX_APPLE_MOBILEPROVISION" } }
+                let id = plist.read(file_in(files, info))?.text_at("CFBundleIdentifier") ?? ""
+                let wanted = if xml.is_empty() { plist.dict([]) } else { without_owner(plist.read(xml)?) }
+                xml = signing.device_rights(plist.read_profile(profile)?, i, id, wanted, now)?
+            }
+            if !xml.is_empty() { rights.push(signing.Rights { path: c.path.clone(), xml }) }
+        }
+        let list = plist.dict([])
+        for r in rights { if r.path.is_empty() { list = plist.read(r.xml)? } }
+        if phone && who is .None && system == "ios" { notes.push("no iPhone takes an app that is signed ad hoc; $PEM_HELP") }
+        if !phone { note_mac(mut notes, list, who, file_in(files, MAC_PROFILE), hard && who is .None && code.any({ c => c.is_library })) }
+        return SignPlan { options: signing.Options { hardened: hard, rights, identity: who }, more, notes }
+    } catch {
+        signing.SignError { path: at, why } => fail unsigned(path, signing.SignError { path: at, why })
+        plist.BadPlist { why } => fail Failed { text: "$path: $why" }
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+}
+
+fn asked_rights(file: str) -> Vec<u8> needs { std.sys.Fs } fails { Failed, plist.BadPlist } {
+    let bytes = read_all(file)?
+    let v = plist.read(bytes) catch { plist.BadPlist { why } => fail Failed { text: "$file: $why" } }
+    if !(v is .Dict(_)) { fail Failed { text: "$file: entitlements have to be a <dict>" } }
+    std.bytes.of_str(plist.write_xml(v)?)
+}
+
+/// The entitlements without those that say who the app belongs to: these come from the profile.
+fn without_owner(v: plist.Value) -> plist.Value {
+    let rows: Vec<(str, plist.Value)> = []
+    if v is .Dict(d) {
+        for k in d.keys() {
+            if k == "application-identifier" || k == "com.apple.developer.team-identifier" || k == "get-task-allow" || k == "beta-reports-active" { continue }
+            if d.get_view(k) is .Some(x) { rows.push((k.clone(), x.to_owned())) }
+        }
+    }
+    plist.dict(rows)
+}
+
+/// What macOS would only say when the app does not start.
+fn note_mac(mut notes: Vec<str>, rights: plist.Value, who: Option<signing.Identity>, profile: Vec<u8>, strict: bool) {
+    if strict && !rights.is_true("com.apple.security.cs.disable-library-validation") {
+        notes.push("the app has the hardened runtime and libraries of its own, and ad hoc macOS does not load them; it needs the entitlement com.apple.security.cs.disable-library-validation, or a certificate")
+    }
+    let bound: Vec<str> = []
+    if rights is .Dict(d) { for k in d.keys() { if k.starts_with("com.apple.developer.") || k == "com.apple.application-identifier" || k == "keychain-access-groups" { bound.push(k.clone()) } } }
+    let fits = false
+    if who is .Some(i) && !profile.is_empty() {
+        let p = plist.read_profile(profile) catch { plist.BadPlist { why } => { notes.push("the provisioning profile: $why"); return } }
+        for c in p.certificates { if i.is(c) { fits = true } }
+    }
+    if !bound.is_empty() && !fits { notes.push("macOS starts the app with these entitlements only if a provisioning profile in it allows them to this certificate: ${std.text.join(bound, ", ")}") }
+}
+
+/// What the linker should have said of the SDK, which the store looks at. The versions are as `look` writes them.
+fn sdk_warning(sdk: str, oldest: str) -> str {
+    if sdk.is_empty() || sdk == "0.0" { return "the program does not say with which SDK it was built, and Apple may refuse it" }
+    let (a, b) = (sdk.split("."), oldest.split("."))
+    for i in 0..3u64 {
+        let x = if i < a.len() { std.text.parse_u64(a[i]) ?? 0 } else { 0 }
+        let y = if i < b.len() { std.text.parse_u64(b[i]) ?? 0 } else { 0 }
+        if x > y { return "" }
+        if x < y { return "the program was built with the SDK $sdk, which is older than the system that it asks for ($oldest)" }
+    }
+    ""
+}
+
+/// Reads the app again and tells how it is signed. Ends with 1 if the signature does not hold.
+fn signed_state(m: Manner, path: str, now: i64, notes: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let s = see(path, now)?
+    let good = s.field("signature_valid") == "true"
+    let sdk = sdk_warning(s.field("sdk"), s.field("macho_minos"))
+    if m.json {
+        let all: Vec<str> = [quoted(n) for n in notes]
+        let parts: Vec<str> = [
+            "  \"ok\": $good", "  \"path\": ${quoted(path)}", "  \"signed\": ${s.field("signed") == "true"}", "  \"signature\": ${quoted(s.field("signature"))}"
+            "  \"team\": ${quoted(s.field("team"))}", "  \"identifier\": ${quoted(s.field("signature_id"))}", "  \"platform\": ${quoted(s.field("macho_platform"))}"
+            "  \"minos\": ${quoted(s.field("macho_minos"))}", "  \"sdk\": ${quoted(s.field("sdk"))}", "  \"hardened\": ${s.field("hardened_runtime") == "true"}"
+            "  \"der_entitlements\": ${s.in_der}", "  \"sdk_warning\": ${quoted(sdk)}"
+            rows_of("problems", ["{ \"path\": ${quoted(p.path)}, \"why\": ${quoted(p.why)} }" for p in s.problems]), rows_of("warnings", all)
+        ]
+        report("{\n${std.text.join(parts, ",\n")}\n}")?
+        return if good { 0u8 } else { 1u8 }
+    }
+    if !sdk.is_empty() { std.sys.Stdio.eprintln("${m.paint("33", "warning:")} $sdk") }
+    if s.field("signed") != "true" { fail Failed { text: "$path is not signed" } }
+    if !good {
+        let lines: Vec<str> = ["${if p.path.is_empty() { "" } else { "${p.path}: " }}${p.why}" for p in s.problems]
+        fail Failed { text: if s.field("signature_valid") == "unknown" { "$path: whether the signature holds cannot be told" } else { "$path: the signature does not hold" }, hint: std.text.join(lines, "\n       ") }
+    }
+    let team = if s.field("team").is_empty() { "" } else { ", team ${s.field("team")}" }
+    report("$path: signed ${if s.field("signature") == "ad hoc" { "ad hoc" } else { "by ${s.field("signature")}$team" }} as ${s.field("signature_id")}, for ${s.field("macho_platform")} ${s.field("macho_minos")} and later${if s.field("hardened_runtime") == "true" { ", with the hardened runtime" } else { "" }}")?
+    0u8
+}

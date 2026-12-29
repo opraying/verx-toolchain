@@ -1,0 +1,35 @@
+namespace verx
+
+fn hosted(hosts: str) -> verx_config.Config fails { verx_config.Wrong } {
+    verx_config.read("{ \"schema_version\": 1, \"app\": { \"name\": \"Notes\", \"id\": \"org.example.notes\" }, \"server\": { \"secrets\": [\"NOTES_KEY\"], \"hosts\": $hosts } }")?
+}
+const ALL: str = "{ \"guest\": \"cmd/server_guest\", \"node\": \"cmd/node/main.ts\", \"cloudflare\": \"cmd/cloudflare/worker.ts\" }"
+
+test "hosts of a server are asked for beside its programs, but not worked on with dev" {
+    provide { verx_toolchain.Machine.Drawing(on_a_mac()) } {
+        assert asked("server-Node,server,server-cloudflare,server-node") == "server-macos-arm64 server-node server-cloudflare"
+        assert asked("server-bun") == "server-bun" && asked("server-deno").contains("server-cloudflare")
+        assert started("server-node").contains("verx dev") && started("server,server-node").contains("either")
+    }
+}
+
+test "a file of an app may have a server for hosts and no program" {
+    let p = Project { folder: ".", config: hosted(ALL)? }
+    let (guest, file) = start_for(p, .Node)?
+    assert guest == "cmd/server_guest" && file == "cmd/node/main.ts"
+    assert (try start_for(p, .Bun)) is .Err(Failed { text, .. }) && text.contains("nothing for bun")
+    assert JsHost.Node.file(p.config) == "notes-server.mjs" && JsHost.Cloudflare.file(p.config) == "worker.js" && needed_at(p.config, .Node) == ["NOTES_KEY"]
+    for bad in ["{ \"node\": \"main.ts\" }", "{ \"guest\": \"cmd/server_guest\" }", "{ \"guest\": \"a\", \"deno\": \"main.ts\" }", "{ \"guest\": \"../a\", \"node\": \"main.ts\" }"] { assert (try hosted(bad)) is .Err(_) }
+}
+
+test "only what Cloudflare gives is left out of its one file" {
+    let node = bundle_words(.Node, "a.ts", "b.mjs", false)
+    assert node.contains("*.wasm") && !node.contains("cloudflare:*") && !node.contains("--minify")
+    let worker = bundle_words(.Cloudflare, "a.ts", "worker.js", true)
+    assert worker.contains("*.wasm") && worker.contains("cloudflare:*") && worker.contains("--minify")
+}
+
+test "a program is told its settings and its secrets, and a Worker the secrets alone" {
+    let c = verx_config.read("{ \"schema_version\": 1, \"app\": { \"name\": \"Notes\", \"id\": \"org.example.notes\" }, \"server\": { \"env\": { \"NOTES_PORT\": \"4000\" }, \"secrets\": [\"NOTES_KEY\"], \"hosts\": $ALL } }")?
+    assert needed_at(c, .Node) == ["NOTES_PORT", "NOTES_KEY"] && needed_at(c, .Bun) == needed_at(c, .Node) && needed_at(c, .Cloudflare) == ["NOTES_KEY"]
+}

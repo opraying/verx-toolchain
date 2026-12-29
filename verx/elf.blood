@@ -1,0 +1,44 @@
+/// The libraries that a program of Linux names, which decide the packages that a .deb asks for.
+namespace verx
+
+fn number(b: [u8], at: u64, width: u64) -> u64 {
+    let out = 0u64
+    if at > b.len || width > b.len - at { return 0 }
+    for i in 0..width { out = out | b[at + i].to_u64() << (8 * i) }
+    out
+}
+
+/// The `DT_NEEDED` of a 64-bit ELF file. A file that is none has none.
+fn libraries_of(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.len < 64 || b[0] != 127 || b[1] != 'E' || b[2] != 'L' || b[3] != 'F' || b[4] != 2 || b[5] != 1 { return out }
+    let sections = number(b, 40, 8)
+    let width = number(b, 58, 2)
+    let count = number(b, 60, 2)
+    if sections >= b.len || width < 64 { return out }
+    for i in 0..count {
+        let at = sections + i * width
+        // SHT_DYNAMIC; its link is the section with the names.
+        if number(b, at + 4, 4) != 6 { continue }
+        let from = number(b, at + 24, 8)
+        let names = number(b, sections + number(b, at + 40, 4) * width + 24, 8)
+        for k in 0..number(b, at + 32, 8) / 16 {
+            if from >= b.len { break }
+            let tag = number(b, from + k * 16, 8)
+            if tag == 0 { break }
+            if tag != 1 { continue }
+            let word = number(b, from + k * 16 + 8, 8)
+            if names >= b.len || word >= b.len - names { continue }
+            let first = names + word
+            let end = first
+            while end < b.len && b[end] != 0 { end += 1 }
+            let name = std.bytes.to_str(b[first..end]) ?? ""
+            if !name.is_empty() { out.push(name) }
+        }
+    }
+    out
+}
+
+fn needed(program: str) -> Vec<str> needs { std.sys.Fs } fails { Failed } {
+    libraries_of(try { std.sys.Fs.read(program)? } catch { e => fail unwritten(e) })
+}

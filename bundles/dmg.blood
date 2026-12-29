@@ -1,0 +1,137 @@
+/// Disk images for macOS: the disk of `hfs.blood`, compressed piece by piece.
+namespace bundles
+
+/// How many bytes are compressed at a time, and how many a sector has.
+const RUN: u64 = 1048576
+const SECTOR: u64 = 512
+
+/// What was written so far: the runs with where each is, and the sums of what went in and came out.
+struct Image { waiting: Vec<u8> = [], runs: Vec<u8> = [], count: u64 = 0, sectors: u64 = 0, at: u64 = 0, plain: u32 = 0, packed: u32 = 0 }
+
+fn Image.push(mut m: Image, data: [u8], fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { Wrong } {
+    let at = 0u64
+    while at < data.len {
+        let room = RUN - m.waiting.len()
+        let n = if data.len - at < room { data.len - at } else { room }
+        m.waiting.push_bytes(data[at..at + n])
+        at += n
+        if m.waiting.len() == RUN { m.flush(fd, path)? }
+    }
+}
+
+fn Image.flush(mut m: Image, fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { Wrong } {
+    if m.waiting.is_empty() { return }
+    let packed = std.compress.deflate.deflate_zlib_level(m.waiting, 6)
+    let smaller = packed.len() < m.waiting.len()
+    let body: [u8] = if smaller { packed.view_of() } else { m.waiting.view_of() }
+    put(fd, body, path)?
+    m.plain = std.hash.crc32_from(m.plain, m.waiting)
+    m.packed = std.hash.crc32_from(m.packed, body)
+    let sectors = m.waiting.len() / SECTOR
+    run(mut m.runs, if smaller { 0x80000005 } else { 1 }, m.sectors, sectors, m.at, body.len)
+    m.count += 1
+    m.sectors += sectors
+    m.at += body.len
+    m.waiting.clear()
+}
+
+fn run(mut out: Vec<u8>, kind: u64, sector: u64, sectors: u64, at: u64, size: u64) {
+    be(mut out, kind, 4)
+    be(mut out, 0, 4)
+    for n in [sector, sectors, at, size] { be(mut out, n, 8) }
+}
+
+/// A CRC-32, as the image writes it.
+fn sum(mut out: Vec<u8>, crc: u32) {
+    be(mut out, 2, 4)
+    be(mut out, 32, 4)
+    be(mut out, crc.to_u64(), 4)
+    zeros(mut out, 124)
+}
+
+/// What is after the disk: the list of the runs, and at the very end where that list is.
+fn Image.end(m: Image) -> Vec<u8> {
+    let list = std.bytes.of_str("mish")
+    be(mut list, 1, 4)
+    be(mut list, 0, 8)
+    be(mut list, m.sectors, 8)
+    be(mut list, 0, 8)
+    be(mut list, RUN / SECTOR + 8, 4)
+    // The disk as a whole, not one of its parts.
+    be(mut list, 0xFFFFFFFE, 4)
+    zeros(mut list, 24)
+    sum(mut list, m.plain)
+    be(mut list, m.count + 1, 4)
+    list.push_bytes(m.runs)
+    run(mut list, 0xFFFFFFFF, m.sectors, 0, m.at, 0)
+    let out = std.bytes.of_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict><key>resource-fork</key><dict><key>blkx</key><array><dict>
+<key>Attributes</key><string>0x0050</string>
+<key>CFName</key><string>whole disk</string>
+<key>Data</key><data>${std.enc.base64_str(list, .Standard)}</data>
+<key>ID</key><string>-1</string>
+<key>Name</key><string>whole disk</string>
+</dict></array></dict></dict>
+</plist>
+")
+    let xml = out.len()
+    out.push_bytes("koly")
+    be(mut out, 4, 4)
+    be(mut out, 512, 4)
+    be(mut out, 1, 4)
+    be(mut out, 0, 8)
+    be(mut out, 0, 8)
+    be(mut out, m.at, 8)
+    be(mut out, 0, 8)
+    be(mut out, 0, 8)
+    be(mut out, 1, 4)
+    be(mut out, 1, 4)
+    zeros(mut out, 16)
+    sum(mut out, m.packed)
+    be(mut out, m.at, 8)
+    be(mut out, xml, 8)
+    zeros(mut out, 120)
+    let of_list: Vec<u8> = []
+    be(mut of_list, m.plain.to_u64(), 4)
+    sum(mut out, std.hash.crc32(of_list))
+    be(mut out, 1, 4)
+    be(mut out, m.sectors, 8)
+    zeros(mut out, 12)
+    out
+}
+
+/// The tree as a disk image at `path`, with a link to the folder of programs beside it. `name` is what the disk is called.
+///
+/// Only names of ASCII: others would be written in another way there, and the signature of the app would not fit any more.
+pub fn Tree.write_dmg(t: Tree, name: str, path: str) needs { std.sys.Fs } fails { Wrong } {
+    t.whole()?
+    let v = t.volume(name)?
+    let (front, total) = v.placed()?
+    whole_file(path, |fd| {
+        let m = Image {}
+        m.push(front, fd, path)?
+        for x in v.things {
+            if x.size == 0 { continue }
+            let size = 0u64
+            match x.from {
+                .Some(i) => t.all[i].pieces(|b| { size += b.len; m.push(b, fd, path)? })?
+                .None => { size = x.to.len(); m.push(x.to, fd, path)? }
+            }
+            if size != x.size { fail wrong("\"${x.name}\" changed while it was packed: try again") }
+            let rest: Vec<u8> = []
+            zeros(mut rest, blocks(size) * BLOCK - size)
+            m.push(rest, fd, path)?
+        }
+        // The last block has the header again, 1024 bytes before the end.
+        let last: Vec<u8> = []
+        zeros(mut last, BLOCK - 1024)
+        last.push_bytes(front.view_of()[1024..1536])
+        zeros(mut last, 512)
+        m.push(last, fd, path)?
+        m.flush(fd, path)?
+        if m.sectors != total * (BLOCK / SECTOR) { fail wrong("$path came out with ${m.sectors} sectors instead of ${total * (BLOCK / SECTOR)}: this is a mistake of verx") }
+        put(fd, m.end(), path)?
+    })?
+}

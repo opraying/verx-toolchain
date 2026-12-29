@@ -1,0 +1,119 @@
+namespace verx
+
+fn served(more: str) -> verx_config.Config fails { verx_config.Wrong } {
+    verx_config.read("{ \"schema_version\": 1, \"app\": { \"name\": \"Notes\", \"id\": \"org.example.notes\", \"version\": \"1.2.0\" }, \"entry\": { \"macos\": \"cmd/macos\", \"server\": \"cmd/server\" }, \"server\": { $more } }")?
+}
+
+fn on_a_mac() -> verx_toolchain.Drawn { verx_toolchain.Drawn { host: verx_toolchain.Host { system: .MacOs, arch: .Arm64 } } }
+
+fn asked(words: str) -> str needs { verx_toolchain.Machine } {
+    try {
+        let a = asked_of(.Some(words.clone()))?
+        let all = [t.name() for t in a.apps]
+        for t in a.servers { all.push(server_name(t)) }
+        for h in a.hosts { all.push(h.name()) }
+        std.text.join(all, " ")
+    } catch { Failed { text, hint, .. } => "$text; $hint" }
+}
+
+fn started(words: str) -> str needs { verx_toolchain.Machine } { try { server_name(server_here(asked_of(.Some(words.clone()))?)?) } catch { Failed { text, .. } => text } }
+
+test "the names of servers, beside those of apps" {
+    provide { verx_toolchain.Machine.Drawing(on_a_mac()) } {
+        assert asked("server") == "server-macos-arm64" && asked("Server-Linux-x64,server-linux-arm64,server-linux-x64") == "server-linux-x64 server-linux-arm64"
+        assert asked("macos,server-linux,ios-sim") == "macos-arm64 ios-sim-arm64 server-linux-x64"
+        assert asked_of(.None)?.apps == [verx_toolchain.Target.MacArm64] && asked_of(.None)?.servers.is_empty()
+        for bad in ["server-windows-x64", "server-ios", "server-macos-x64", "server-wasm32"] { assert asked(bad).contains("cannot make a server") && asked(bad).contains("server-linux-arm64") }
+        assert asked("server-solaris").starts_with("there is no target \"server-solaris\"") && asked("sever").contains("server-linux-x64")
+        assert started("server") == "server-macos-arm64" && started("server-linux-x64").contains("does not run on this machine") && started("server,macos").contains("either")
+    }
+    provide { verx_toolchain.Machine.Drawing(verx_toolchain.Drawn { host: verx_toolchain.Host { system: .Linux, arch: .X64 } }) } { assert started("server") == "server-linux-x64" }
+    provide { verx_toolchain.Machine.Drawing(verx_toolchain.Drawn { host: verx_toolchain.Host { system: .Windows, arch: .X64 } }) } { assert started("server").contains("cannot make a server for windows-x64") }
+}
+
+fn no_secrets(c: verx_config.Config) -> str needs { std.sys.Env } { try { has_secrets(c)?; "" } catch { Failed { text, hint, .. } => "$text; $hint" } }
+
+fn vars(all: [(str, str)]) -> std.sys.EnvMap { std.sys.EnvMap.from(all) ?? std.sys.EnvMap.empty() }
+
+test "without its secrets a server is refused, by their names and never with a value" {
+    let c = served("\"secrets\": [\"NOTES_KEY\", \"MAIL_KEY\", \"DB_KEY\"], \"env\": { \"PORT\": \"8080\", \"HOST\": \"a\" }")?
+    provide { std.sys.Env.Fixed(vars([("NOTES_KEY", "hunter2"), ("MAIL_KEY", ""), ("HOST", "b")])) } {
+        let why = no_secrets(c)
+        assert why.contains("MAIL_KEY, DB_KEY") && !why.contains("NOTES_KEY") && !why.contains("hunter2")
+        // What the environment has goes before what the file says.
+        let env = server_env(c)
+        assert env.contains("PORT=8080") && env.contains("HOST=b") && !env.contains("HOST=a")
+    }
+    provide { std.sys.Env.Fixed(vars([("NOTES_KEY", "1"), ("MAIL_KEY", "2"), ("DB_KEY", "3")])) } { assert no_secrets(c).is_empty() }
+}
+
+/// Runs a script of the shell as if it were the server.
+fn ran(c: verx_config.Config, env: [(str, str)], script: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals } {
+    provide { std.sys.Env.Fixed(vars(env)) } {
+        try {
+            let signals = std.sys.Signals.open([.Hup]) catch { e => fail unwritten(e) }
+            defer { signals.close() ?? () }
+            let words: Vec<str> = ["-c", script.clone()]
+            "${attend(open_server(Project { folder: ".", config: c.clone() }, "/bin/sh", words, true)?, signals)?}"
+        } catch { Failed { text, .. } => text }
+    }
+}
+
+test "a server that runs has its environment and gives its own code" {
+    let c = served("\"secrets\": [\"KEY\"], \"env\": { \"PORT\": \"8080\" }")?
+    provide { std.sys.Host } {
+        assert ran(c, [("KEY", "k"), ("PATH", "/bin:/usr/bin")], "test \"$$PORT$$KEY\" = 8080k && exit 7") == "7"
+        assert ran(c, [("KEY", "k"), ("PATH", "/bin:/usr/bin")], "kill -TERM $$$$") == "143"
+        assert ran(c, [("PATH", "/bin:/usr/bin")], "exit 7").contains("KEY")
+    }
+}
+
+test "the archive has the program and its files in one folder, and is the same each time" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.os.temp_dir("tmp", "verx-server")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.make_dir_all("$dir/pages/in")?
+        for (path, text) in [("pages/b.html", "b"), ("pages/in/a.html", "a"), ("made", "\x7fELF"), ("secret.txt", "no")] { put("$dir/$path", text) }
+        let p = Project { folder: dir.clone(), config: served("\"assets\": [\"pages\"]")? }
+        for n in ["1", "2"] { server_tree(p, "$dir/made", "notes-server-1.2.0-linux-x64")?.write_tar_gz("$dir/$n.tar.gz")?; put("$dir/pages/b.html", "b") }
+        let one = std.sys.Fs.read("$dir/1.tar.gz")?
+        assert one == std.sys.Fs.read("$dir/2.tar.gz")?
+        let all = bundles.read_tar_gz(one)?
+        let files = ["${f.path} ${f.mode & 0o111 != 0}" for f in all if !f.data.is_empty()]
+        files.sort()
+        let top = "notes-server-1.2.0-linux-x64"
+        assert files == ["$top/notes-server true", "$top/pages/b.html false", "$top/pages/in/a.html false"]
+    }
+}
+
+test "formats of a server, and the name of its file" {
+    let c = served("\"formats\": [\"program\", \"tar.gz\"]")?
+    assert server_formats(c, .None)? == ["program", "tar.gz"] && server_formats(c, .Some("program"))? == ["program"]
+    assert (try server_formats(c, .Some("deb"))) is .Err(_)
+    assert server_file(c) == "notes-server"
+    c.app.slug = "mail-server"
+    assert server_file(c) == "mail-server"
+}
+
+test "to what asks how an app begins, the server is all of it" {
+    let p = Project { folder: ".", config: served("")? }.as_server()?
+    assert entry_of(p.config.entry, .LinuxX64)? == "cmd/server" && entry_of(p.config.entry, .MacArm64)? == "cmd/server"
+    let none = Project { folder: ".", config: served("")? }
+    none.config.entry.server = .None
+    assert (try none.as_server()) is .Err(_)
+}
+
+fn known() -> verx_guest.Known {
+    verx_guest.Known { packages: [
+        verx_guest.Package { name: "notes_macos", deps: ["notes", "sync"] }, verx_guest.Package { name: "notes", deps: ["notes_api"] }, verx_guest.Package { name: "notes_api" }
+        verx_guest.Package { name: "sync", deps: ["notes_server", "notes_store"] }, verx_guest.Package { name: "notes_server", deps: ["notes_store", "notes_api"] }, verx_guest.Package { name: "notes_store" }
+    ] }
+}
+
+test "the way from an app to its server is told, however far" {
+    assert ways_in(known(), "notes_macos", ["notes_server"]) == ["notes_macos -> sync -> notes_server"]
+    assert ways_in(known(), "notes_macos", ["notes_server", "notes_store"]) == ["notes_macos -> sync -> notes_server", "notes_macos -> sync -> notes_store"]
+    assert ways_in(known(), "notes", ["notes_server", "notes_store"]).is_empty()
+    // An entry that is the server itself.
+    assert ways_in(known(), "notes_server", ["notes_server", "notes_store"]) == ["notes_server"]
+}

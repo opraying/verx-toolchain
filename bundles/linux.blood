@@ -1,0 +1,128 @@
+/// Apps of Linux: which file lies where.
+namespace bundles
+
+pub enum Picture { Png { icon: Icon }, Svg { data: Vec<u8> } }
+
+/// The parts of an app for Linux.
+pub struct LinuxApp {
+    /// What people see.
+    pub name: str
+    /// The file name of the program.
+    pub slug: str
+    pub id: str
+    pub description: str
+    pub categories: Vec<str>
+    /// The class that the windows say they have, so that they go with the entry in the menu.
+    pub wm_class: str
+    pub program: Source
+    pub icon: Option<Picture>
+    /// The app looks for them in `../share/SLUG`, from the folder of its program.
+    pub files: Tree
+    /// Libraries that the app brings along.
+    pub libraries: Tree
+}
+
+/// A value in a `.desktop` file.
+fn desktop_value(s: str) -> str { s.trim().replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r") }
+
+/// The entry in the menu.
+fn LinuxApp.entry(a: LinuxApp) -> str fails { Wrong } {
+    let kinds = ""
+    for c in a.categories {
+        for b in std.bytes.of_str(c) { if !(std.text.is_ascii_alnum(b) || b == '-') { fail wrong("\"$c\" in \"linux.categories\" is not one: they have only letters, digits and -") } }
+        kinds.push("$c;")
+    }
+    let lines: Vec<str> = ["[Desktop Entry]", "Type=Application", "Version=1.0", "Name=${desktop_value(a.name)}"]
+    let short = (a.description.trim().split("\n"))[0].clone()
+    if !short.is_empty() { lines.push("Comment=${desktop_value(short)}") }
+    lines.push("Exec=\"${a.slug}\"")
+    if a.icon is .Some(_) { lines.push("Icon=${a.id}") }
+    lines.push("Terminal=false")
+    if !kinds.is_empty() { lines.push("Categories=$kinds") }
+    if !a.wm_class.is_empty() { lines.push("StartupWMClass=${desktop_value(a.wm_class)}") }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// What starts a program that has libraries of its own. `home` is a shell expression for the folder with `lib`.
+fn starter(home: str, slug: str) -> str { "#!/bin/sh\nhome=$home\nexport LD_LIBRARY_PATH=\"$$home/lib$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}\"\nexec \"$$home/lib/$slug\" \"$$@\"\n" }
+
+/// Letters, digits, space, dot, dash and underscore: the name goes into a script and into the menu, where others mean something.
+fn plain_name(what: str, s: str) fails { Wrong } {
+    one_name(what, s)?
+    for b in std.bytes.of_str(s) { if !(std.text.is_ascii_alnum(b) || b == ' ' || b == '.' || b == '-' || b == '_') { fail wrong("$what is \"$s\": it has only letters, digits, spaces and . - _") } }
+    if s.starts_with("-") { fail wrong("$what is \"$s\": it cannot start with -, which programs take for an option") }
+}
+
+/// `home` has the program and what it reads, `menu` what the desktop reads. `start` is where people start the app from.
+fn LinuxApp.laid(move a: LinuxApp, home: str, menu: str, start: str, script: str) -> Tree fails { Wrong } {
+    plain_name("the name of the program", a.slug)?
+    plain_name("the id of the app", a.id)?
+    let entry = a.entry()?
+    let LinuxApp { slug, id, program, icon, files, libraries, .. } = move a
+    let t = Tree.new()
+    if libraries.is_empty() { t.add(under(start, slug), move program, PROGRAM)? } else {
+        t.text(under(start, slug), script, PROGRAM)?
+        // Beside `share`, as in `bin`: the app finds its files the same way.
+        t.add(under(home, "lib/$slug"), move program, PROGRAM)?
+        t.take(move libraries, under(home, "lib"))?
+    }
+    t.take(move files, under(home, "share/$slug"))?
+    t.text(under(menu, "share/applications/$id.desktop"), entry)?
+    match move icon {
+        .Some(.Png { icon: i }) => t.bytes(under(menu, "share/icons/hicolor/256x256/apps/$id.png"), i.png(256)?)?
+        .Some(.Svg { data }) => t.bytes(under(menu, "share/icons/hicolor/scalable/apps/$id.svg"), move data)?
+        .None => {}
+    }
+    t
+}
+
+/// The app in one folder that runs wherever it is unpacked, for a .tar.gz.
+pub fn LinuxApp.portable(move a: LinuxApp, folder: str) -> Tree fails { Wrong } {
+    one_name("the folder of the app", folder)?
+    let script = starter("$$(dirname \"$$(dirname \"$$(readlink -f \"$$0\")\")\")", a.slug)
+    ((move a).laid("", "", "bin", script)?).within(folder)?
+}
+
+/// The app as it is installed, for a .deb with this name.
+pub fn LinuxApp.installed(move a: LinuxApp, package: str) -> Tree fails { Wrong } {
+    check_name(package)?
+    let own = !a.libraries.is_empty()
+    let script = starter("/usr/lib/$package", a.slug)
+    (move a).laid(if own { "usr/lib/$package" } else { "usr" }, "usr", "usr/bin", script)?
+}
+
+/// What a program needs of Debian, by the libraries that it names.
+pub struct Needs {
+    pub packages: Vec<str>
+    /// Libraries whose package is not known here: the app has to bring them, or name the package in `linux.depends`.
+    pub unknown: Vec<str>
+}
+
+/// `libraries` are the `DT_NEEDED` of the program, `named` the packages that the app names itself. Those come first.
+pub fn needs_of(libraries: Vec<str>, named: Vec<str>) -> Needs {
+    let out = Needs { packages: [], unknown: [] }
+    for n in named { if !out.packages.contains(n) { out.packages.push(n.clone()) } }
+    for l in libraries {
+        let package = match l {
+            "libgtk-4.so.1" => "libgtk-4-1"
+            "libadwaita-1.so.0" => "libadwaita-1-0"
+            "libcairo.so.2" => "libcairo2"
+            "libcairo-gobject.so.2" => "libcairo-gobject2"
+            "libglib-2.0.so.0" | "libgobject-2.0.so.0" | "libgio-2.0.so.0" => "libglib2.0-0"
+            "libpango-1.0.so.0" => "libpango-1.0-0"
+            "libpangocairo-1.0.so.0" => "libpangocairo-1.0-0"
+            "libgdk_pixbuf-2.0.so.0" => "libgdk-pixbuf-2.0-0"
+            "libgraphene-1.0.so.0" => "libgraphene-1.0-0"
+            "libvulkan.so.1" => "libvulkan1"
+            "libasound.so.2" => "libasound2 | libasound2t64"
+            "libpulse.so.0" => "libpulse0"
+            "libwebkitgtk-6.0.so.4" => "libwebkitgtk-6.0-4"
+            "libgstreamer-1.0.so.0" => "libgstreamer1.0-0"
+            // The C library is on every machine.
+            "libc.so.6" | "libm.so.6" | "libdl.so.2" | "libpthread.so.0" | "librt.so.1" | "ld-linux-x86-64.so.2" | "ld-linux-aarch64.so.1" => continue
+            _ => { out.unknown.push(l.clone()); continue }
+        }
+        if !out.packages.contains(package) { out.packages.push(package.clone()) }
+    }
+    out
+}

@@ -1,0 +1,78 @@
+/// Puts an app on an iPhone or iPad that is attached, opens it, and shows what it writes until it ends.
+namespace verx
+
+/// The one that was asked for by its id or name, or the first that is there.
+fn phone_of(all: [Device], asked: Option<str>) -> Device fails { Failed } {
+    let there: Vec<Device> = [d.clone() for d in all if d.platform == "ios" && d.kind == "device"]
+    if asked is .Some(id) {
+        for d in there {
+            if d.id != id && d.name != id { continue }
+            if d.state != "ready" { fail Failed { text: "${d.name} is ${d.state}", hint: "attach it, unlock it, and let it trust this Mac; verx devices shows when it is ready" } }
+            return d.clone()
+        }
+        fail Failed { text: "there is no iPhone or iPad \"$id\"", hint: "verx devices lists those that this Mac knows", usage: true }
+    }
+    for d in there { if d.state == "ready" { return d.clone() } }
+    fail Failed { text: "no iPhone or iPad is attached", hint: "attach one, unlock it, and let it trust this Mac; verx devices shows when it is ready", usage: true }
+}
+
+/// Refuses before anything is built what the device would refuse at the end, without saying much.
+fn fits(profile: Option<Vec<u8>>, d: Device) fails { Failed } {
+    let .Some(bytes) = profile else { fail Failed { text: "the app has no provisioning profile", hint: "it was made for no device" } }
+    let p = plist.read_profile(bytes) catch { plist.BadPlist { why } => fail Failed { text: "the provisioning profile: $why" } }
+    if p.is_for_store() { fail Failed { text: "the provisioning profile \"${p.name}\" is for the store, and a device takes no app with it", hint: "take one for development" } }
+    if !p.all_devices && !p.devices.contains(d.id) { fail Failed { text: "${d.name} is not in the provisioning profile \"${p.name}\"", hint: "add ${d.id} to it at developer.apple.com, and download it again" } }
+}
+
+fn install_words(d: Device, app: str) -> Vec<str> { ["xcrun", "devicectl", "device", "install", "app", "--device", d.id.clone(), app.clone()] }
+
+/// With `--console` devicectl passes on what the app writes, and ends when the app does. One that is open is closed first, as in a simulator.
+fn launch_words(d: Device, id: str, words: [str]) -> Vec<str> {
+    let out: Vec<str> = ["xcrun", "devicectl", "device", "process", "launch", "--console", "--terminate-existing", "--device", d.id.clone(), id.clone()]
+    if words.len > 0 { out.push("--") }
+    for w in words { out.push(w.clone()) }
+    out
+}
+
+/// The device that is asked for, if the app may be on it. `made`: the app, if it is there already.
+fn phone_for(p: Project, asked: Option<str>, made: Option<str>) -> Device needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
+    let d = phone_of(phones_in(told_by_devicectl()?)?, asked)?
+    let profile = match made { .Some(app) => (try std.sys.Fs.read("$app/embedded.mobileprovision")).ok(), .None => signer_of(p, .IosArm64, Papers.told(), seconds_now())?.profile }
+    if profile is .None { fail no_profile(p, .IosArm64) }
+    fits(profile, d)?
+    d
+}
+
+fn install(m: Manner, p: Project, app: str, d: Device) needs { std.sys.Process, std.sys.Stdio } fails { Failed } {
+    m.step("installing on ${d.name}")
+    let _ = told_by(install_words(d, app)) catch { f => fail Failed { text: "${p.config.app.name} cannot be installed on ${d.name}", hint: "${f.text}\n  ${f.hint}" } }
+}
+
+/// For `verx dev`: opens it and comes back. The child shows what the app writes, and ends with it.
+fn open_there(p: Project, d: Device, words: [str]) -> std.sys.IoChild needs { std.sys.Process } fails { Failed } {
+    let line = launch_words(d, p.config.app.id, words)
+    let c = std.sys.command(line[0])
+    c.args = [line[i].clone() for i in 1..line.len()]
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { e => fail unwritten(e) }
+}
+
+/// Answers with what devicectl ends with, which is not 0 if the app did not open or did not end well.
+fn run_on_phone(m: Manner, o: RunArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
+    if !(verx_toolchain.Machine.host().system is .MacOs) { fail Failed { text: "only a Mac with Xcode puts an app on an iPhone", hint: "verx pack -t ios-arm64 makes it", usage: true } }
+    let p = Project.open(o.place)?
+    // What was made before has the profile it was signed with in it.
+    let made: Option<str> = if o.no_build { .Some(app_for(m, p, .IosArm64, o)?) } else { .None }
+    let d = phone_for(p, o.device, made)?
+    let app = app_for(m, p, .IosArm64, o)?
+    install(m, p, app, d)?
+    let line = launch_words(d, p.config.app.id, o.words)
+    let c = std.sys.command(line[0])
+    c.args = [line[i].clone() for i in 1..line.len()]
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    m.step("opening ${p.config.app.name} on ${d.name}; Ctrl-C ends it")
+    let done = std.sys.Process.run_status(c) catch { e => fail unwritten(e) }
+    let code = match done.status { .Code { code } => code, _ => 1u8 }
+    if code != 0 { m.step("if it did not open: unlock ${d.name}, and trust the developer in its Settings, General, VPN & Device Management") }
+    code
+}

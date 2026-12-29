@@ -1,0 +1,73 @@
+/// The classes of an app, made when it is packed. It is told what to do as MBT's `JniHostGen` is, by the environment:
+///
+/// - `JNI_HOST_DIR`: where the `.class` files go, those of stubs into `stubs/`
+/// - `JNI_LIB_NAME`: the app's library, without `lib` and `.so`
+/// - `JNI_STUBS`: the `.stub` files, with a space between them
+/// - `JNI_USED_BY`: files with a space between them, such as the library and the manifest. Only stubs whose name is in
+///   one of them are made. All are, if it is not set.
+namespace android_hostgen
+
+fn list(name: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for w in (std.sys.Env.var(name) ?? "").split(" ") { if !w.is_empty() { out.push(w.clone()) } }
+    out
+}
+
+/// Whether `b` has the text in it.
+fn has(b: [u8], text: str) -> bool {
+    if text.is_empty() || b.len < text.len() { return false }
+    let first = text.byte(0)
+    let n = text.len()
+    for i in 0..b.len - n + 1 {
+        if b[i] != first { continue }
+        let k = 1u64
+        while k < n && b[i + k] == text.byte(k) { k += 1 }
+        // `View` is not `ViewGroup`.
+        if k == n && (i + n == b.len || !is_name(b[i + n])) { return true }
+    }
+    false
+}
+
+fn is_name(b: u8) -> bool { b == 36 || b == 95 || b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        write_all()?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("hostgen: cannot read or write $path")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("hostgen: a stub is no text")
+            1
+        }
+    }
+}
+
+fn write_all() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.sys.Env.var("JNI_HOST_DIR") ?? "."
+    let library = std.sys.Env.var("JNI_LIB_NAME") ?? "app"
+    std.sys.Fs.make_dir_all(std.path.join(dir, "stubs"))?
+    let users: Vec<Vec<u8>> = [std.sys.Fs.read(path)? for path in list("JNI_USED_BY")]
+    let stubs: Vec<(str, str)> = [(path.clone(), std.sys.Fs.read_text(path)?) for path in list("JNI_STUBS")]
+    let (made, strange) = host_classes(library, stubs, users)
+    for path in strange { std.sys.Stdio.eprintln("hostgen: skip $path") }
+    for (name, code) in made { std.sys.Fs.write(std.path.join(dir, name), code)? }
+}
+
+/// The classes of an app whose library this is, by their files, and which of the stubs are none. `stubs`: where each is from, and its text.
+/// Only those whose name is in one of `users` are made, such as the library and the manifest; all of them, if there are no `users`.
+pub fn host_classes(library: str, stubs: [(str, str)], users: [Vec<u8>]) -> (Vec<(str, Vec<u8>)>, Vec<str>) {
+    let out: Vec<(str, Vec<u8>)> = [("Blood.class", blood_class())]
+    let strange: Vec<str> = []
+    for (path, text) in stubs {
+        let .Some(stub) = read_stub(text) else { strange.push(path.clone()); continue }
+        let dotted = stub.name.replace("/", ".")
+        let used = users.is_empty() || dotted.starts_with("blood.runtime.")
+        for u in users { used = used || has(u, stub.name) || has(u, dotted) }
+        if used { out.push(("stubs/$dotted.class", stub.class_file(library))) }
+    }
+    (out, strange)
+}

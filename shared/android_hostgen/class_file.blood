@@ -1,0 +1,136 @@
+/// Classes as Java's compiler writes them, of version 49, for `d8` to turn into what Android loads.
+///
+/// They need very little: their methods are `native`, so that Blood answers for them. Only constructors have code, and what
+/// runs when a class is loaded. The format is chapter 4 of the Java Virtual Machine Specification.
+namespace android_hostgen
+
+const PUBLIC: u64 = 0x1
+const STATIC: u64 = 0x8
+const SUPER: u64 = 0x20
+const NATIVE: u64 = 0x100
+
+/// What a class file has besides its members: names, texts and what refers to them, each once.
+struct Pool { bytes: std.bytes.Bytes, at: Map<str, u64>, next: u64 }
+
+fn Pool.new() -> Pool { Pool { bytes: std.bytes.Bytes.new(), at: Map.new(), next: 1 } }
+
+fn put16(mut b: std.bytes.Bytes, n: u64) { b.push_u16_be(n.to_u16()) }
+fn put32(mut b: std.bytes.Bytes, n: u64) { b.push_u32_be(n.to_u32()) }
+
+fn Pool.add(mut p: Pool, move key: str, tag: u8, parts: [u64]) -> u64 {
+    if p.at.lookup(key) is .Some(i) { return i }
+    p.bytes.push_byte(tag)
+    for n in parts { put16(mut p.bytes, n) }
+    let i = p.next
+    p.next += 1
+    p.at.insert(key, i)
+    i
+}
+
+fn Pool.text(mut p: Pool, s: str) -> u64 {
+    let key = "text $s"
+    if p.at.lookup(key) is .Some(i) { return i }
+    p.bytes.push_byte(1)
+    put16(mut p.bytes, s.len())
+    p.bytes.push_str(s)
+    let i = p.next
+    p.next += 1
+    p.at.insert(key, i)
+    i
+}
+
+fn Pool.class(mut p: Pool, name: str) -> u64 {
+    let n = p.text(name)
+    p.add("class $name", 7, [n])
+}
+
+fn Pool.string(mut p: Pool, s: str) -> u64 {
+    let n = p.text(s)
+    p.add("string $s", 8, [n])
+}
+
+fn Pool.member(mut p: Pool, tag: u8, of: str, name: str, type_: str) -> u64 {
+    let (n, t) = (p.text(name), p.text(type_))
+    let both = p.add("both $name $type_", 12, [n, t])
+    let c = p.class(of)
+    p.add("$tag $of $name $type_", tag, [c, both])
+}
+
+fn Pool.field(mut p: Pool, of: str, name: str, type_: str) -> u64 { p.member(9, of, name, type_) }
+fn Pool.method(mut p: Pool, of: str, name: str, type_: str) -> u64 { p.member(10, of, name, type_) }
+
+/// A class that is being written.
+struct ClassFile {
+    name: str, parent: str, interfaces: Vec<str>, pool: Pool,
+    fields: std.bytes.Bytes, field_count: u64, methods: std.bytes.Bytes, method_count: u64,
+}
+
+fn ClassFile.new(name: str, parent: str, interfaces: [str]) -> ClassFile {
+    ClassFile {
+        name: name.clone(), parent: parent.clone(), interfaces: interfaces.to_vec(), pool: Pool.new(),
+        fields: std.bytes.Bytes.new(), field_count: 0, methods: std.bytes.Bytes.new(), method_count: 0,
+    }
+}
+
+fn ClassFile.field(mut c: ClassFile, name: str, type_: str) {
+    for n in [PUBLIC, c.pool.text(name), c.pool.text(type_), 0] { put16(mut c.fields, n) }
+    c.field_count += 1
+}
+
+/// The annotations are types, as `Landroid/webkit/JavascriptInterface;`, with nothing in them.
+fn ClassFile.native(mut c: ClassFile, access: u64, name: str, type_: str, annotations: [str]) {
+    for n in [access + NATIVE, c.pool.text(name), c.pool.text(type_), if annotations.len == 0 { 0 } else { 1 }] { put16(mut c.methods, n) }
+    c.method_count += 1
+    if annotations.len == 0 { return }
+    put16(mut c.methods, c.pool.text("RuntimeVisibleAnnotations"))
+    put32(mut c.methods, 2 + 4 * annotations.len)
+    put16(mut c.methods, annotations.len)
+    for a in annotations {
+        put16(mut c.methods, c.pool.text(a))
+        put16(mut c.methods, 0)
+    }
+}
+
+fn ClassFile.code(mut c: ClassFile, access: u64, name: str, type_: str, code: std.bytes.Bytes, stack: u64, locals: u64) {
+    for n in [access, c.pool.text(name), c.pool.text(type_), 1, c.pool.text("Code")] { put16(mut c.methods, n) }
+    put32(mut c.methods, 12 + code.len())
+    put16(mut c.methods, stack)
+    put16(mut c.methods, locals)
+    put32(mut c.methods, code.len())
+    c.methods.push_bytes(code)
+    put16(mut c.methods, 0)
+    put16(mut c.methods, 0)
+    c.method_count += 1
+}
+
+fn ClassFile.bytes(move c: ClassFile) -> Vec<u8> {
+    let (this, parent) = (c.pool.class(c.name), c.pool.class(c.parent))
+    let faces: Vec<u64> = []
+    for i in c.interfaces { faces.push(c.pool.class(i)) }
+    let out = std.bytes.Bytes.new()
+    put32(mut out, 0xcafebabe)
+    for n in [0u64, 49, c.pool.next] { put16(mut out, n) }
+    out.push_bytes(c.pool.bytes)
+    for n in [PUBLIC + SUPER, this, parent, faces.len()] { put16(mut out, n) }
+    for f in faces { put16(mut out, f) }
+    put16(mut out, c.field_count)
+    out.push_bytes(c.fields)
+    put16(mut out, c.method_count)
+    out.push_bytes(c.methods)
+    put16(mut out, 0)
+    out.into_vec()
+}
+
+/// The types of what a method takes: `(I[JLjava/lang/String;)V` has `I`, `[J` and the name of the class.
+fn takes(signature: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 1u64
+    while i < signature.len() && signature[i..i + 1] != ")" {
+        let start = i
+        while signature[i..i + 1] == "[" { i += 1 }
+        if signature[i..i + 1] == "L" { i = signature.find_from(";", i) ?? signature.len() - 1 }
+        i += 1
+        out.push(signature[start..i].clone())
+    }
+    out
+}

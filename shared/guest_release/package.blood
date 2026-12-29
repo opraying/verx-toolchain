@@ -1,0 +1,6 @@
+/// `guest_release`: what is said about a version of a guest, signed by the maker of the app: `verx release` writes it, `guest_updates` reads it. Only values: no files, no network.
+Package {
+    name: "guest_release"
+    version: "0.1.0"
+    deps: [Dep { name: "updates" }]
+}

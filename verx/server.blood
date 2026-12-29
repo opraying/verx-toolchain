@@ -1,0 +1,257 @@
+/// The server of an app: a program without a window. It is built, packed, run and developed like the app, but has no files of a desktop around it.
+/// See docs/SERVERS.md.
+namespace verx
+
+/// What was asked for with -t: systems that get the app, and those that get its server.
+struct Asked { apps: Vec<verx_toolchain.Target>, servers: Vec<verx_toolchain.Target>, hosts: Vec<JsHost> = [] }
+
+const SERVERS: str = "for a server there are server (this machine), server-linux-x64, server-linux-arm64 and server-macos-arm64, and as Wasm server-node, server-bun and server-cloudflare"
+
+fn server_name(t: verx_toolchain.Target) -> str { "server-${t.name()}" }
+
+/// The system whose server is meant; nothing if the word means an app.
+fn server_target(word: str) -> Option<verx_toolchain.Target> needs { verx_toolchain.Machine } fails { Failed } {
+    let w = std.text.ascii_lower_str(word.trim())
+    if w != "server" && !w.starts_with("server-") { return .None }
+    let here = targets_of(.None)?[0]
+    let t = if w == "server" { here } else { verx_toolchain.Target.parse(w["server-".len()..w.len()]) catch { _ => fail Failed { text: "there is no target \"$word\"", hint: SERVERS, usage: true } } }
+    if t.family() is .Linux || t is .MacArm64 || (t is .MacX64 && t == here) { return .Some(t) }
+    fail Failed { text: "verx cannot make a server for ${t.name()}", hint: SERVERS, usage: true }
+}
+
+fn asked_of(target: Option<str>) -> Asked needs { verx_toolchain.Machine } fails { Failed } {
+    let servers: Vec<verx_toolchain.Target> = []
+    let rest: Vec<str> = []
+    let hosts: Vec<JsHost> = []
+    for w in or(target, "").split(",") { if host_named(std.text.ascii_lower_str(w.trim())) is .Some(h) { if !hosts.contains(h) { hosts.push(h) } } else if server_target(w)? is .Some(t) { if !servers.contains(t) { servers.push(t) } } else { rest.push(w.clone()) } }
+    let apps: Vec<verx_toolchain.Target> = if rest.is_empty() { [] } else {
+        targets_of(.Some(std.text.join(rest, ","))) catch { f => fail Failed { text: f.text, hint: "${f.hint}${if f.usage { "\n       ${SERVERS}" } else { "" }}", usage: f.usage } }
+    }
+    Asked { apps, servers, hosts }
+}
+
+/// The one server that is to be started here.
+fn server_here(a: Asked) -> verx_toolchain.Target needs { verx_toolchain.Machine } fails { Failed } {
+    if a.servers.is_empty() && a.hosts.len() == 1 { fail Failed { text: "${a.hosts[0].name()} cannot be worked on with verx dev", hint: "the same code runs as a program too: verx dev -t server. verx run -t ${a.hosts[0].name()} shows it there", usage: true } }
+    if !a.apps.is_empty() || !a.hosts.is_empty() || a.servers.len() != 1 { fail Failed { text: "either the app is started or its server", hint: "start the other in a second terminal", usage: true } }
+    if a.servers[0] != targets_of(.None)?[0] { fail Failed { text: "${server_name(a.servers[0])} does not run on this machine", hint: "verx pack makes it, and -t server is the one for here", usage: true } }
+    a.servers[0]
+}
+
+/// The project as if the server were all there is of it, for what only asks how an app begins.
+fn Project.as_server(move p: Project) -> Project fails { Failed } {
+    let start = p.config.entry.server.clone() ?? fail Failed { text: "the app has no server", hint: "name the folder of the package that starts it in \"entry.server\"", usage: true }
+    p.config.entry = verx_config.Entry { model: .Native, default: .Some(start.clone()), macos: .None, ios: .None, android: .None, linux: .None, windows: .None, web: .None, ssg: .None, worker: .None, server: .Some(start) }
+    p.config.guest = .None
+    // The pictures are for the screen.
+    p.config.app.resources = .None
+    p
+}
+
+/// The name of its file. An app that is nothing but a server may be called so already.
+fn server_file(c: verx_config.Config) -> str { if c.app.slug == "server" || c.app.slug.ends_with("-server") { c.app.slug.clone() } else { "${c.app.slug}-server" } }
+
+fn make_server(m: Manner, app: Project, t: verx_toolchain.Target, release: bool, near: Option<Near> = .None) -> Built needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    let p = app.clone().as_server()?
+    let folder = whole(p.folder)?
+    let (own, package) = workspace_of(whole(beside(folder, entry_of(p.config.entry, t)?))?)?
+    suits(own)?
+    let workspace = match near { .Some(n) => n.folder.clone(), .None => own }
+    let work = "$folder/.verx/${server_name(t)}-${if release { "release" } else { "debug" }}"
+    try { std.sys.Fs.make_dir_all(work)? } catch { e => fail unwritten(e) }
+    let program = "$work/${server_file(p.config)}"
+    m.step("${server_name(t)}: building $package")
+    try {
+        let plan = verx_toolchain.plan(verx_toolchain.Ask { target: t, release, oldest: oldest_of(p.config, t), work: work.clone(), alone: true })?
+        for n in plan.notes { m.step("${server_name(t)}: $n") }
+        plan.prepare()?
+        let _ = verx_toolchain.run(plan.command(verx_toolchain.find_blood()?, verx_toolchain.Job { workspace, package: "$package/", output: program.clone() }))?
+    } catch { e => fail trouble(e) }
+    Built { target: t, program, work }
+}
+
+// Packing.
+
+fn server_formats(c: verx_config.Config, only: Option<str>) -> Vec<str> fails { Failed } {
+    let f = only ?? return c.server.formats.clone()
+    if f != "program" && f != "tar.gz" { fail Failed { text: "verx cannot make \"$f\" of a server", hint: "it makes program, tar.gz", usage: true } }
+    [f.clone()]
+}
+
+/// The program and the files that it reads, below one folder. Nobody has to be told where they are: it is started in that folder.
+fn server_tree(p: Project, program: str, folder: str) -> bundles.Tree needs { std.sys.Fs } fails { Failed } {
+    try {
+        let t = bundles.Tree.new()
+        t.file(server_file(p.config), program, bundles.PROGRAM)?
+        for a in p.config.server.assets { t.collect(a, beside(p.folder, a))? }
+        (move t).within(folder)?
+    } catch { w => fail wrong(w) }
+}
+
+fn pack_server(m: Manner, p: Project, t: verx_toolchain.Target, only: Option<str>, release: bool, out: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    let formats = server_formats(p.config, only)?
+    for a in p.config.server.assets { if !there(beside(p.folder, a)) { fail Failed { text: "\"server.assets\" names $a, but there is no such file" } } }
+    let b = make_server(m, p, t, release)?
+    let folder = "$out/${server_name(t)}"
+    let made: Vec<str> = []
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        for f in formats {
+            if f == "program" {
+                let path = "$folder/${server_file(p.config)}"
+                std.sys.Fs.write_atomic(path, std.sys.Fs.read(b.program)?)?
+                let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.set_file_mode(fd, bundles.PROGRAM)?
+                if !p.config.server.assets.is_empty() { m.step("${server_name(t)}: the program alone is without its files; the tar.gz has them") }
+                made.push(path)
+            } else {
+                let stem = "${server_file(p.config)}-${p.config.app.version}-${t.name()}"
+                server_tree(p, b.program, stem)?.write_tar_gz("$folder/$stem.tar.gz")?
+                made.push("$folder/$stem.tar.gz")
+            }
+        }
+    } catch { bundles.Wrong { text } => fail Failed { text }, std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind }), Failed { text, hint, usage } => fail Failed { text, hint, usage } }
+    let names = needed_there(p.config)
+    if !names.is_empty() { m.step("${server_name(t)}: where it runs, its environment has to have ${std.text.join(names, ", ")}") }
+    made
+}
+
+// Running.
+
+/// Only names are said, never what one of them is.
+fn has_secrets(c: verx_config.Config) needs { std.sys.Env } fails { Failed } {
+    let missing = [s.clone() for s in c.server.secrets if told(s).is_empty()]
+    if !missing.is_empty() { fail Failed { text: "the server cannot do without ${std.text.join(missing, ", ")}, and the environment does not have ${if missing.len() == 1 { "it" } else { "them" }}", hint: "set ${if missing.len() == 1 { "it" } else { "them" }} in the shell that starts verx" } }
+}
+
+/// The environment of verx, and what the file says where that has nothing.
+fn server_env(c: verx_config.Config) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let has: Vec<str> = []
+    for v in std.sys.Env.vars() { out.push("${v.0}=${v.1}"); has.push(v.0.clone()) }
+    for e in c.server.env { if !has.contains(e.key) { out.push("${e.key}=${e.value}") } }
+    out
+}
+
+/// It is started in the folder of the app, where its files are as in the package. `own_group` is for whoever passes on what it is told.
+fn open_server(p: Project, program: str, words: [str], own_group: bool) -> std.sys.IoChild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed } {
+    has_secrets(p.config)?
+    let c = std.sys.command(program)
+    c.args = [w.clone() for w in words]
+    c.env = .Some(server_env(p.config))
+    c.cwd = whole(p.folder)?
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group, reset_sigpipe: true }) catch { e => fail unwritten(e) }
+}
+
+fn tell(child: std.sys.IoChild, signal: str) needs { std.sys.Process } {
+    let c = std.sys.command("kill")
+    c.args = ["-$signal", "${child.pid()}"]
+    let _ = try std.sys.Process.run_status(c)
+}
+
+/// Asks it to end, so that it finishes what it is at, and ends it if it does not within so many milliseconds.
+fn stop_server(move child: std.sys.IoChild, patience: u64) needs { std.sys.Process } {
+    tell(child, "TERM")
+    let _ = try std.sys.IoChild.wait_within(mut child, patience * 1_000_000)
+    std.sys.IoChild.abort(move child)
+}
+
+fn code_of(e: std.sys.Exit) -> u8 { match e { .Code { code } => code, .Signal { number } => 128u8 | number, .Unknown => 1u8 } }
+
+/// So long a server has to finish when verx is told to end. Blood's own takes 5 seconds at most.
+const LAST: u64 = 10_000
+
+/// Waits for its end and passes on what verx itself is told, such as Ctrl-C. Answers with the code of the server.
+fn attend(move child: std.sys.IoChild, signals: std.sys.SignalWatcher) -> u8 needs { std.sys.Clock, std.sys.Process, std.sys.Signals } fails { Failed } {
+    let ends: Option<u64> = .None
+    loop {
+        match try std.sys.IoChild.wait_within(mut child, 50_000_000) {
+            .Ok(.Some(e)) => { std.sys.IoChild.abort(move child); return code_of(e) }
+            .Ok(.None) => {}
+            .Err(e) => { std.sys.IoChild.abort(move child); fail unwritten(e) }
+        }
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(s) {
+            tell(child, if s is .Int { "INT" } else { "TERM" })
+            if ends is .None { ends = .Some(now_ms() + LAST) }
+        }
+        if ends is .Some(at) && now_ms() > at { std.sys.IoChild.abort(move child); return 1u8 }
+    }
+}
+
+fn run_server(m: Manner, o: RunArgs, t: verx_toolchain.Target) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    if o.device is .Some(_) { fail Failed { text: "a server runs on this machine, not on a device", usage: true } }
+    let p = Project.open(o.place)?
+    // Before anything is built, which takes long.
+    has_secrets(p.config)?
+    let program = if o.no_build { packed_server(p, t)? } else { make_server(m, p, t, o.release)?.program }
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail unwritten(e) }
+    defer { signals.close() ?? () }
+    let child = open_server(p, program, o.words, true)?
+    m.step("the server of ${p.config.app.name} runs; Ctrl-C ends it")
+    attend(move child, signals)?
+}
+
+fn packed_server(p: Project, t: verx_toolchain.Target) -> str needs { std.sys.Fs } fails { Failed } {
+    let path = "${whole(p.folder)?}/dist/${server_name(t)}/${server_file(p.config)}"
+    if !there(path) { fail Failed { text: "there is no $path", hint: "verx pack -f program -t ${server_name(t)} makes it", usage: true } }
+    path
+}
+
+// For `verx dev`, whose loop is in dev.blood.
+
+fn Project.open_for(place: Place, server: bool) -> Project needs { std.sys.Fs } fails { Failed } { let p = Project.open(place)?; if server { p.as_server()? } else { p } }
+
+/// The server, made anew unless only a file beside it is another. Fails before the one from before is stopped.
+fn server_again(m: Manner, p: Project, t: verx_toolchain.Target, release: bool, mut held: Held) -> Vec<(verx_toolchain.Target, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    has_secrets(p.config)?
+    let b = match held.program { .Some(b) => b.clone(), .None => make_server(m, p, t, release, held.near)? }
+    held.program = .Some(b.clone())
+    [(t, b.program.clone())]
+}
+
+// Checking.
+
+/// The ways from this package to one that only the server may have, each to the first such on it.
+fn ways_in(known: verx_guest.Known, start: str, secret: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for way in known.ways(start) {
+        let met: Vec<str> = [n.clone() for n in way if secret.contains(n)]
+        if met.len() == 1 && met[0] == way[way.len() - 1] { out.push(std.text.join(way, " -> ")) }
+    }
+    out
+}
+
+/// Whether something else of the app has the server in it: its database, and with it what nobody outside is to have.
+fn Findings.apart(mut f: Findings, p: Project) needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } {
+    let c = p.config
+    // Whatever an app has in server/ is private without being named.
+    let places: Vec<str> = c.server.private.clone()
+    if c.entry.server is .Some(s) { places.push(s.clone()) }
+    if c.server.hosts is .Some(h) { places.push(h.guest.clone()) }
+    places.append_move(packages_below(p.folder, "server"))
+    let secret: Vec<str> = []
+    for a in places { let name = package_in(beside(p.folder, a)); if !name.is_empty() && !secret.contains(name) { secret.push(name) } }
+    if secret.is_empty() { return }
+    let others: Vec<(str, str)> = [("entry.$key", package_in(beside(p.folder, path))) for (key, path) in entries(c.entry) if key != "server" && there(beside(p.folder, "$path/package.blood"))]
+    for e in c.apple.extensions {
+        for (system, path) in [("macos", or(e.macos, "")), ("ios", or(e.ios, ""))] {
+            if !path.is_empty() && there(beside(p.folder, "$path/package.blood")) { others.push(("apple.extensions.${e.key}.$system", package_in(beside(p.folder, path)))) }
+        }
+    }
+    if c.guest is .Some(g) { for x in g.modules { others.push(("guest.modules", x.package.clone())) } }
+    if others.is_empty() { return }
+    try {
+        let (home, _) = workspace_of(whole(p.folder)?)?
+        let blood = verx_toolchain.find_blood() catch { e => fail trouble(e) }
+        let starts: Vec<str> = []
+        for (_, name) in others { if !starts.contains(name) { starts.push(name.clone()) } }
+        let known = verx_guest.Known.load(home, blood, starts, false) catch { e => fail Failed { text: e.what, hint: e.fix } }
+        let bad = false
+        for (key, name) in others {
+            if known.find(name) is .None { bad = true; f.warn("server", "whether \"$key\" has the server in it cannot be told: Blood does not know $name", "is it in $home/workspace.blood?"); continue }
+            for way in ways_in(known, name, secret) { bad = true; f.error("server", "\"$key\" has what only the server may have: $way", "what both need goes into a package of its own, such as the one with the service") }
+        }
+        if !bad { f.ok("server", "nothing else of the app leads to ${std.text.join(secret, ", ")}") }
+    } catch { e => f.warn("server", "whether the app has the server in it cannot be told: ${e.text}", e.hint) }
+}

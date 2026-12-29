@@ -1,0 +1,55 @@
+/// What is said, and where: reports go to the output, everything else to the error output, so that a script can read the first.
+namespace verx
+
+/// Something that ends the command. `usage` is for what was asked wrongly, not for what went wrong.
+pub struct Failed { pub text: str, pub hint: str = "", pub usage: bool = false }
+
+/// The number the program ends with.
+fn Failed.code(f: Failed) -> u8 { if f.usage { 2u8 } else { 1u8 } }
+
+@derive(Copy)
+struct Manner { json: bool, colored: bool }
+
+/// What the variables say of colours, and whether someone is looking.
+@derive(Copy)
+struct Looks { force: bool = false, never: bool = false, off: bool = false, dumb: bool = false, terminal: bool = false }
+
+/// The first of these that says anything counts: the options, CLICOLOR_FORCE, NO_COLOR, CLICOLOR=0, TERM=dumb, whether it is a terminal.
+fn is_colored(plain: bool, l: Looks) -> bool {
+    if plain { return false }
+    if l.force { return true }
+    !l.never && !l.off && !l.dumb && l.terminal
+}
+
+fn told(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+fn Manner.of(o: Common) -> Manner needs { std.sys.Env, std.sys.Stdio } {
+    let force = told("CLICOLOR_FORCE")
+    let looks = Looks { force: !force.is_empty() && force != "0", never: !told("NO_COLOR").is_empty(), off: told("CLICOLOR") == "0", dumb: told("TERM") == "dumb", terminal: std.sys.Stdio.is_tty(2) }
+    Manner { json: o.json, colored: is_colored(o.no_color || o.json, looks) }
+}
+
+fn Manner.paint(m: Manner, color: str, s: str) -> str { if m.colored { "\u{1B}[${color}m$s\u{1B}[0m" } else { s.clone() } }
+
+/// A copy of the text, or the other if there is none.
+fn or(o: Option<str>, other: str) -> str { match o { .Some(s) => s.clone(), .None => other.clone() } }
+
+/// A line of the report. If nobody can read it, the command has failed.
+fn report(s: str) needs { std.sys.Stdio } fails { Failed } {
+    let line = std.bytes.of_str("$s\n")
+    try { std.sys.Stdio.write_out(line.view_of())? } catch { _ => fail Failed { text: "the report cannot be written" } }
+}
+
+fn quoted(s: str) -> str { std.json.encode(s) }
+
+/// For a script it is a JSON on the output, for people a line on the other.
+fn Manner.fail(m: Manner, f: Failed) -> u8 needs { std.sys.Stdio } {
+    if m.json {
+        let hint = if f.hint.is_empty() { "" } else { ",\n  \"hint\": ${quoted(f.hint)}" }
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str("{\n  \"ok\": false,\n  \"error\": ${quoted(f.text)},\n  \"exit_code\": ${f.code()}$hint\n}\n").view_of()) ?? ()
+    } else {
+        std.sys.Stdio.eprintln("${m.paint("1;31", "error:")} ${f.text}")
+        if !f.hint.is_empty() { std.sys.Stdio.eprintln("       ${f.hint}") }
+    }
+    f.code()
+}

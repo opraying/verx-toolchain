@@ -1,0 +1,103 @@
+/// Zip archives, for Windows and as the .ipa of an iPhone.
+///
+/// `pkg/zip` keeps the whole archive in memory; here it is one file at a time.
+namespace bundles
+
+const MOST: u64 = 4294967295
+
+/// The pure part: what each file adds to the archive.
+struct Zip { index: Vec<u8> = [], count: u64 = 0, at: u64 = 0, scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new() }
+
+/// `mode` with the kind of the file, as a Unix has it. The time is the oldest that a zip can say, so that the same files are the same archive.
+/// With `lies` it is stored as it is, from a multiple of that on, so that a system can use it from where it lies: Android does.
+fn Zip.add(mut z: Zip, path: str, mode: u32, data: [u8], mut out: Vec<u8>, lies: u64 = 0) fails { Wrong } {
+    let packed: Vec<u8> = []
+    if data.len > 0 && lies == 0 { let _ = std.compress.deflate.deflate_level_with_scratch_into(data, 6, mut z.scratch, mut packed) }
+    let smaller = lies == 0 && packed.len() < data.len
+    let body: [u8] = if smaller { packed.view_of() } else { data }
+    // A field that Android's own tools fill up with: its number, its size, the multiple, and nothing.
+    let gap: u64 = if lies == 0 { 0 } else { let bare = z.at + 30 + path.len() + 6; 6 + (lies - bare % lies) % lies }
+    let size = 30 + path.len() + gap + body.len
+    if data.len > MOST || z.at + size > MOST { fail wrong("\"$path\" makes the archive larger than 4 GB, which not everything that opens a zip can read: leave files out or load them later") }
+    if z.count == 65534 { fail wrong("there are more than 65534 files, which not everything that opens a zip can read: put them into fewer files") }
+    let same: Vec<u8> = []
+    same.push_u16_le(20)
+    // The names are UTF-8.
+    same.push_u16_le(0x0800)
+    same.push_u16_le(if smaller { 8 } else { 0 })
+    same.push_u16_le(0)
+    same.push_u16_le(33)
+    same.push_u32_le(std.hash.crc32(data))
+    same.push_u32_le(body.len.to_u32())
+    same.push_u32_le(data.len.to_u32())
+    same.push_u16_le(path.len().to_u16())
+    out.push_bytes("PK\x03\x04")
+    out.push_bytes(same)
+    out.push_u16_le(gap.to_u16())
+    out.push_bytes(path)
+    if gap > 0 {
+        out.push_u16_le(0xd935)
+        out.push_u16_le((gap - 4).to_u16())
+        out.push_u16_le(lies.to_u16())
+        for _ in 6..gap { out.push(0) }
+    }
+    out.push_bytes(body)
+    z.index.push_bytes("PK\x01\x02")
+    // Made by a Unix: only then the upper half of the attributes are rights and the kind.
+    z.index.push_u16_le(0x0314)
+    z.index.push_bytes(same)
+    for _ in 0..4 { z.index.push_u16_le(0) }
+    z.index.push_u32_le((mode << 16) | (if path.ends_with("/") { 16u32 } else { 0u32 }))
+    z.index.push_u32_le(z.at.to_u32())
+    z.index.push_bytes(path)
+    z.at += size
+    z.count += 1
+}
+
+fn Zip.finish(z: Zip, mut out: Vec<u8>) fails { Wrong } {
+    if z.at + z.index.len() > MOST { fail wrong("the archive would be larger than 4 GB, which not everything that opens a zip can read") }
+    out.push_bytes(z.index)
+    out.push_bytes("PK\x05\x06")
+    out.push_u32_le(0)
+    out.push_u16_le(z.count.to_u16())
+    out.push_u16_le(z.count.to_u16())
+    out.push_u32_le(z.index.len().to_u32())
+    out.push_u32_le(z.at.to_u32())
+    out.push_u16_le(0)
+}
+
+/// The tree as a zip at `path`.
+pub fn Tree.write_zip(t: Tree, path: str) needs { std.sys.Fs } fails { Wrong } { t.zip([i for i in 0..t.all.len()], path) { _ => 0u64 }? }
+
+/// An app for iPhone as the .ipa that devices and the store take. `t` has `NAME.app` at its top.
+pub fn write_ipa(move t: Tree, path: str) needs { std.sys.Fs } fails { Wrong } {
+    let whole = (move t).within("Payload")?
+    whole.zip(whole.sorted(), path) { _ => 0u64 }?
+}
+
+/// An app for Android before it is signed. Its library is mapped from where it lies, on phones with pages of 16 KB too, and so is the table of the resources.
+pub fn Tree.write_apk(t: Tree, path: str) needs { std.sys.Fs } fails { Wrong } {
+    t.zip([i for i in 0..t.all.len()], path) { name => if name.ends_with(".so") { 16384u64 } else if name == "resources.arsc" { 4u64 } else { 0u64 } }?
+}
+
+fn Tree.zip(t: Tree, order: Vec<u64>, path: str, lies: |str| -> u64) needs { std.sys.Fs } fails { Wrong } {
+    t.whole()?
+    whole_file(path, |fd| {
+        let z = Zip {}
+        let out: Vec<u8> = []
+        for i in order {
+            let item = t.all[i]
+            let (name, kind) = match item.source {
+                .Folder => ("${item.path}/", 0o040000u32)
+                .Link { .. } => (item.path.clone(), 0o120000u32)
+                .Bytes { .. } | .File { .. } => (item.path.clone(), 0o100000u32)
+            }
+            out.clear()
+            z.add(name, kind | item.mode, item.load()?, mut out, if item.source is .Folder { 0u64 } else { lies(item.path) })?
+            put(fd, out, path)?
+        }
+        out.clear()
+        z.finish(mut out)?
+        put(fd, out, path)?
+    })?
+}

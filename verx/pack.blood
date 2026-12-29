@@ -1,0 +1,281 @@
+/// From a program to what is given out: the files around it, the signature, the package.
+namespace verx
+
+@derive(cli.Command)
+struct PackArgs {
+    place: Place
+    common: Common
+    @cli.Command(short: "t", value_name: "TARGET", help: "The systems, with commas between them (default: this one); server or server-linux-x64 is the server of the app")
+    target: Option<str>
+    @cli.Command(short: "f", value_name: "FORMAT", help: "Only this kind of package, instead of those that the file names")
+    format: Option<str>
+    @cli.Command(short: "o", value_name: "DIR", help: "Where the packages go (default: dist in the folder of the app)")
+    out: Option<str>
+    @cli.Command(help: "Small and fast, instead of quickly built")
+    release: bool
+    @cli.Command(help: "Do not ask Apple for time stamps, which signatures with a Developer ID get and notarization needs")
+    no_timestamp: bool
+}
+
+fn wrong(w: bundles.Wrong) -> Failed { Failed { text: w.text.clone() } }
+
+/// What can be made for a system so far.
+fn formats_for(f: verx_toolchain.Family) -> Vec<str> {
+    match f { .MacOs => ["app", "dmg"], .Ios => ["app", "ipa"], .Linux => ["tar.gz", "deb"], .Android => ["apk", "aab"], .Windows => ["exe", "zip"], .Wasm => [] }
+}
+
+fn formats_of(c: verx_config.Config, t: verx_toolchain.Target, only: Option<str>) -> Vec<str> fails { Failed } {
+    let can = formats_for(t.family())
+    if can.is_empty() { fail Failed { text: "verx cannot pack for ${t.name()} yet", hint: "verx build makes the program" } }
+    let asked: Vec<str> = if only is .Some(f) { [f.clone()] } else {
+        match t.family() { .MacOs => c.apple.macos.formats.clone(), .Ios => c.apple.ios.formats.clone(), .Linux => c.linux.formats.clone(), .Android => c.android.formats.clone(), .Windows => c.windows.formats.clone(), .Wasm => [] }
+    }
+    // Windows installs only a signed one, and verx does not sign for Windows.
+    if t.family() is .Windows && asked.contains("msix") { fail Failed { text: "verx cannot make an .msix for ${t.name()} yet", hint: "zip is a folder that runs where it is unpacked, and exe the same folder: --format, or \"windows.formats\" in $FILE", usage: true } }
+    for f in asked { if !can.contains(f) { fail Failed { text: "verx cannot make \"$f\" for ${t.name()}", hint: "it makes ${std.text.join(can, ", ")}", usage: true } } }
+    asked
+}
+
+/// The files that the app reads: what `app.assets` names, where it is named, and its pictures.
+fn files_of(p: Project, guests: Option<verx_guest.Made>) -> bundles.Tree needs { std.sys.Fs } fails { Failed } {
+    let out = bundles.Tree.new()
+    if guests is .Some(made) { for g in made.modules { try { out.file(g.file, g.path)? } catch { w => fail wrong(w) } } }
+    for a in p.config.app.assets { try { out.collect(a, beside(p.folder, a))? } catch { w => fail wrong(w) } }
+    p.add_pictures(mut out)?
+    out
+}
+
+fn icon_of(p: Project) -> Option<bundles.Icon> needs { std.sys.Fs } fails { Failed } {
+    if p.config.app.icon is .Some(name) {
+        let bytes = try { std.sys.Fs.read(beside(p.folder, name))? } catch { e => fail unwritten(e) }
+        return .Some(try { bundles.Icon.read(bytes, name)? } catch { w => fail wrong(w) })
+    }
+    .None
+}
+
+/// The same value in a property list, which has no null.
+fn listed_value(v: std.json.Value) -> plist.Value fails { Failed } {
+    match v {
+        .Null => fail Failed { text: "null has no place in an Info.plist or in entitlements" }
+        .Bool { value } => .Flag(value)
+        .Number { .. } => match v.as_i64() {
+            .Some(n) => .Int(n)
+            .None => match v.as_f64() { .Some(f) => .Real(f), .None => fail Failed { text: "a number in \"apple\" is too large" } }
+        }
+        .Str { value } => .Text(value.clone())
+        .List { items } => { let out: Vec<plist.Value> = []; for i in 0..items.len() { out.push(listed_value(items[i])?) }; .List(out) }
+        .Object { keys, values } => { let out: Vec<(str, plist.Value)> = []; for i in 0..keys.len() { out.push((keys[i].clone(), listed_value(values[i])?)) }; plist.dict(out) }
+    }
+}
+
+/// The finished Info.plist: ours, then the file that is laid over it, then the keys in verx.jsonc.
+fn info_of(p: Project, ours: std.json.Value, file: Option<str>, own: std.json.Value) -> Vec<u8> needs { std.sys.Fs } fails { Failed } {
+    let v = listed_value(ours)?
+    if file is .Some(name) {
+        let bytes = try { std.sys.Fs.read(beside(p.folder, name))? } catch { e => fail unwritten(e) }
+        let more = try { plist.read(bytes)? } catch { e => fail Failed { text: "$name: ${e.why}" } }
+        plist.merge(mut v, more)
+    }
+    if own is .Object { .. } { plist.merge(mut v, listed_value(own)?) }
+    std.bytes.of_str(try { plist.write_xml(v)? } catch { e => fail Failed { text: "Info.plist: ${e.why}" } })
+}
+
+/// What the signature allows the app: the needs in its file and what it says itself.
+fn rights_of(p: Project, own: std.json.Value, sandboxed: bool) -> Vec<signing.Rights> fails { Failed } {
+    let rows: Vec<(str, plist.Value)> = []
+    if sandboxed { for k in verx_config.allowed(p.config.capabilities.allow, p.config.capabilities.reasons).apple_entitlements { rows.push((k.clone(), .Flag(true))) } }
+    let v = plist.dict(rows)
+    if own is .Object { .. } { plist.merge(mut v, listed_value(own)?) }
+    if v is .Dict(d) { if d.is_empty() { return [] } }
+    [signing.Rights { path: "", xml: std.bytes.of_str(try { plist.write_xml(v)? } catch { e => fail Failed { text: "entitlements: ${e.why}" } }) }]
+}
+
+fn apple_app(p: Project, b: Built, guests: Option<verx_guest.Made>, move profile: Option<Vec<u8>>, move privacy: Vec<u8>) -> bundles.Tree needs { std.sys.Fs } fails { Failed } {
+    let c = p.config
+    let phone = b.target.family() is .Ios
+    let icon = icon_of(p)?
+    let info = bundles.AppleInfo {
+        name: c.app.name.clone(), id: c.app.id.clone(), version: c.app.version.clone(), build: c.app.build, slug: c.app.slug.clone()
+        min_os: if phone { c.apple.ios.min_os.clone() } else { c.apple.macos.min_os.clone() }, copyright: c.app.copyright.clone()
+        reasons: [(w.key.clone(), w.value.clone()) for w in verx_config.allowed(c.capabilities.allow, c.capabilities.reasons).apple_info]
+        has_icon: icon is .Some(_)
+    }
+    // Read by `app_updates_appkit`. What comes from a store is renewed by the store.
+    if !phone && p.extension is .None && c.app.channel is .Direct && c.app.updates is .Some(u) { info.reasons.push(("BloodUpdatesKey", u.key.clone())); info.reasons.push(("BloodUpdatesUrl", u.url.clone())) }
+    try {
+        let held = bundles.PhoneInfo { simulator: b.target is .IosSimArm64, devices: c.apple.ios.devices.clone(), orientations: c.apple.ios.orientations.clone(), multiple_scenes: c.apple.ios.multiple_scenes }
+        let fonts = if p.extension is .None && p.resources(false)? is .Some(r) { r.fonts_said(phone) } else { (move std.json.object()).finish() }
+        let said = if p.extension is .Some(e) {
+            info_of(p, info.extension(bundles.ExtensionInfo { kind: e.kind.clone(), class: e.class.clone(), accepts: e.accepts.clone() }, if phone { .Some(held) } else { .None })?, .None, if phone { c.apple.ios.info_plist } else { c.apple.macos.info_plist })?
+        } else if phone {
+            info_of(p, bundles.merged(info.phone(held)?, fonts), c.apple.ios.info_plist_merge, c.apple.ios.info_plist)?
+        } else { info_of(p, bundles.merged(info.mac(c.apple.macos.category), fonts), c.apple.macos.info_plist_merge, c.apple.macos.info_plist)? }
+        let files = files_of(p, guests)?
+        files.bytes("PrivacyInfo.xcprivacy", move privacy)?
+        let inside = p.extension is .Some(_)
+        let app = bundles.AppleApp { ending: if inside { ".appex" } else { ".app" }, name: if inside { c.app.slug.clone() } else { c.app.name.clone() }, slug: c.app.slug.clone(), program: .File { path: b.program.clone() }, info: said, icon: move icon, files: move files, frameworks: bundles.Tree.new() }
+        let more: Option<bundles.Source> = match move profile { .Some(data) => .Some(.Bytes { data }), .None => .None }
+        if phone { (move app).phone(bundles.PhoneParts { profile: move more })? } else { (move app).mac()? }
+    } catch {
+        bundles.Wrong { text } => fail Failed { text }
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+}
+
+/// Lays an app of Apple down, signs it, and makes the packages of it.
+fn pack_apple(m: Manner, p: Project, b: Built, inside: Vec<(Project, Built)>, guests: Option<verx_guest.Made>, formats: Vec<str>, out: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, bundles.Disk, signing.Stamps } fails { Failed } {
+    let c = p.config
+    let name = "${c.app.name}.app"
+    let made: Vec<str> = []
+    try {
+        let Signer { identity, rights, profile, by_codesign } = signer_of(p, b.target, p.papers(), seconds_now())?
+        let who = match identity { .Some(i) => " as ${i.name()}", .None => "" }
+        let stamps = wants_stamp(identity)
+        let parts = bundles.Tree.new()
+        for (one, program) in inside {
+            let own = signer_of(one, b.target, one.papers(), seconds_now())?
+            for r in own.rights { rights.push(signing.Rights { path: one.place(b.target), xml: r.xml.clone() }) }
+            let Signer { profile: papers, .. } = move own
+            parts.take(apple_app(one, program, .None, move papers, privacy_of(m, one, program)?)?, "$name/${if b.target.family() is .Ios { "" } else { "Contents/" }}PlugIns")?
+        }
+        let options = signing.Options { hardened: !(b.target.family() is .Ios) && c.apple.macos.hardened_runtime, rights: move rights, identity: move identity }
+        let tree = apple_app(p, b, guests, move profile, privacy_of(m, p, b)?)?
+        tree.take(move parts, "")?
+        let stage = "${b.work}/stage"
+        m.step("${b.target.name()}: signing $name$who")
+        tree.write_to(stage)?
+        if stamps { signing.sign_folder_stamped("$stage/$name", options)? } else { signing.sign_folder("$stage/$name", options)? }
+        if !by_codesign.is_empty() {
+            m.step("${b.target.name()}: codesign signs as $by_codesign")
+            sign_by_codesign("$stage/$name", by_codesign, options, b.target.family() is .Ios, b.work)?
+        }
+        let signed = bundles.Tree.new()
+        signed.collect(name, "$stage/$name")?
+        for f in formats {
+            let stem = "${c.app.slug}-${c.app.version}-${b.target.name()}"
+            match f {
+                "app" => { let alone = bundles.Tree.new(); alone.collect("", "$stage/$name")?; alone.write_to("$out/$name")?; made.push("$out/$name") }
+                "dmg" => { signed.write_dmg(c.app.name, "$out/$stem.dmg")?; made.push("$out/$stem.dmg") }
+                _ => { let whole = bundles.Tree.new(); whole.collect(name, "$stage/$name")?; bundles.write_ipa(move whole, "$out/$stem.ipa")?; made.push("$out/$stem.ipa") }
+            }
+        }
+        std.sys.Fs.remove_tree(stage)?
+    } catch {
+        bundles.Wrong { text } => fail Failed { text }
+        signing.SignError { path, why } => fail Failed { text: "$path cannot be signed: $why" }
+        std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+    made
+}
+
+fn linux_app(p: Project, b: Built, guests: Option<verx_guest.Made>) -> bundles.LinuxApp needs { std.sys.Fs } fails { Failed } {
+    let c = p.config
+    let icon: Option<bundles.Picture> = match move icon_of(p)? { .Some(i) => .Some(.Png { icon: i }), .None => .None }
+    bundles.LinuxApp {
+        name: c.app.name.clone(), slug: c.app.slug.clone(), id: c.app.id.clone(), description: c.app.description.clone(), categories: c.linux.categories.clone()
+        wm_class: c.linux.startup_wm_class.clone(), program: .File { path: b.program.clone() }, icon: move icon, files: files_of(p, guests)?, libraries: bundles.Tree.new()
+    }
+}
+
+fn pack_linux(p: Project, b: Built, guests: Option<verx_guest.Made>, formats: Vec<str>, out: str) -> Vec<str> needs { std.sys.Fs } fails { Failed } {
+    let c = p.config
+    let made: Vec<str> = []
+    try {
+        for f in formats {
+            if f == "deb" {
+                let package = bundles.deb_name(c.app.slug)?
+                let arch = if b.target.arch() is .X64 { "amd64" } else { "arm64" }
+                let path = "$out/${package}_${c.app.version}_$arch.deb"
+                let needs = bundles.needs_of(needed(b.program)?, c.linux.depends)
+                if !needs.unknown.is_empty() { fail Failed { text: "the program needs ${std.text.join(needs.unknown, ", ")}, and verx does not know the package of it", hint: "name the package in \"linux.depends\"" } }
+                let tree = linux_app(p, b, guests)?.installed(package)?
+                tree.write_deb(bundles.Deb { package, version: c.app.version.clone(), arch: arch.clone(), maintainer: c.linux.maintainer.clone(), depends: needs.packages.clone(), description: or_words(c.app.description, c.app.name) }, path)?
+                made.push(path)
+            } else {
+                let stem = "${c.app.slug}-${c.app.version}-${b.target.name()}"
+                let tree = linux_app(p, b, guests)?.portable(stem)?
+                tree.write_tar_gz("$out/$stem.tar.gz")?
+                made.push("$out/$stem.tar.gz")
+            }
+        }
+    } catch {
+        bundles.Wrong { text } => fail Failed { text }
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+    made
+}
+
+fn or_words(s: str, other: str) -> str { if s.trim().is_empty() { other.clone() } else { s.clone() } }
+
+/// What is not made again: a round of `verx dev` clears here what a change is of.
+struct Held { near: Option<Near> = .None, guests: Option<verx_guest.Made> = .None, program: Option<Built> = .None, extensions: Vec<Built> = [] }
+
+/// Makes the app for each of these systems, below `out`. Answers what was made, each with its system.
+fn packed(m: Manner, p: Project, targets: Vec<verx_toolchain.Target>, format: Option<str>, release: bool, out: str, mut held: Held) -> Vec<(verx_toolchain.Target, str)> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
+    let found = look(p)
+    for x in found.all { if x.severity is .Error { fail Failed { text: x.message.clone(), hint: x.hint.clone() } } }
+    // A round of `verx dev` has done it, before it took the sources over.
+    if held.near is .None { let _ = p.renew(m)?; let _ = p.serves(m)? }
+    // Before anything is built, which takes long.
+    let apps: Vec<Project> = []
+    let inside: Vec<Vec<Project>> = []
+    for t in targets {
+        if formats_of(p.config, t, format)?.contains("aab") { store_takes(p.config)? }
+        let apple = t.family() is .MacOs | .Ios
+        if t.family() is .Windows { let _ = windows_runtime(p, t)? }
+        let folders: Option<Vec<str>> = match held.near { .Some(n) => .Some([f.clone() for f in n.program]), .None => .None }
+        let app = if apple { p.whole_app(m, t, folders)? } else { p.clone() }
+        if apple { let _ = signer_of(app, t, app.papers(), seconds_now())? }
+        apps.push(app)
+        let more: Vec<Project> = []
+        for e in p.extensions(t) {
+            let one = e.whole_app(m, t, .None)?
+            let _ = signer_of(one, t, one.papers(), seconds_now())?
+            more.push(one)
+        }
+        inside.push(more)
+    }
+    // Mistakes in a guest show long before the app is built.
+    if held.guests is .None { held.guests = make_guests(m, p, !release && held.near is .Some(_), held.near, release)? }
+    let guests = held.guests.clone()
+    let all: Vec<(verx_toolchain.Target, str)> = []
+    for i in 0..targets.len() {
+        let t = targets[i]
+        let formats = formats_of(p.config, t, format)?
+        // Another system has another program.
+        if held.program is .Some(b) && b.target != t { held.program = .None }
+        if held.program is .None { held.extensions = [] }
+        let b = match held.program { .Some(b) => b.clone(), .None => make(m, p, t, release, held.near)? }
+        held.program = .Some(b.clone())
+        let programs: Vec<(Project, Built)> = []
+        for k in 0..inside[i].len() {
+            if held.extensions.len() <= k { held.extensions.push(make(m, inside[i][k], t, release, held.near)?) }
+            programs.push((inside[i][k].clone(), held.extensions[k].clone()))
+        }
+        let folder = "$out/${t.name()}"
+        try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail unwritten(e) }
+        let made = match t.family() {
+            .Linux => pack_linux(p, b, guests, formats, folder)?
+            .Android => pack_android(m, p, b, guests, formats, folder)?
+            .Windows => pack_windows(m, p, b, guests, formats, folder)?
+            _ => pack_apple(m, apps[i], b, programs, guests, formats, folder)?
+        }
+        for path in made { all.push((t, path.clone())) }
+    }
+    all
+}
+
+fn pack(m: Manner, o: PackArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
+    let asked = asked_of(o.target)?
+    let p = Project.open(o.place)?
+    let held = Held {}
+    let out = or(o.out, beside(whole(p.folder)?, "dist"))
+    let made: Vec<(str, str)> = if asked.apps.is_empty() { [] } else { [(t.name(), path.clone()) for (t, path) in packed(m, p, asked.apps, o.format, o.release, out, mut held)?] }
+    for t in asked.servers { for path in pack_server(m, p, t, o.format, o.release, out)? { made.push((server_name(t), path.clone())) } }
+    made.append_move(pack_hosts(m, p, asked.hosts, o.format, o.release, out)?)
+    let rows: Vec<str> = []
+    for (name, path) in made { if m.json { rows.push("    { \"target\": \"$name\", \"path\": ${quoted(path)} }") } else { report(path)? } }
+    if m.json { report("{\n  \"ok\": true,\n  \"artifacts\": [\n${std.text.join(rows, ",\n")}\n  ]\n}")? }
+    0u8
+}

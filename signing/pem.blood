@@ -1,0 +1,43 @@
+/// PEM: files of text in which certificates and keys stand between lines of dashes.
+namespace signing
+
+/// One block: `CERTIFICATE` and what it holds.
+struct Block { label: str, bytes: Vec<u8>, encrypted: bool }
+
+/// All blocks of a file. What stands around them is passed over; `openssl pkcs12` writes much there.
+fn blocks_of(text: [u8]) -> Vec<Block> fails { SignError } {
+    let out: Vec<Block> = []
+    let label = ""
+    let body = ""
+    let encrypted = false
+    for raw in std.text.from_utf8_lossy(text).split("\n") {
+        let line = raw.trim()
+        if line.starts_with("-----BEGIN ") && line.ends_with("-----") && line.len() > 16 {
+            label = line[11..line.len() - 5].clone()
+            body = ""
+            encrypted = false
+        } else if line.starts_with("-----END ") {
+            if label == "" { continue }
+            let bytes = std.enc.base64_decode_vec(std.bytes.of_str(body), .Standard) ?? (fail bad("its block $label is damaged; copy the file again"))
+            out.push(Block { label: label, bytes: bytes, encrypted: encrypted })
+            label = ""
+        } else if label != "" {
+            // The old way to say that a key is encrypted is a header in the block.
+            if line.contains(":") { if line.contains("ENCRYPTED") { encrypted = true } } else { body.push(line) }
+        }
+    }
+    out
+}
+
+/// How to get out of a .p12 file what is read here. `file` is how to name it: a path, or a variable of the shell.
+pub fn p12_help(file: str) -> str {
+    "make two PEM files of it: umask 077; openssl pkcs12 -in $file -nokeys -out certificate.pem; openssl pkcs12 -in $file -nocerts -nodes -out key.pem (OpenSSL 3 and later may want -legacy after pkcs12)"
+}
+
+/// A .p12 file is a sequence that begins with the number 3.
+fn is_p12(bytes: [u8]) -> bool {
+    if piece_at(bytes, 0, bytes.len) is .Some(whole) && whole.tag == DER_SEQUENCE {
+        if piece_at(bytes, whole.body, whole.end) is .Some(first) { return first.tag == DER_INTEGER && first.end == first.body + 1 && bytes[first.body] == 3 }
+    }
+    false
+}

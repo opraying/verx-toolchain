@@ -1,0 +1,6 @@
+namespace verx_config
+
+test "a path of Windows is written with slashes, and one of another system stays as it is" {
+    for (said, wanted) in [("D:\\a\\b c", "D:/a/b c"), ("\\\\?\\D:\\a", "D:/a"), ("\\\\?\\UNC\\host\\share\\a", "//host/share/a"), ("\\\\host\\share", "//host/share"), ("a/b", "a/b"), ("", "")] { assert slashed_in(.Windows, said) == wanted }
+    assert slashed_in(.Posix, "/a\\b") == "/a\\b"
+}

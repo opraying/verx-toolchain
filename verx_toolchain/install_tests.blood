@@ -1,0 +1,186 @@
+namespace verx_toolchain
+
+const TAG: str = "/repos/me/sdks/releases/tags/v1"
+
+/// Stands in for tar and xwin: writes the SDK that an archive is named after, or what xwin leaves.
+layer Pretends: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let to = cmd.args[cmd.args.len() - 1]
+        let archive = if cmd.args.len() > 2 { cmd.args[cmd.args.len() - 3].clone() } else { "" }
+        let runtime = [("Microsoft.WindowsAppSDK.Runtime.nuspec", "<version>${std.sys.Fs.read_text(archive) ?? ""}</version>"), ("tools/MSIX/win10-x64/Microsoft.WindowsAppRuntime.1.8.msix", ""), ("tools/MSIX/win10-arm64/Microsoft.WindowsAppRuntime.1.8.msix", "")]
+        if archive.ends_with("runtime.nupkg") || archive.contains("/downloads/runtime.id") {
+            for f in runtime {
+                std.sys.Fs.make_dir_all(std.path.parent("$to/${f.0}") ?? "/")?
+                std.sys.Fs.write("$to/${f.0}", std.bytes.of_str(f.1))?
+            }
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+        }
+        let files: Vec<str> = if cmd.program.ends_with("xwin") { xwin_files(.X64) } else if archive.ends_with(".msix") { ["AppxManifest.xml", "microsoft.windowsappruntime.dll", "resources.pri", "Release%211.8", "%2E%2E%2Fout"] } else if archive.contains("/downloads/foundation.id") { ["runtimes/win-x64/native/$BOOTSTRAP", "runtimes/win-arm64/native/$BOOTSTRAP"] } else if archive.contains("/downloads/webview.id") { ["runtimes/win-x64/native_uap/$WEB_PAGES", "runtimes/win-arm64/native_uap/$WEB_PAGES"] } else {
+            let name = std.path.file_name(cmd.args[cmd.args.len() - 3]) ?? ""
+            ["${name.split("2")[0]}27.0.sdk/SDKSettings.json"]
+        }
+        for f in files {
+            std.sys.Fs.make_dir_all(std.path.parent("$to/$f") ?? "/")?
+            std.sys.Fs.write("$to/$f", std.bytes.of_str("{}"))?
+        }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str { "/verx" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+fn vars(token: str) -> std.sys.EnvMap { std.sys.EnvMap.from([("VERX_SDK_DIR", "/kept"), ("VERX_DARWIN_SDK_TOKEN", token.clone()), ("PATH", "/bin")]) ?? std.sys.EnvMap.empty() }
+
+fn sum(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))) }
+
+fn message(t: Trouble) -> str { "${t.what}|${t.fix}" }
+
+test "a download goes on where it stopped" {
+    provide { std.sys.MemFs(), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let rest = http.ClientHeaders.new()
+        rest.set("Content-Range", "bytes 4-9/10")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/f" }, 206, move rest, std.bytes.of_str("456789")))
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/d/f.part", std.bytes.of_str("0123"))?
+        fetch(Remote { url: "https://x.example/f", sha256: sum("0123456789") }, "/d/f")?
+        assert std.sys.Fs.read_text("/d/f")? == "0123456789"
+        assert !std.sys.Fs.exists("/d/f.part")?
+        assert http.ClientStubCtrl.requests()[0].headers.get("range") == .Some("bytes=4-")
+        // What is there and right is not fetched again.
+        fetch(Remote { url: "https://x.example/f", sha256: sum("0123456789") }, "/d/f")?
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a server that begins again is taken at its word" {
+    provide { std.sys.MemFs(), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/f", 200, "0123456789")
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/d/f.part", std.bytes.of_str("0123"))?
+        fetch(Remote { url: "https://x.example/f", sha256: sum("0123456789") }, "/d/f")?
+        assert std.sys.Fs.read_text("/d/f")? == "0123456789"
+    }
+}
+
+test "a file that is not what it should be is deleted, and the message has no signed address" {
+    provide { std.sys.MemFs(), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/f", 200, "other")
+        let why = try { fetch(Remote { url: "https://x.example/f?sig=secret", sha256: sum("right") }, "/d/f")?; "" } catch { t => message(t) }
+        assert why.starts_with("https://x.example/f has the SHA-256 ") && !why.contains("secret")
+        assert !std.sys.Fs.exists("/d/f")? && !std.sys.Fs.exists("/d/f.part")?
+    }
+}
+
+fn release(names: [str]) -> str {
+    let assets = std.text.join(["{\"name\":\"$n\",\"id\":1,\"url\":\"https://api.github.com/a/$n\"}" for n in names], ",")
+    "{\"id\":7,\"draft\":false,\"assets\":[$assets]}"
+}
+
+test "Apple's SDKs come from a private release, once, with a token that stays out of every message" {
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("t0ken")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(this_host()) } {
+        let names: Vec<str> = ["MacOSX27.0.sdk.tar.gz", "iPhoneOS27.0.sdk.tar.gz", "iPhoneSimulator27.0.sdk.tar.gz"]
+        let sums = ""
+        for n in names { http.ClientStubCtrl.on_get("/a/$n", 200, n); sums.push("${sum(n)}  $n\n") }
+        names.push("SHA256SUMS.txt")
+        http.ClientStubCtrl.on_get("/a/SHA256SUMS.txt", 200, sums)
+        http.ClientStubCtrl.on_get(TAG, 200, release(names))
+        let from = DarwinSource { repository: "me/sdks", tag: "v1" }
+        let got = install_darwin(from)?
+        assert got.path == "/kept/darwin" && !got.already
+        assert sdk_below("/kept/darwin", .Simulator) == .Some("/kept/darwin/iPhoneSimulator27.0.sdk")
+        assert !std.sys.Fs.exists("/kept/darwin.new")?
+        for r in http.ClientStubCtrl.requests() { assert r.headers.get("authorization") == .Some("Bearer t0ken") }
+        assert install_darwin(from)?.already
+        let why = try { let _ = install_darwin(DarwinSource { repository: "me/sdks", tag: "v2" })?; "" } catch { t => message(t) }
+        assert !why.contains("t0ken") && why != ""
+        // What was there stays when a new one fails.
+        assert sdk_below("/kept/darwin", .Mac) is .Some
+    } } }
+}
+
+test "a release that GitHub does not show is explained, and so are wrong names" {
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(this_host()) } {
+        http.ClientStubCtrl.on_get(TAG, 404, "{}")
+        let ask = [("me/sdks", "v1", "GitHub answered 404"), ("me/../sdks", "v1", "\"me/../sdks\" is no repository"), ("me/sdks", "v1?x", "\"v1?x\" is no tag")]
+        for a in ask {
+            let why = try { let _ = install_darwin(DarwinSource { repository: a.0.clone(), tag: a.1.clone() })?; "" } catch { t => message(t) }
+            assert why.starts_with(a.2)
+        }
+        assert (try sum_of("abc  a.tar.gz", "b.tar.gz")) is .Err
+    } } }
+}
+
+test "nothing under a license is installed before it was accepted" {
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(this_host()) } {
+        let w = try { let _ = install_windows([.X64], false)?; "" } catch { t => message(t) }
+        assert w.contains("it was not accepted|Read https://go.microsoft.com/")
+        let a = try { let _ = install_android(false)?; "" } catch { t => message(t) }
+        assert a.contains("they were not accepted|Read https://developer.android.com/")
+        let s = try { let _ = install_winappsdk([.X64], false, .None)?; "" } catch { t => message(t) }
+        assert s.contains("it was not accepted|Read https://www.nuget.org/")
+        assert !std.sys.Fs.exists("/kept")? && http.ClientStubCtrl.request_count() == 0
+    } } }
+}
+
+test "xwin is called with words, and its folder counts only when it is whole" {
+    assert std.text.join(xwin_command("/bin/xwin", [.X64, .Arm64], "/kept/xwin-cache", "/kept/windows.new"), " ") == "/bin/xwin --accept-license --arch x86_64,aarch64 --cache-dir /kept/xwin-cache splat --output /kept/windows.new"
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")) } { provide { Pretends } { provide { Machine.Live(this_host()) } {
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.Fs.write("/bin/${Machine.host().program("xwin")}", std.bytes.of_str(""))?
+        assert install_windows([.X64], true)?.path == "/kept/windows"
+        assert install_windows([.X64], true)?.already
+        let why = try { let _ = install_windows([.X64, .Arm64], true)?; "" } catch { t => message(t) }
+        assert why.contains("there is no crt/lib/aarch64/msvcrt.lib")
+        assert lacks_windows("/kept/windows", [.X64]) is .None
+    } } }
+}
+test "a program that asks is told yes, and one that fails is not taken for done" {
+    provide { std.sys.Host } {
+        answer_yes(["/bin/sh", "-c", "read a; read b; test \"$$a$$b\" = yy"])?
+        assert (try answer_yes(["/bin/sh", "-c", "exit 3"])) is .Err
+    }
+}
+
+fn made_up(runtime: str) -> Nugets {
+    Nugets {
+        runtime: Nuget { id: "runtime.id", version: "1.8.1", sha256: sum(runtime) }
+        foundation: Nuget { id: "foundation.id", version: "1.8.2", sha256: sum("f") }
+        webview: Nuget { id: "webview.id", version: "1.0.3", sha256: sum("w") }
+    }
+}
+
+test "a package whose checksum is not the known one leaves nothing behind that is found" {
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(this_host()) } {
+        http.ClientStubCtrl.on_get("/v3-flatcontainer/runtime.id/1.8.1/runtime.id.1.8.1.nupkg", 200, "other")
+        assert (try { let _ = install_nugets(made_up("1.8.1"), [.X64], true, .None)?; "" } catch { t => message(t) }).contains("has the SHA-256")
+        assert (try find_winappsdk("1.8", .X64)) is .Err
+        // Nor is one fetched for which none is known.
+        let asked = http.ClientStubCtrl.request_count()
+        let unknown = made_up("1.8.1")
+        unknown.runtime = Nuget { id: "runtime.id", version: "", sha256: "" }
+        assert (try { let _ = install_nugets(unknown, [.X64], true, .None)?; "" } catch { t => message(t) }).contains("--package") && http.ClientStubCtrl.request_count() == asked
+    } } }
+}
+
+test "the runtime of the Windows App SDK is put together from its packages, for each processor" {
+    provide { std.sys.MemFs(), std.sys.Env.Fixed(vars("x")), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Pretends } { provide { Machine.Live(this_host()) } {
+        for f in [("runtime.id/1.8.1/runtime.id.1.8.1", "1.8.1"), ("foundation.id/1.8.2/foundation.id.1.8.2", "f"), ("webview.id/1.0.3/webview.id.1.0.3", "w")] { http.ClientStubCtrl.on_get("/v3-flatcontainer/${f.0}.nupkg", 200, f.1) }
+        let before = try { let _ = find_winappsdk("1.8", .X64)?; "" } catch { t => message(t) }
+        assert before.contains("verx sdk install winappsdk --arch x64 --accept-license")
+        assert (try { install_nugets(made_up("1.8.1"), [.X64], true, .None)?.version } catch { t => message(t) }) == "1.8.1"
+        assert find_winappsdk("1.8.99", .X64)? == "/kept/winappsdk/1.8/x64" && (try find_winappsdk("1.8", .Arm64)) is .Err
+        assert std.sys.Fs.exists("/kept/winappsdk/1.8/x64/$BOOTSTRAP")? && std.sys.Fs.exists("/kept/winappsdk/1.8/x64/$WEB_PAGES")? && !std.sys.Fs.exists("/kept/winappsdk.parts")?
+        // A name is made plain, unless it leads elsewhere then.
+        assert std.sys.Fs.exists("/kept/winappsdk/1.8/x64/Release!1.8")? && std.sys.Fs.exists("/kept/winappsdk/1.8/x64/%2E%2E%2Fout")?
+        assert install_nugets(made_up("1.8.1"), [.X64], true, .None)?.already
+        // From a file that is here, beside the one for the other processor.
+        std.sys.Fs.write("/runtime.nupkg", std.bytes.of_str("1.8.5"))?
+        assert (try { install_nugets(made_up("1.8.1"), [.Arm64], true, .Some("/runtime.nupkg"))?.version } catch { t => message(t) }) == "1.8.5"
+        assert find_winappsdk("1.8", .Arm64)? == "/kept/winappsdk/1.8/arm64" && find_winappsdk("1.8", .X64)? == "/kept/winappsdk/1.8/x64"
+        std.sys.Fs.write("/runtime.nupkg", std.bytes.of_str("2.0.1"))?
+        assert (try { let _ = install_nugets(made_up("1.8.1"), [.X64], true, .Some("/runtime.nupkg"))?; "" } catch { t => message(t) }).contains("has version 2.0.1")
+    } } }
+}

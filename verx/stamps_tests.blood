@@ -1,0 +1,15 @@
+namespace verx
+
+fn stamp_said(status: u16) -> str {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Url { url: STAMP_SERVER }, status, http.ClientHeaders.new(), b"stamp".to_vec()))
+        let said = try { std.text.from_utf8_lossy(stamp_from(b"query")?) } catch { signing.SignError { why, .. } => why }
+        let r = http.ClientStubCtrl.requests()[0].clone()
+        "${r.headers.get("content-type") ?? ""} $said"
+    }
+}
+
+test "Apple is asked for a time stamp, and why there is none is said" {
+    assert stamp_said(200) == "application/timestamp-query stamp"
+    assert stamp_said(503).contains("answered 503; try again, or give --no-timestamp")
+}

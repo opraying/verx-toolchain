@@ -1,0 +1,116 @@
+/// The machine that builds, as far as looking for tools goes. The rules only ask this service, so that a test can draw any machine.
+namespace verx_toolchain
+
+@derive(Eq, Copy, Show)
+pub enum System { MacOs, Linux, Windows }
+
+@derive(Eq, Copy, Show)
+pub struct Host { pub system: System, pub arch: Arch }
+
+fn Host.flavor(h: Host) -> std.path.PathFlavor { if h.system is .Windows { .Windows } else { .Posix } }
+
+/// A path below `base`, written as this system does. `rest` has slashes.
+pub fn Host.join(h: Host, base: str, rest: str) -> str {
+    let out = base.clone()
+    for part in rest.split("/") { out = std.path.join_in(h.flavor(), out, part) }
+    out
+}
+
+/// The name of the file of a program.
+pub fn Host.program(h: Host, name: str) -> str { if h.system is .Windows { "$name.exe" } else { name.clone() } }
+
+@derive(Eq, Copy, Show)
+pub enum There { File, Folder }
+
+pub service Machine {
+    fn host() -> Host;
+    /// A variable of the environment; an empty one is none.
+    fn variable(name: str) -> Option<str>;
+    /// What is at a path, behind any link.
+    fn at(path: str) -> Option<There>;
+    /// The names in a folder, sorted; none if there is no such folder.
+    fn names(dir: str) -> Vec<str>;
+    fn text(path: str) -> Option<str>;
+    /// What a program writes; none if it cannot be started or ends with an error.
+    fn says(argv: Vec<str>) -> Option<str>;
+}
+
+/// What this machine is.
+pub fn this_host() -> Host {
+    Host { system: if std.os.macos() { .MacOs } else if std.os.windows() { .Windows } else { .Linux }, arch: if std.os.host_cpu() is .X86_64 { .X64 } else { .Arm64 } }
+}
+
+/// The machine that this runs on. `it` is `this_host()`; a layer cannot ask the processor itself.
+pub layer Machine.Live(it: Host): Machine needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn host() -> Host { it }
+    fn variable(name: str) -> Option<str> { std.sys.Env.var_non_empty(name) }
+    fn at(path: str) -> Option<There> {
+        try {
+            match std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind { .File => .Some(.File), .Dir => .Some(.Folder), .Symlink | .Other => .None }
+        } catch { std.sys.IoError { .. } => .None }
+    }
+    fn names(dir: str) -> Vec<str> {
+        let out: Vec<str> = try { [e.name.clone() for e in std.sys.Fs.list(dir)?] } catch { std.sys.IoError { .. } => [] }
+        out.sort()
+        out
+    }
+    fn text(path: str) -> Option<str> { try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None } }
+    fn says(argv: Vec<str>) -> Option<str> {
+        let cmd = command_of(argv)
+        std.sys.timeout(mut cmd, 60_000_000_000)
+        try {
+            let out = std.sys.Process.run(cmd)?
+            .Some(if out.stdout.trim() == "" { out.stderr } else { out.stdout })
+        } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None }
+    }
+}
+
+/// A machine as a value: files are paths with a text, folders are what files are in.
+pub struct Drawn {
+    pub host: Host
+    pub variables: Vec<(str, str)> = []
+    pub files: Vec<(str, str)> = []
+    /// The words of a command, joined by spaces, and what it writes.
+    pub programs: Vec<(str, str)> = []
+}
+
+/// A machine that is only drawn, for tests and for asking what another system would need.
+pub layer Machine.Drawing(it: Drawn): Machine {
+    fn host() -> Host { it.host }
+    fn variable(name: str) -> Option<str> { value_of(it.variables, name) }
+    fn at(path: str) -> Option<There> {
+        if value_of(it.files, path) is .Some { return .Some(.File) }
+        for f in it.files { if below(f.0, path) is .Some { return .Some(.Folder) } }
+        .None
+    }
+    fn names(dir: str) -> Vec<str> {
+        let out: Vec<str> = []
+        for f in it.files {
+            if below(f.0, dir) is .Some(rest) {
+                let name = rest.split("/")[0].split("\\")[0].clone()
+                if !out.contains(name) { out.push(name) }
+            }
+        }
+        out.sort()
+        out
+    }
+    fn text(path: str) -> Option<str> { value_of(it.files, path) }
+    fn says(argv: Vec<str>) -> Option<str> { value_of(it.programs, std.text.join(argv, " ")) }
+}
+
+fn value_of(pairs: [(str, str)], name: str) -> Option<str> {
+    for p in pairs { if p.0 == name { return .Some(p.1.clone()) } }
+    .None
+}
+
+fn below(path: str, dir: str) -> Option<str> {
+    if path.len() > dir.len() + 1 && path.starts_with(dir) && (path.byte(dir.len()) == '/' || path.byte(dir.len()) == '\\') {
+        .Some(path[dir.len() + 1..path.len()].clone())
+    } else { .None }
+}
+/// A command whose answer is kept; `std.sys.argv_command` throws it away.
+fn command_of(argv: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    cmd
+}

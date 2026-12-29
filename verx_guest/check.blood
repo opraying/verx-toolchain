@@ -1,0 +1,117 @@
+/// The program that says what an app has for guests and how it answers. It runs on the machine that builds, for whatever system the app is: see `guest_check`.
+namespace verx_guest
+
+pub struct Guest {
+    pub needs: Vec<crossing.Op> = []
+    pub may: Vec<crossing.Op> = []
+    /// Why the interpreter cannot run it.
+    pub wrong: Vec<str> = []
+}
+pub struct Seen {
+    pub has: Vec<crossing.Op> = []
+    /// What it says it has, and does not answer.
+    pub silent: Vec<str> = []
+    /// One for each file that it was given.
+    pub guests: Vec<Guest> = []
+}
+
+/// Reads what it wrote. `check`: its name, for whoever has to put it right.
+pub fn read_check(check: str, said: str, ended_well: bool, files: u64) -> Seen fails { Trouble } {
+    let seen = Seen {}
+    let (looked, last, slow) = ("a guest", "", false)
+    for l in said.split("\n") {
+        let line = l.trim_end().clone()
+        if line.is_empty() { continue }
+        last = line.clone()
+        let i = place_of(line, " ") ?? line.len()
+        let (word, rest) = (line[0..i].clone(), if i < line.len() { line[i + 1..line.len()].clone() } else { "" })
+        if word == "early" { fail trouble("$check: whoever answers $looked uses a service before the question is with S.reply, so it cannot be looked at without doing something.", "Hand it to S.reply first") }
+        else if line == "loop slow" { slow = true }
+        else if word == "guest" { seen.guests.push(Guest {}) }
+        else if word == "look" { if op_of(rest) is .Some(o) { looked = o.name.clone() } }
+        else if word == "silent" { if op_of(rest) is .Some(o) { seen.silent.push(o.name.clone()) } }
+        else if word == "has" { if op_of(rest) is .Some(o) { if !is_in(o.id, seen.has.view_of()) { seen.has.push(o) } } }
+        else if !seen.guests.is_empty() {
+            let g = seen.guests.len() - 1
+            if word == "wrong" { seen.guests[g].wrong.push(rest) }
+            else if word == "needs" { if op_of(rest) is .Some(o) { seen.guests[g].needs.push(o) } }
+            else if word == "may" { if op_of(rest) is .Some(o) { seen.guests[g].may.push(o) } }
+        }
+    }
+    if !ended_well || last != "done" || seen.guests.len() != files { fail trouble("$check did not come to its end; is it guest_check.run?", said.trim()) }
+    if slow { fail trouble("the fast loop of guest_vm is not in what this C compiler makes, so guests would run slowly", "It takes clang 19 or newer") }
+    seen
+}
+fn op_of(row: str) -> Option<crossing.Op> {
+    let i = place_of(row, " ") ?? return .None
+    let id = std.num.parse_u64(row[0..i]) catch { _ => return .None }
+    .Some(crossing.Op { id, name: row[i + 1..row.len()].clone() })
+}
+
+/// The files of such a program for an app that has none of its own.
+pub struct CheckProgram { pub package: str, pub manifest: str, pub source: str }
+
+/// `host`: the package that answers for this app on every system, with `pub fn has() -> Vec<crossing.Op>` and `pub fn answer(id: u64, mut ask: crossing.Reader, beside: [u8]) -> Vec<u8>`,
+/// and for what `guest_host.Visiting` takes to the thread of the windows a `front` like it. What they need of services is what they say they do.
+pub fn check_program(k: Known, host: str) -> CheckProgram fails { Trouble } {
+    let p = k.find(host) ?? fail trouble("there is no package $host, which answers for the app", "Make it, with the functions has and answer, or name a program of your own as guest.check")
+    let text = std.text.join([s.text.clone() for s in p.sources], "\n")
+    if !text.contains("pub fn has(") { fail trouble("$host has no function has", "pub fn has() -> Vec<crossing.Op> gives the ops() of every service that the app answers") }
+    let needs = needs_of(text, "answer") ?? fail trouble("$host has no function answer", "pub fn answer(id: u64, mut ask: crossing.Reader, beside: [u8]) -> Vec<u8> hands each question to S.reply of its service")
+    let front = needs_of(text, "front")
+    if front is .Some(more) { for n in more { if !needs.contains(n) { needs.push(n.clone()) } } }
+    let layers: Vec<str> = []
+    let packages: Vec<str> = [host.clone()]
+    for n in needs {
+        if n.starts_with("std.") { continue }
+        if n == "guest_host.Visiting" {
+            if front is .None { fail trouble("$host.answer hands questions to guest_host.Visiting, and nobody answers those", "Give $host a function front, which the app also gives to Front.answer") }
+            continue
+        }
+        let whole = if n.contains(".") { n.clone() } else { "$host.$n" }
+        let of = k.owner(whole) ?? fail trouble("$host.answer needs $n, and no package has it", "Write the whole name of the service")
+        if !k.services(of.name).contains(whole) { fail trouble("$host.answer needs $whole, which cannot be on the other side of a line", "Give it @derive(crossing.Crosses), or name a program of your own as guest.check") }
+        layers.push("$whole.Far")
+        if !packages.contains(of.name) { packages.push(of.name.clone()) }
+    }
+    let package = "${host}_check"
+    let deps: Vec<str> = ["guest_check", "guest_vm"]
+    for of in packages { deps.push(of.clone()) }
+    deps.sort()
+    let rows = [dep_row(k, d) for d in deps]
+    let manifest = "/// Made by verx, and made anew each time: what $host has for guests. See `guest_check`.\nPackage {\n    name: \"$package\"\n    version: \"0.1.0\"\n    entry: \"$package.main\"\n    deps: [\n${std.text.join(rows, "")}    ]\n}\n"
+    let answer = "{ id, mut ask, beside => $host.answer(id, mut ask, beside) }"
+    let run = if front is .Some { "guest_check.run_with_front($host.has().view_of(), $answer, { id, mut ask, beside => $host.front(id, mut ask, beside) })" } else { "guest_check.run($host.has().view_of()) $answer" }
+    let inner = if layers.is_empty() { run } else { "provide { ${std.text.join(layers, ", ")} } { $run }" }
+    let source = "/// Made by verx, and made anew each time.\nnamespace $package\n\npub fn main() -> u8 {\n    provide { std.sys.Host, guest_vm.Kernel, guest_check.Nobody${if front is .Some { ", guest_check.ToFront" } else { "" }} } {\n        $inner\n    }\n}\n"
+    CheckProgram { package, manifest, source }
+}
+
+/// What a package is trusted with is that of all it leads to: Blood wants it said again by whoever uses it.
+fn dep_row(k: Known, name: str) -> str {
+    let caps: Vec<str> = if name == "guest_check" { ["Env", "Fs", "Stdio"] } else { [] }
+    let ffi = name == "guest_vm"
+    for inside in k.inside(name) {
+        let p = k.find(inside) ?? continue
+        if p.allow_ffi { ffi = true }
+        for c in p.caps { if !caps.contains(c) { caps.push(c.clone()) } }
+    }
+    caps.sort()
+    let more = if caps.is_empty() { "" } else { ", caps: [${std.text.join([".$c" for c in caps], ", ")}]" }
+    "        Dep { name: \"$name\"$more${if ffi { ", allow_ffi: true" } else { "" }} }\n"
+}
+
+/// The services that a function says it needs; none if there is no such function.
+fn needs_of(text: str, name: str) -> Option<Vec<str>> {
+    let from = place_of(text, "pub fn $name(") ?? return .None
+    let rest = text[from..text.len()].clone()
+    // The first brace after what it answers with is that of its body, or of what it needs.
+    let n = place_of(rest, " needs {") ?? return .Some([])
+    let body = place_of(rest, ") -> Vec<u8> {") ?? rest.len()
+    if body < n { return .Some([]) }
+    let end = place_of(rest[n..rest.len()], "}") ?? return .Some([])
+    let out: Vec<str> = []
+    let list = rest[n + 8..n + end].clone()
+    for w in list.split(",") { let s = w.trim().clone(); if !s.is_empty() { out.push(s) } }
+    .Some(out)
+}

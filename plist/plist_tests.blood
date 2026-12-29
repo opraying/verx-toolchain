@@ -1,0 +1,174 @@
+namespace plist
+
+fn sample() -> Value {
+    dict([
+        ("CFBundleDisplayName", .Text("Verx 工作室 🎨")),
+        ("CFBundleIdentifier", .Text("com.example.studio")),
+        ("LSRequiresIPhoneOS", .Flag(true)),
+        ("BuildNumber", .Int(42)),
+        ("Negative", .Int(-123456)),
+        ("Large", .Int(5_000_000_000)),
+        ("Least", .Int(std.i64.MIN)),
+        ("Scale", .Real(2.5)),
+        ("Weight", .Real(1000.0)),
+        ("ReleasedAt", .Date(1_797_336_000)),
+        ("Token", .Data([0xDE, 0xAD, 0xBE, 0xEF])),
+        ("UIDeviceFamily", .List([.Int(1), .Int(2)])),
+        ("Scenes", dict([("Multiple", .Flag(false)), ("None", dict([])), ("Empty", .List([]))])),
+        ("Marks", .Text("a & b < c > d \"e\"")),
+        ("Long", .Data(Vec.filled<u8>(200, 7))),
+    ])
+}
+
+fn refusal(text: str) -> str {
+    try { let _ = read(std.bytes.of_str(text))?; "" } catch { BadPlist { why } => why }
+}
+
+fn in_plist(body: str) -> str { "<plist version=\"1.0\">$body</plist>" }
+
+test "what is written is read again, in both forms" {
+    let v = sample()
+    assert read(std.bytes.of_str(write_xml(v)?))? == v
+    assert read(write_binary(v)?)? == v
+}
+
+test "the XML is laid out as plutil does it, in the order of writing" {
+    let v = dict([("b", .Text("x")), ("a", .List([.Data([1, 2, 3])])), ("c", dict([]))])
+    assert write_xml(v)? == r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>b</key>
+	<string>x</string>
+	<key>a</key>
+	<array>
+		<data>
+		AQID
+		</data>
+	</array>
+	<key>c</key>
+	<dict/>
+</dict>
+</plist>
+"#
+}
+
+test "merging goes into dictionaries, and replaces all else" {
+    let base = dict([
+        ("Security", dict([("Local", .Flag(true)), ("Any", .Flag(false))])),
+        ("Family", .List([.Int(1), .Int(2)])),
+        ("Name", .Text("old")),
+    ])
+    merge(mut base, dict([
+        ("Name", .Text("new")),
+        ("Security", dict([("Any", .Flag(true))])),
+        ("Family", .List([.Int(1)])),
+        ("Hidden", .Flag(true)),
+    ]))
+    // As text, so that the order counts too.
+    assert write_xml(base)? == write_xml(dict([
+        ("Security", dict([("Local", .Flag(true)), ("Any", .Flag(true))])),
+        ("Family", .List([.Int(1)])),
+        ("Name", .Text("new")),
+        ("Hidden", .Flag(true)),
+    ]))?
+}
+
+test "a mistake in the XML is named with its place" {
+    let twice = "<plist>\n<dict>\n<key>A</key><string>1</string>\n<key>A</key><string>2</string></dict></plist>"
+    assert refusal(twice) == "line 4, column 1: the key \"A\" is there twice; remove one"
+    assert refusal(in_plist("<dict><key>A</key></dict>")).contains("the key \"A\" has no value")
+    assert refusal(in_plist("<dict><string>A</string></dict>")).contains("expected <key>")
+    assert refusal(in_plist("<dict>stray</dict>")).contains("text between the tags")
+    assert refusal(in_plist("<array><string>x</array></string>")).contains("expected </string>, found </array>")
+    assert refusal(in_plist("<colour>red</colour>")).contains("<colour> is no value")
+    assert refusal(in_plist("<integer>99999999999999999999</integer>")).contains("no whole number of 64 bits")
+    assert refusal(in_plist("<date>2026-02-30T00:00:00Z</date>")).contains("is no date")
+    assert refusal(in_plist("<data>!</data>")).contains("not base64")
+    assert refusal(in_plist("<true/><false/>")).contains("more than one value")
+    assert refusal("<plist><dict>").contains("cut off")
+    assert refusal("<html></html>").contains("no property list")
+    assert refusal("").contains("cut off")
+}
+
+test "XML from elsewhere is read: marks, line ends, comments, UTF-16" {
+    let body = in_plist("<!-- x --><dict>\r\n<key>A</key><string>1<![CDATA[<&]]>\r\n2</string></dict>")
+    let wanted = dict([("A", .Text("1<&\n2"))])
+    assert read(std.bytes.of_str(body))? == wanted
+    let marked: Vec<u8> = [0xEF, 0xBB, 0xBF]
+    marked.append_move(std.bytes.of_str(body))
+    assert read(marked)? == wanted
+    let wide: Vec<u8> = [0xFF, 0xFE]
+    for u in std.utf16.utf8_to_utf16(body) {
+        wide.push((u & 255).to_u8())
+        wide.push((u >> 8).to_u8())
+    }
+    assert read(wide)? == wanted
+    assert read(std.bytes.of_str("<plist/>"))? == dict([])
+}
+
+test "a damaged binary list is refused wherever it is cut, and never read past its end" {
+    let whole = write_binary(sample())?
+    for n in 8..whole.len() {
+        let refused = try { let _ = read(whole.view_of()[0..n])?; false } catch { BadPlist { .. } => true }
+        assert refused
+    }
+    // Any one byte wrong may still make a list, or not. It has to end.
+    for i in 8..whole.len() {
+        let bent = whole.clone()
+        bent[i] = bent[i] ^ 0xFF
+        let _ = (try read(bent)).ok()
+    }
+}
+
+test "a list that holds itself is refused" {
+    // One array whose only item is the array.
+    let loop_: Vec<u8> = b"bplist00\xA1\x00\x08\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0A"
+    let why = try { let _ = read(loop_)?; "" } catch { BadPlist { why } => why }
+    assert why.contains("inside each other")
+}
+
+test "what a form cannot hold is refused when writing" {
+    let why = try { let _ = write_xml(.Text("a\x01"))?; "" } catch { BadPlist { why } => why }
+    assert why.contains("control character")
+    let key = try { let _ = write_xml(dict([("a\x01", .Flag(true))]))?; "" } catch { BadPlist { why } => why }
+    assert key.contains("control character")
+    let far = try { let _ = write_xml(.Date(std.i64.MAX))?; "" } catch { BadPlist { why } => why }
+    assert far.contains("years 1 to 9999")
+}
+
+const PROFILE: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Name</key><string>Dev Profile</string>
+<key>UUID</key><string>11111111-2222-3333-4444-555555555555</string>
+<key>TeamName</key><string>Example Inc.</string>
+<key>TeamIdentifier</key><array><string>ABCDE12345</string></array>
+<key>ExpirationDate</key><date>2027-06-01T00:00:00Z</date>
+<key>ProvisionedDevices</key><array><string>00008110-0011223344556677</string></array>
+<key>Entitlements</key><dict>
+<key>application-identifier</key><string>ABCDE12345.com.example.*</string>
+<key>get-task-allow</key><true/>
+</dict></dict></plist>"#
+
+fn wrapped(text: str) -> Vec<u8> {
+    let out: Vec<u8> = b"\x30\x82\x05\x00\x06\x09CMS"
+    out.append_move(std.bytes.of_str(text))
+    out.append_move(b"\x00\x00SIGNATURE")
+    out
+}
+
+test "a provisioning profile is read out of its envelope" {
+    let p = read_profile(wrapped(PROFILE))?
+    assert p.name == "Dev Profile" && p.teams == ["ABCDE12345"] && p.devices.len() == 1 && !p.is_for_store()
+    assert p.expires == 1_811_808_000 && p.entitlements.is_true("get-task-allow")
+    assert p.allows("com.example.studio") && !p.allows("com.other.app") && !p.allows("com.examples")
+    assert p.app_id_for("com.example.studio") == "ABCDE12345.com.example.studio"
+}
+
+test "a profile that lacks something says what" {
+    let text = PROFILE.replace("<key>UUID</key><string>11111111-2222-3333-4444-555555555555</string>", "")
+    let why = try { let _ = read_profile(wrapped(text))?; "" } catch { BadPlist { why } => why }
+    assert why.contains("no UUID")
+    let none = try { let _ = read_profile(b"nothing")?; "" } catch { BadPlist { why } => why }
+    assert none.contains("no provisioning profile")
+}

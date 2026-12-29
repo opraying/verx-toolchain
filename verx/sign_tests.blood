@@ -1,0 +1,74 @@
+namespace verx
+
+fn planned(app: str, given: Papers, own: Option<str> = .None) -> str needs { std.sys.Fs } {
+    try {
+        let SignPlan { options, more, notes } = move sign_plan(app, given, own, false, NOW)?
+        signing.sign_folder(app, options, move more)?
+        std.text.join(notes, "\n")
+    } catch { signing.SignError { why, .. } => "failed: $why", Failed { text, hint, .. } => "failed: $text; $hint" }
+}
+
+fn rights_in(app: str) -> str needs { std.sys.Fs } fails { Failed } { match see(app, NOW)?.rights { .Some(v) => json_of(v), .None => "" } }
+
+test "an app is signed again and keeps what it had" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.os.temp_dir("tmp", "verx-sign")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let app = tiny_app(dir, false)?
+        let inner = "Contents/PlugIns/Share.appex"
+        let other = std.bytes.of_str(SMALL_RIGHTS.replace("camera", "audio-input"))
+        signing.sign_folder(app, signing.Options { hardened: true, rights: [signing.Rights { path: "", xml: std.bytes.of_str(SMALL_RIGHTS) }, signing.Rights { path: inner.clone(), xml: other.clone() }] })?
+        assert planned(app, papers("developer_id")).is_empty()
+        let s = see(app, NOW)?
+        assert s.field("signature").starts_with("Developer ID Application") && s.field("team") == "TESTTEAM02" && s.field("signature_valid") == "true" && s.field("hardened_runtime") == "true"
+        assert rights_in(app)? == "{\"com.apple.security.device.camera\": true}"
+        // And back, with others for the app; what is in it still keeps its own.
+        put("$dir/new.xml", SMALL_RIGHTS.replace("device.camera", "network.client"))
+        assert planned(app, Papers {}, .Some("$dir/new.xml")).is_empty()
+        assert see(app, NOW)?.field("signature") == "ad hoc" && rights_in(app)? == "{\"com.apple.security.network.client\": true}"
+        let files = signing.read_folder(app)?
+        for c in signing.code_in(mut files)? { if c.path == inner { assert c.signature is .Some(x) && x.rights == other } }
+        if std.os.target() is .MacOs {
+            let _ = told_by(["codesign", "--verify", "--deep", "--strict", app.clone()])?
+            assert told_by(["codesign", "-d", "--entitlements", "-", "--xml", "$app/$inner"])?.contains("audio-input")
+        }
+        // What cannot be signed leaves the app as it was.
+        let before = see(app, NOW)?.field("cdhash")
+        assert planned(app, Papers { certificate: "a.pem" }).contains("VERX_APPLE_KEY_PEM is not") && planned(app, Papers { keychain: "Jo" }).contains("only verx pack and run")
+        put("$dir/new.xml", "<plist><array/></plist>")
+        assert planned(app, Papers {}, .Some("$dir/new.xml")).contains("have to be a <dict>")
+        assert see(app, NOW)?.field("cdhash") == before
+    }
+}
+
+test "an app for an iPhone gets the profile, and entitlements of its team" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.os.temp_dir("tmp", "verx-sign-phone")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let app = tiny_app(dir, true)?
+        assert planned(app, Papers {}).contains("no iPhone takes an app that is signed ad hoc")
+        assert planned(app, papers("apple")).contains("there is no embedded.mobileprovision in it")
+        put("$dir/a.mobileprovision", test_profile()?)
+        let given = Papers { profile: "$dir/a.mobileprovision", ..papers("apple") }
+        // The extension needs one too, and it was not touched before that was seen.
+        assert planned(app, given).contains("no PlugIns/Share.appex/embedded.mobileprovision") && !there("$app/embedded.mobileprovision")
+        put("$app/PlugIns/Share.appex/embedded.mobileprovision", test_profile()?)
+        assert planned(app, given).is_empty()
+        let s = see(app, NOW)?
+        assert s.field("team") == "9TESTTEAM1" && s.field("signature_valid") == "true" && s.field("profile") == "Test (Jo)" && s.field("profile_ends") == "2027-06-01" && s.in_der
+        assert rights_in(app)?.contains("\"application-identifier\": \"9TESTTEAM1.org.example.demo\"")
+        // Now that it has one, it needs no other.
+        assert planned(app, papers("apple")).is_empty() && see(app, 1_900_000_000)?.warnings[1].contains("ended on 2027-06-01")
+    }
+}
+
+test "what macOS would not start is said" {
+    let bound = plist.dict([("keychain-access-groups", .List([.Text("T.a")]))])
+    let notes: Vec<str> = []
+    note_mac(mut notes, bound, .None, [], true)
+    assert notes.len() == 2 && notes[0].contains("disable-library-validation") && notes[1].contains("keychain-access-groups")
+    notes.clear()
+    note_mac(mut notes, plist.dict([("com.apple.security.cs.disable-library-validation", .Flag(true))]), .None, [], true)
+    assert notes.is_empty()
+    assert sdk_warning("27.2", "15.0").is_empty() && sdk_warning("15.0", "15.0.0").is_empty() && sdk_warning("14.5", "15.0").contains("older") && sdk_warning("0.0", "15.0").contains("does not say")
+}

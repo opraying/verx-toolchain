@@ -1,0 +1,155 @@
+/// One section of the file, read key by key.
+namespace verx_config
+
+pub struct Table { priv at: str, priv keys: Vec<str>, priv values: Vec<std.json.Value> }
+
+/// A key that is read here, or was in `mx.jsonc` and is not any more: then why.
+struct Gone { key: str, why: str }
+
+fn empty(at: str) -> Table { Table { at: at.clone(), keys: [], values: [] } }
+
+fn wrong(text: str) -> Wrong { Wrong { text: text.clone() } }
+
+fn Table.of(v: std.json.Value, at: str) -> Table fails { Wrong } {
+    match v {
+        .Object { keys, values } => Table { at: at.clone(), keys: [keys[i].clone() for i in 0..keys.len()], values: [values[i].clone() for i in 0..values.len()] }
+        _ => fail wrong(if at.is_empty() { "the file has to be one object, { … }" } else { "\"$at\" has to be an object, { … }" })
+    }
+}
+
+fn Table.name(t: Table, key: str) -> str { under(t.at, key) }
+
+fn Table.find(t: Table, key: str) -> Option<std.json.Value> {
+    for i in 0..t.keys.len() { if t.keys[i] == key { return .Some(t.values[i].clone()) } }
+    .None
+}
+
+fn Table.has(t: Table, key: str) -> bool { t.keys.contains(key) }
+
+/// Refuses every key but these, and says which was meant.
+fn Table.only(t: Table, known: Vec<str>, gone: Vec<Gone> = []) fails { Wrong } {
+    for k in t.keys {
+        if known.contains(k) { continue }
+        for g in gone { if g.key == k { fail wrong("\"${t.name(k)}\" is not used: ${g.why}") } }
+        let hint = match closest(k, known) { .Some(best) => "; did you mean \"$best\"?", .None => "; there are: ${listed(known)}" }
+        fail wrong("\"${t.name(k)}\" is not known$hint")
+    }
+}
+
+fn Table.text(t: Table, key: str, or: str = "") -> str fails { Wrong } {
+    match t.find(key) {
+        .None => or.clone()
+        .Some(.Str { value }) => value.trim().clone()
+        .Some(_) => fail wrong("\"${t.name(key)}\" has to be a text in quotes")
+    }
+}
+
+/// The text, if there is one that is not empty.
+fn Table.maybe(t: Table, key: str) -> Option<str> fails { Wrong } {
+    let s = t.text(key)?
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+fn Table.yes(t: Table, key: str, or: bool) -> bool fails { Wrong } {
+    match t.find(key) {
+        .None => or
+        .Some(.Bool { value }) => value
+        .Some(_) => fail wrong("\"${t.name(key)}\" has to be true or false")
+    }
+}
+
+fn Table.whole(t: Table, key: str, or: u32) -> u32 fails { Wrong } {
+    let v = t.find(key) ?? return or
+    let n = v.as_u64() ?? fail wrong("\"${t.name(key)}\" has to be a whole number, 0 or more")
+    if n > 2147483647u64 { fail wrong("\"${t.name(key)}\" is too large: 2147483647 is the most") }
+    n.to_u32()
+}
+
+fn Table.texts(t: Table, key: str, or: Vec<str> = []) -> Vec<str> fails { Wrong } {
+    match t.find(key) {
+        .None => [s.clone() for s in or]
+        .Some(.List { items }) => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                let s = items[i].as_str() ?? fail wrong("\"${t.name(key)}[$i]\" has to be a text in quotes")
+                out.push(s.trim().clone())
+            }
+            out
+        }
+        .Some(_) => fail wrong("\"${t.name(key)}\" has to be a list of texts, [\"…\"]")
+    }
+}
+
+fn Table.table(t: Table, key: str) -> Table fails { Wrong } {
+    match t.find(key) {
+        .None => empty(t.name(key))
+        .Some(v) => Table.of(v, t.name(key))?
+    }
+}
+
+/// One of these words. In them `_` is as good as `-`, and large letters as small ones.
+fn Table.one(t: Table, key: str, words: Vec<str>, or: str) -> str fails { Wrong } { word(t.name(key), t.text(key, or)?, words)? }
+
+/// Some of these words, each once.
+fn Table.some(t: Table, key: str, words: Vec<str>, or: Vec<str>) -> Vec<str> fails { Wrong } {
+    let out: Vec<str> = []
+    for s in t.texts(key, or)? {
+        let w = word(t.name(key), s, words)?
+        if !out.contains(w) { out.push(w) }
+    }
+    if out.is_empty() { fail wrong("\"${t.name(key)}\" names none; there are: ${listed(words)}") }
+    out
+}
+
+fn listed(words: Vec<str>) -> str { std.text.join(words, ", ") }
+
+fn same(s: str) -> str { s.lower().replace("_", "-") }
+
+fn word(name: str, s: str, words: Vec<str>) -> str fails { Wrong } {
+    for w in words { if same(w) == same(s) { return w.clone() } }
+    let hint = match closest(s, words) { .Some(best) => "did you mean \"$best\"? ", .None => "" }
+    fail wrong("\"$name\" cannot be \"$s\". ${hint}There are: ${listed(words)}")
+}
+
+/// A file or folder beside the file, by a path that does not lead out of its folder.
+fn Table.path(t: Table, key: str) -> Option<str> fails { Wrong } {
+    let p = t.maybe(key)? ?? return .None
+    inside(t.name(key), p)?
+    .Some(p)
+}
+
+fn inside(name: str, p: str) fails { Wrong } {
+    let bad = p.starts_with("/") || p.starts_with("-") || p.contains("\\") || p.contains(":") || p.contains("\0")
+    if bad { fail wrong("\"$name\" is \"$p\": it has to be a path from the folder of the file, with / between its parts") }
+    for part in p.split("/") { if part == ".." { fail wrong("\"$name\" is \"$p\": it leads out of the folder of the file") } }
+}
+
+/// How many letters have to change to get from one to the other.
+fn distance(a: str, b: str) -> u64 {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    let row: Vec<u64> = [j for j in 0..(y.len() + 1)]
+    for i in 0..x.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..y.len() {
+            let up = row[j + 1]
+            let one = if x[i] == y[j] { corner } else { corner + 1 }
+            let other = (if up < row[j] { up } else { row[j] }) + 1
+            row[j + 1] = if one < other { one } else { other }
+            corner = up
+        }
+    }
+    row[y.len()]
+}
+
+/// The word that was probably meant.
+pub fn closest(s: str, words: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    let least = 4u64
+    for w in words {
+        let d = distance(same(s), same(w))
+        if d < least && d * 2 <= s.len() + 1 { least = d; best = .Some(w.clone()) }
+    }
+    best
+}

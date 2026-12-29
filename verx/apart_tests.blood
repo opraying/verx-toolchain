@@ -1,0 +1,39 @@
+namespace verx
+
+test "the members of a workspace are read past what is said between them" {
+    let text = "Workspace {\n    // \"no/*\" is none.\n    members: [\n        \"core/*\", \"fx\", // and \"not/this\"\n        \"apps/a/cmd/macos\"\n    ]\n    toolchain: \"0.0.25\"\n}\n"
+    assert members_of(text) == ["core/*", "fx", "apps/a/cmd/macos"]
+    assert is_for("core/*", "core/traces") && !is_for("core/*", "core") && !is_for("core/*", "core/a/b") && !is_for("apps/a/cmd/macos", "apps/a/cmd/linux")
+}
+
+test "a package may say its name in its first line" {
+    assert name_in("/// `name: \"no\"`\nPackage { name: \"av1dec\" }\n") == "av1dec" && name_in("Package {\n    name: \"ui\"\n    deps: [Dep { name: \"taffy\" }]\n}") == "ui" && name_in("Package {}").is_empty()
+}
+
+fn laid(dir: str, at: str, name: str, deps: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/$at")?
+    std.sys.Fs.write("$dir/$at/package.blood", std.bytes.of_str("Package {\n    name: \"$name\"\n    deps: [$deps]\n    test_deps: [Dep { name: \"trial\" }]\n}\n"))?
+}
+
+test "what an entry of a system leads to comes from the folders of that system first, and what only tests need stays away" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.os.temp_dir("tmp", "apart")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        laid(dir, "app/cmd/linux", "app_linux", "Dep { name: \"ui\" }, Dep { name: \"clipboard\", allow_ffi: true }")?
+        laid(dir, "ui/core", "ui", "Dep { name: \"http\", source: .Blood, caps: [.Net] }")?
+        laid(dir, "caps/clipboard", "clipboard", "")?
+        laid(dir, "hosts/linux/clipboard", "clipboard", "Dep { name: \"gtk\" }")?
+        laid(dir, "bindings/linux/gtk", "gtk", "")?
+        let shelves: Vec<Map<str, str>> = []
+        let groups: Vec<Vec<str>> = [["hosts/linux/*", "bindings/linux/*"], ["ui/*", "caps/*"]]
+        for patterns in groups {
+            let shelf: Map<str, str> = Map.new()
+            for m in patterns { for at in spread(dir, m) { shelf.insert(package_in("$dir/$at"), at.clone()) } }
+            shelves.push(shelf)
+        }
+        let (ours, others) = led_to(dir, ["app/cmd/linux"], shelves)?
+        let places = [k.shown.clone() for k in ours]
+        places.sort()
+        assert places == ["app/cmd/linux", "bindings/linux/gtk", "hosts/linux/clipboard", "ui/core"] && others == ["http"]
+    }
+}

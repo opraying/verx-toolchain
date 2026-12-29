@@ -1,0 +1,646 @@
+/// An app: what it is called, where each system starts it, what it may do, and what is made of it.
+///
+/// The sections and keys are those of `mx.jsonc`, so that an app of before needs few changes.
+namespace verx_config
+
+/// An app that is native code throughout, or one whose screens are in a module that the native host loads.
+@derive(Eq, Copy, Show)
+pub enum Model { Native, Guest }
+
+/// Stores do not take everything that may be given out directly.
+@derive(Eq, Copy, Show)
+pub enum Channel { Direct, Store }
+
+pub struct App {
+    pub name: str
+    /// The name of files.
+    pub slug: str
+    pub id: str
+    pub version: str
+    /// The number that grows with every version, for stores.
+    pub build: u32
+    pub description: str
+    pub publisher: str
+    pub copyright: str
+    pub icon: Option<str>
+    pub assets: Vec<str>
+    /// The folder of the pictures that the code has names for, with nothing doubled or at its end.
+    pub resources: Option<str>
+    pub channel: Channel
+    pub updates: Option<Updates>
+}
+
+/// A folder with a package for each system, from the folder of the file.
+pub struct Entry {
+    pub model: Model
+    pub default: Option<str>
+    pub macos: Option<str>
+    pub ios: Option<str>
+    pub android: Option<str>
+    pub linux: Option<str>
+    pub windows: Option<str>
+    /// For later: the browser, pages made when building, and pages made by a server.
+    pub web: Option<str>
+    pub ssg: Option<str>
+    pub worker: Option<str>
+    /// A program without a window that answers the app over the network.
+    pub server: Option<str>
+}
+
+/// What the server of an app needs around it. It has no value of a secret, only the names.
+pub struct Server {
+    /// Variables for running it here, where the environment does not have them.
+    pub env: Vec<Pair>
+    pub secrets: Vec<str>
+    pub formats: Vec<str>
+    /// The files that it reads, by the same paths from the folder that it is started in.
+    pub assets: Vec<str>
+    /// Folders of packages that nothing but the server may be made of.
+    pub private: Vec<str>
+    pub hosts: Option<Hosts>
+}
+
+/// The same server as Wasm, where another program listens. See docs/GUEST_SERVERS.md.
+pub struct Hosts {
+    /// The folder of the package with `guest_call`.
+    pub guest: str
+    /// For each host the file in TypeScript that begins there, which finds the Wasm beside it as `app.wasm`.
+    pub node: Option<str>
+    pub bun: Option<str>
+    pub cloudflare: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct Module { pub file: str, pub package: str }
+
+@derive(Eq, Show)
+pub struct Updates { pub key: str, pub url: str }
+
+pub struct Guest {
+    pub modules: Vec<Module>
+    /// The program that compares what the host has with what the modules use.
+    pub check: Option<str>
+    /// The services that the app has for its modules, as `database.Database`: on any thread, and only on the thread of the windows. See
+    /// `verx_guest.served_by`.
+    pub services: Vec<str> = []
+    pub window: Vec<str> = []
+    /// Operations that a module cannot do without though it asks whether they are there.
+    pub needs: Vec<str>
+    /// The folder with what earlier versions had, for modules that are to run in those too.
+    pub releases: Option<str>
+    pub updates: Option<Updates>
+}
+
+pub struct Capabilities { pub allow: Vec<str>, pub reasons: Vec<Pair> }
+
+pub struct Macos {
+    pub min_os: str
+    pub category: str
+    pub formats: Vec<str>
+    pub hardened_runtime: bool
+    pub notarize: bool
+    pub entitlements: std.json.Value
+    pub info_plist: std.json.Value
+    pub info_plist_merge: Option<str>
+}
+
+pub struct Ios {
+    pub min_os: str
+    pub formats: Vec<str>
+    pub devices: Vec<str>
+    pub orientations: Vec<str>
+    pub multiple_scenes: bool
+    pub entitlements: std.json.Value
+    pub info_plist: std.json.Value
+    pub info_plist_merge: Option<str>
+    pub mobileprovision: Option<str>
+}
+
+/// A second program in the package of the app, which the system starts by itself: `share` is in the sheet for sharing.
+pub struct Extension {
+    /// Its key in the file. The id is that of the app with this behind it, as Apple wants it.
+    pub key: str
+    pub kind: str
+    /// What people see; that of the app if empty.
+    pub name: str
+    /// The class that the program makes for the system before it calls `foundation.run_extension`.
+    pub class: str
+    /// What it takes: `text`, `url`, `image`, `movie`, `file`.
+    pub accepts: Vec<str>
+    pub macos: Option<str>
+    pub ios: Option<str>
+    pub entitlements: std.json.Value
+    pub info_plist: std.json.Value
+    pub mobileprovision: Option<str>
+}
+
+pub struct Apple {
+    pub team_id: str
+    pub signing: str
+    pub assets_car: Option<str>
+    pub privacy: std.json.Value
+    /// Folders that the app and its extensions share, `group.…`.
+    pub groups: Vec<str>
+    pub extensions: Vec<Extension>
+    pub macos: Macos
+    pub ios: Ios
+}
+
+pub struct Android { pub id: str, pub min_sdk: u32, pub target_sdk: u32, pub abis: Vec<str>, pub formats: Vec<str> }
+
+pub struct Linux {
+    pub min_glibc: str
+    pub formats: Vec<str>
+    pub categories: Vec<str>
+    pub maintainer: str
+    pub startup_wm_class: str
+    pub depends: Vec<str>
+}
+
+pub struct Windows {
+    pub ui_backend: str
+    pub arch: str
+    pub min_os: str
+    pub dpi_awareness: str
+    pub utf8_codepage: bool
+    pub formats: Vec<str>
+    pub subsystem: str
+    pub winappsdk: str
+    pub winappsdk_mode: str
+    pub winappsdk_profile: str
+}
+
+pub struct Variant { pub name: str, pub id_suffix: str, pub name_suffix: str, pub version_suffix: str, pub channel: Option<Channel> }
+
+pub struct Config {
+    pub app: App
+    pub entry: Entry
+    pub capabilities: Capabilities
+    pub guest: Option<Guest>
+    pub apple: Apple
+    pub android: Android
+    pub linux: Linux
+    pub windows: Windows
+    pub server: Server
+    pub variants: Vec<Variant>
+}
+
+/// The oldest systems that our bindings run on.
+const MACOS: str = "15.0"
+const IOS: str = "18.0"
+const ANDROID: u32 = 28
+
+const NO_JS: str = "there are no targets for JavaScript any more; the part of the app that can be replaced is a guest, see \"guest\""
+
+/// Reads the text of `verx.jsonc`.
+pub fn read(text: str) -> Config fails { Wrong } {
+    let t = Table.of(parse(text)?, "")?
+    t.only(["$$schema", "schema_version", "app", "entry", "capabilities", "guest", "apple", "android", "linux", "windows", "server", "variant"], [Gone { key: "js", why: NO_JS }, Gone { key: "web", why: "there is no target for the web yet" }])?
+    if !t.has("schema_version") { fail wrong("\"schema_version\" is missing; it is 1") }
+    let schema = t.whole("schema_version", 1)?
+    if schema != 1 { fail wrong("\"schema_version\" is $schema, but this verx only knows 1") }
+    if !t.has("app") { fail wrong("\"app\" is missing") }
+    let app = app_of(t.table("app")?)?
+    let entry = entry_of(t.table("entry")?)?
+    let guest = if t.has("guest") { Option<Guest>.Some(guest_of(t.table("guest")?)?) } else { Option<Guest>.None }
+    if entry.model == .Guest && guest is .None { fail wrong("\"entry.model\" is \"guest\", but there is no \"guest\" that says which modules the app has") }
+    let android = android_of(t.table("android")?, app.id)?
+    let server = server_of(t.table("server")?)?
+    if t.has("server") && entry.server is .None && server.hosts is .None { fail wrong("there is a \"server\", but neither \"entry.server\" nor \"server.hosts\" says which folder starts it") }
+    Config {
+        capabilities: capabilities_of(t.table("capabilities")?)?
+        apple: apple_of(t.table("apple")?)?
+        linux: linux_of(t.table("linux")?, app.id)?
+        windows: windows_of(t.table("windows")?)?
+        variants: variants_of(t.table("variant")?)?
+        app, entry, guest, android, server
+    }
+}
+
+/// Whether it can be the name of a file on every system: Windows takes none of / \ : * ? " < > |.
+fn is_file_name(s: str) -> bool {
+    if s.is_empty() || s.starts_with(".") || s.ends_with(".") || s.ends_with(" ") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 || b == 47u8 || b == 92u8 || b == 58u8 || b == 42u8 || b == 63u8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 124u8 { return false }
+    }
+    true
+}
+
+fn is_letter(b: u8) -> bool { (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) }
+
+fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// Like org.example.notes.
+fn is_id(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() < 2 || !is_letter(if s.is_empty() { 0u8 } else { s.byte(0) }) { return false }
+    for p in parts {
+        if p.is_empty() || p.starts_with("-") { return false }
+        for i in 0..p.len() { let b = p.byte(i); if !(is_letter(b) || is_digit(b) || b == 45u8 || b == 95u8) { return false } }
+    }
+    true
+}
+
+/// Android takes no `-`, and every part begins with a letter.
+pub fn is_android_id(s: str) -> bool {
+    if !is_id(s) || s.contains("-") { return false }
+    for p in s.split(".") { if !is_letter(p.byte(0)) { return false } }
+    true
+}
+
+fn slug_of(name: str) -> str {
+    let out: str = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if is_letter(b) || is_digit(b) { out.push_byte((if b <= 90u8 && b >= 65u8 { b + 32u8 } else { b }) & 127u8) } else if b == 32u8 || b == 45u8 || b == 95u8 {
+            if !out.is_empty() && !out.ends_with("-") { out.push_byte(45u8) }
+        }
+    }
+    if out.ends_with("-") { out[0..out.len() - 1].clone() } else { out }
+}
+
+fn channel_of(s: str) -> Channel { if s == "store" { .Store } else { .Direct } }
+
+fn app_of(t: Table) -> App fails { Wrong } {
+    t.only(["name", "slug", "id", "version", "build_number", "description", "publisher", "copyright", "icon", "assets", "resources", "channel", "updates"])?
+    for key in ["name", "id"] { if t.text(key)?.is_empty() { fail wrong("\"app.$key\" is missing") } }
+    let name = t.text("name")?
+    if !is_file_name(name) { fail wrong("\"app.name\" is \"$name\", which cannot be the name of a file") }
+    let id = t.text("id")?
+    if !is_id(id) { fail wrong("\"app.id\" is \"$id\"; it has to be like org.example.notes") }
+    let slug = t.maybe("slug")? ?? slug_of(name)
+    if slug.is_empty() { fail wrong("\"app.slug\" is missing: no name for files can be made of \"$name\"") }
+    if slug_of(slug) != slug { fail wrong("\"app.slug\" is \"$slug\"; it has small letters, digits and - only") }
+    let version = t.text("version", "0.1.0")?
+    if updates.Version.of(version) is .None { fail wrong("\"app.version\" is \"$version\"; it has to be like 1.4.0 or 1.4.0-beta.2") }
+    let build = t.whole("build_number", 1)?
+    if build == 0 { fail wrong("\"app.build_number\" has to be 1 or more") }
+    let assets = t.texts("assets")?
+    for a in assets { inside("app.assets", a)? }
+    let resources = resources_of(t, assets)?
+    App {
+        name, slug, id, version, build, assets, resources
+        description: t.text("description")?
+        publisher: t.text("publisher")?
+        copyright: t.text("copyright")?
+        icon: t.path("icon")?
+        channel: channel_of(t.one("channel", ["direct", "store"], "direct")?)
+        updates: updates_of(t, "app")?
+    }
+}
+
+/// A path without `.` in it and without a / too many.
+fn straight(p: str) -> str { std.text.join([part.clone() for part in p.split("/") if !part.is_empty() && part != "."], "/") }
+
+fn resources_of(t: Table, assets: Vec<str>) -> Option<str> fails { Wrong } {
+    let said = t.path("resources")? ?? return .None
+    let at = straight(said)
+    if at.is_empty() { fail wrong("\"app.resources\" is \"$said\", the folder of the app itself: it has to be one inside, such as assets") }
+    for part in at.split("/") { if !is_file_name(part) { fail wrong("\"app.resources\" is \"$said\"; \"$part\" cannot be the name of a folder on every system, or is hidden") } }
+    for a in assets {
+        let other = straight(a)
+        if other.is_empty() || other == at || other.starts_with("$at/") || at.starts_with("$other/") { fail wrong("\"app.resources\" is \"$said\", and \"app.assets\" has \"$a\": what is in the one folder cannot be copied as it is too. Keep them apart") }
+    }
+    .Some(at)
+}
+
+fn updates_of(t: Table, of: str) -> Option<Updates> fails { Wrong } {
+    if !t.has("updates") { return .None }
+    let u = t.table("updates")?
+    u.only(["key", "url"])?
+    let url = u.text("url")?
+    let key = u.text("key")?
+    if !url.starts_with("https://") { fail wrong("\"$of.updates.url\" has to begin with https://") }
+    if key.is_empty() { fail wrong("\"$of.updates.key\" is missing: an update that nobody signed is never loaded") }
+    .Some(Updates { key, url })
+}
+
+fn entry_of(t: Table) -> Entry fails { Wrong } {
+    let gone: Vec<Gone> = [
+        Gone { key: "js", why: NO_JS }, Gone { key: "node", why: NO_JS }, Gone { key: "bun", why: NO_JS }, Gone { key: "hermes", why: NO_JS }, Gone { key: "tsn", why: NO_JS }
+        Gone { key: "workerd", why: "it is called \"worker\"" }
+        Gone { key: "guest", why: "the modules are in \"guest.modules\"" }
+        Gone { key: "shell_prebuilt", why: "the host is built with the app" }
+        Gone { key: "shell_package", why: "the host is built with the app" }
+    ]
+    t.only(["model", "default", "macos", "ios", "android", "linux", "windows", "web", "ssg", "worker", "server"], gone)?
+    Entry {
+        model: if t.one("model", ["native", "guest"], "native")? == "guest" { .Guest } else { .Native }
+        default: t.path("default")?
+        macos: t.path("macos")?
+        ios: t.path("ios")?
+        android: t.path("android")?
+        linux: t.path("linux")?
+        windows: t.path("windows")?
+        web: t.path("web")?
+        ssg: t.path("ssg")?
+        worker: t.path("worker")?
+        server: t.path("server")?
+    }
+}
+
+/// The name of a variable of the environment, as every shell takes it.
+fn is_variable(s: str) -> bool {
+    if s.is_empty() || is_digit(s.byte(0)) { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !(is_letter(b) || is_digit(b) || b == 95u8) { return false } }
+    true
+}
+
+/// Whoever writes a value for a secret here has given it away, so what is wrong is said without it.
+fn server_of(t: Table) -> Server fails { Wrong } {
+    t.only(["env", "secrets", "formats", "assets", "private", "hosts"])?
+    if t.find("secrets") is .Some(.Object { .. }) { fail wrong("\"server.secrets\" is a list of names, [\"NOTES_KEY\"]: a value does not belong in this file, only in the environment") }
+    let secrets = t.texts("secrets")?
+    for s in secrets { if !is_variable(s) { fail wrong("\"server.secrets\" has an entry that is no name of a variable: it has only names, like NOTES_KEY, with letters, digits and _; a value belongs in the environment") } }
+    let e = t.table("env")?
+    let env: Vec<Pair> = []
+    for key in e.keys {
+        if !is_variable(key) { fail wrong("\"server.env\" names \"$key\"; the name of a variable has letters, digits and _ only") }
+        if secrets.contains(key) { fail wrong("\"server.env.$key\" is one of \"server.secrets\": a value of it does not belong in this file") }
+        env.push(Pair { key: key.clone(), value: e.raw(key)? })
+    }
+    let (assets, private) = (t.texts("assets")?, t.texts("private")?)
+    for a in assets { inside("server.assets", a)? }
+    for p in private { inside("server.private", p)? }
+    Server { env, secrets, assets, private, hosts: hosts_of(t)?, formats: t.some("formats", ["program", "tar.gz"], ["tar.gz"])? }
+}
+
+fn hosts_of(t: Table) -> Option<Hosts> fails { Wrong } {
+    if !t.has("hosts") { return .None }
+    let h = t.table("hosts")?
+    h.only(["guest", "node", "bun", "cloudflare"], [Gone { key: "worker", why: "it is called \"cloudflare\"" }, Gone { key: "workerd", why: "it is called \"cloudflare\"" }])?
+    let guest = h.path("guest")? ?? fail wrong("\"server.hosts.guest\" is missing: the folder of the package that is the server as Wasm")
+    let out = Hosts { guest, node: h.path("node")?, bun: h.path("bun")?, cloudflare: h.path("cloudflare")? }
+    if out.node is .None && out.bun is .None && out.cloudflare is .None { fail wrong("\"server.hosts\" names no host: it knows \"node\", \"bun\" and \"cloudflare\", each with a file in TypeScript") }
+    .Some(out)
+}
+
+/// The name of a package of Blood.
+fn is_package(s: str) -> bool {
+    if s.is_empty() || !is_letter(s.byte(0)) { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !(is_letter(b) || is_digit(b) || b == 95u8) { return false } }
+    true
+}
+
+/// Services by their package and name, each once, and none of `others`.
+fn services_of(t: Table, key: str, others: [str]) -> Vec<str> fails { Wrong } {
+    let out = t.texts(key)?
+    for i in 0..out.len() {
+        let parts = out[i].split(".")
+        let good = parts.len() == 2 && is_package(parts[0]) && is_package(parts[1]) && parts[1].byte(0) >= 65u8 && parts[1].byte(0) <= 90u8
+        if !good { fail wrong("\"${t.name(key)}\" names \"${out[i]}\": a service is written with its package, such as \"database.Database\"") }
+        if out[i] == "guest_ui.Pages" { fail wrong("\"${t.name(key)}\" names \"guest_ui.Pages\", which every app has for its modules") }
+        if out[0..i].any({ s => s == out[i] }) { fail wrong("\"${t.name(key)}\" names \"${out[i]}\" twice") }
+        if others.any({ s => s == out[i] }) { fail wrong("\"${out[i]}\" is in \"guest.services\" and in \"guest.window\": it is for any thread, or only for that of the windows") }
+    }
+    out
+}
+
+fn guest_of(t: Table) -> Guest fails { Wrong } {
+    t.only(["modules", "services", "window", "check", "needs", "releases", "updates"])?
+    let modules: Vec<Module> = []
+    let m = t.table("modules")?
+    for file in m.keys {
+        let package = m.text(file)?
+        if !file.ends_with(".wasm") || !is_file_name(file) || file.starts_with("-") || !is_package(package) { fail wrong("\"guest.modules\" is like { \"notes.wasm\": \"notes_guest\" }, a file and its package, not \"$file\": \"$package\"") }
+        modules.push(Module { file: file.clone(), package })
+    }
+    if modules.is_empty() { fail wrong("\"guest.modules\" is missing; it is like { \"notes.wasm\": \"notes_guest\" }") }
+    let (services, window) = (services_of(t, "services", [])?, services_of(t, "window", t.texts("services")?)?)
+    Guest { modules, services, window, check: t.maybe("check")?, needs: t.texts("needs")?, releases: t.path("releases")?, updates: updates_of(t, "guest")? }
+}
+
+fn capabilities_of(t: Table) -> Capabilities fails { Wrong } {
+    t.only(["allow", "reasons"])?
+    let known = needs()
+    let allow = t.some_or_none("allow", known)?
+    let r = t.table("reasons")?
+    r.only(known)?
+    let reasons: Vec<Pair> = []
+    for key in r.keys { reasons.push(Pair { key: key.clone(), value: r.text(key)? }) }
+    Capabilities { allow, reasons }
+}
+
+fn Table.some_or_none(t: Table, key: str, words: Vec<str>) -> Vec<str> fails { Wrong } {
+    if t.texts(key)?.is_empty() { [] } else { t.some(key, words, [])? }
+}
+
+/// "15.0" as numbers. Two versions of a system are compared part by part.
+fn parts(s: str) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    for p in s.split(".") {
+        if p.is_empty() || p.len() > 6 { return .None }
+        let n = 0u32
+        for i in 0..p.len() { let b = p.byte(i); if !is_digit(b) { return .None }; n = n * 10 + (b - 48u8).to_u32() }
+        out.push(n)
+    }
+    .Some(out)
+}
+
+fn is_older(a: Vec<u32>, b: Vec<u32>) -> bool {
+    for i in 0..(if a.len() > b.len() { a.len() } else { b.len() }) {
+        let x = if i < a.len() { a[i] } else { 0u32 }
+        let y = if i < b.len() { b[i] } else { 0u32 }
+        if x != y { return x < y }
+    }
+    false
+}
+
+/// The oldest version of a system that the app runs on.
+fn Table.system(t: Table, key: str, least: str) -> str fails { Wrong } {
+    let s = t.text(key, least)?
+    let p = parts(s) ?? fail wrong("\"${t.name(key)}\" is \"$s\"; it has to be like $least")
+    if is_older(p, parts(least) ?? []) { fail wrong("\"${t.name(key)}\" is \"$s\", but nothing older than $least can run the app") }
+    s
+}
+
+/// Keys that go into a file of Apple as they are.
+fn Table.any(t: Table, key: str) -> std.json.Value fails { Wrong } {
+    let v = t.find(key) ?? std.json.object().finish()
+    if !v.is_object() { fail wrong("\"${t.name(key)}\" has to be an object, { … }") }
+    no_nulls(v, t.name(key))?
+    v
+}
+
+fn no_nulls(v: std.json.Value, at: str) fails { Wrong } {
+    match v {
+        .Null => fail wrong("\"$at\" is null, and Apple's files have no such value")
+        .Object { keys, values } => { for i in 0..keys.len() { no_nulls(values[i], under(at, keys[i]))? } }
+        .List { items } => { for i in 0..items.len() { no_nulls(items[i], "$at[$i]")? } }
+        .Bool { .. } | .Number { .. } | .Str { .. } => {}
+    }
+}
+
+fn apple_of(t: Table) -> Apple fails { Wrong } {
+    t.only(["team_id", "signing", "prebuilt_assets_car", "privacy", "groups", "extensions", "macos", "ios"])?
+    let m = t.table("macos")?
+    m.only(["min_os", "category", "formats", "hardened_runtime", "notarize", "entitlements", "info_plist", "info_plist_merge"])?
+    let i = t.table("ios")?
+    i.only(["min_os", "formats", "devices", "orientations", "multiple_scenes", "entitlements", "info_plist", "info_plist_merge", "mobileprovision"], [Gone { key: "scene_delegate", why: "the app says so itself" }])?
+    Apple {
+        team_id: t.text("team_id")?
+        signing: t.text("signing", "adhoc")?
+        assets_car: t.path("prebuilt_assets_car")?
+        privacy: t.any("privacy")?
+        groups: groups_of(t)?
+        extensions: extensions_of(t.table("extensions")?)?
+        macos: Macos {
+            min_os: m.system("min_os", MACOS)?
+            category: m.text("category")?
+            formats: m.some("formats", ["app", "dmg", "pkg"], ["app"])?
+            hardened_runtime: m.yes("hardened_runtime", true)?
+            notarize: m.yes("notarize", false)?
+            entitlements: m.any("entitlements")?
+            info_plist: m.any("info_plist")?
+            info_plist_merge: m.path("info_plist_merge")?
+        }
+        ios: Ios {
+            min_os: i.system("min_os", IOS)?
+            formats: i.some("formats", ["app", "ipa"], ["app"])?
+            devices: i.some("devices", ["iphone", "ipad"], ["iphone", "ipad"])?
+            orientations: i.some("orientations", ["portrait", "portrait-upside-down", "landscape-left", "landscape-right"], ["portrait"])?
+            multiple_scenes: i.yes("multiple_scenes", false)?
+            entitlements: i.any("entitlements")?
+            info_plist: i.any("info_plist")?
+            info_plist_merge: i.path("info_plist_merge")?
+            mobileprovision: i.path("mobileprovision")?
+        }
+    }
+}
+
+fn groups_of(t: Table) -> Vec<str> fails { Wrong } {
+    let all = t.texts("groups")?
+    for g in all { if !g.starts_with("group.") || !is_id(g) { fail wrong("\"${t.name("groups")}\" names \"$g\"; it has to be like group.org.example.notes") } }
+    all
+}
+
+/// What a sheet for sharing can hand on.
+const SHARED: [str; 5] = ["text", "url", "image", "movie", "file"]
+
+fn extensions_of(t: Table) -> Vec<Extension> fails { Wrong } {
+    let out: Vec<Extension> = []
+    for key in t.keys {
+        // A part of an id: no - at either end, and Apple takes no _.
+        if slug_of(key) != key || !is_letter(key.byte(0)) { fail wrong("\"${t.name(key)}\": the name begins with a letter, and has small letters, digits and - only") }
+        let e = t.table(key)?
+        e.only(["kind", "name", "class", "accepts", "macos", "ios", "entitlements", "info_plist", "mobileprovision"])?
+        let (macos, ios) = (e.path("macos")?, e.path("ios")?)
+        if macos is .None && ios is .None { fail wrong("\"${t.name(key)}\" says for no system which folder starts it: \"ios\": \"cmd/$key\"") }
+        let name = e.text("name")?
+        let class = e.text("class", "BloodExtension")?
+        if !is_package(class) { fail wrong("\"${e.name("class")}\" is \"$class\", which cannot be the name of a class") }
+        if !e.has("accepts") { fail wrong("\"${e.name("accepts")}\" is missing: what is handed to it; there are: ${listed([s.clone() for s in SHARED])}") }
+        out.push(Extension {
+            key: key.clone(), kind: e.one("kind", ["share"], "share")?, name, class, macos, ios
+            accepts: e.some("accepts", [s.clone() for s in SHARED], [])?
+            entitlements: e.any("entitlements")?
+            info_plist: e.any("info_plist")?
+            mobileprovision: e.path("mobileprovision")?
+        })
+    }
+    out
+}
+
+fn android_of(t: Table, app: str) -> Android fails { Wrong } {
+    t.only(["application_id", "min_sdk", "target_sdk", "abis", "formats"], [
+        Gone { key: "page_size_16kb", why: "it is always so" }
+        Gone { key: "androidx_lockfile", why: "the versions are in the workspace" }
+        Gone { key: "jni_stubs", why: "the bindings bring their own" }
+    ])?
+    let own = t.maybe("application_id")?
+    // One made of the app's id may be wrong too; that only matters when something is packed for Android.
+    if own is .Some(id) && !is_android_id(id) { fail wrong("\"android.application_id\" is \"$id\"; every part has to begin with a letter, and has letters, digits and _ only") }
+    let id = if move own is .Some(id) { id } else { app.replace("-", "_") }
+    let min_sdk = t.whole("min_sdk", ANDROID)?
+    if min_sdk < ANDROID { fail wrong("\"android.min_sdk\" is $min_sdk, but nothing older than $ANDROID can run the app") }
+    let target_sdk = t.whole("target_sdk", 35)?
+    if target_sdk < min_sdk { fail wrong("\"android.target_sdk\" is $target_sdk, less than \"min_sdk\", $min_sdk") }
+    Android { id, min_sdk, target_sdk, abis: t.some("abis", ["arm64-v8a", "x86_64"], ["arm64-v8a"])?, formats: t.some("formats", ["apk", "aab"], ["apk"])? }
+}
+
+fn linux_of(t: Table, app: str) -> Linux fails { Wrong } {
+    t.only(["min_glibc", "formats", "categories", "maintainer", "startup_wm_class", "depends"])?
+    Linux {
+        min_glibc: t.system("min_glibc", "2.28")?
+        formats: t.some("formats", ["tar.gz", "deb", "rpm", "appimage"], ["tar.gz", "deb"])?
+        categories: t.texts("categories", ["Utility"])?
+        maintainer: t.text("maintainer")?
+        startup_wm_class: t.maybe("startup_wm_class")? ?? app.clone()
+        depends: t.texts("depends")?
+    }
+}
+
+fn windows_of(t: Table) -> Windows fails { Wrong } {
+    t.only(["ui_backend", "arch", "min_os", "dpi_awareness", "utf8_codepage", "formats", "subsystem", "winappsdk", "winappsdk_mode", "winappsdk_profile"])?
+    let ui_backend = t.one("ui_backend", ["win32", "winui3", "none"], "win32")?
+    let subsystem = t.one("subsystem", ["windows", "console"], if ui_backend == "none" { "console" } else { "windows" })?
+    if ui_backend == "winui3" && subsystem != "windows" { fail wrong("\"windows.subsystem\" has to be \"windows\" with \"winui3\"") }
+    let arch = t.one("arch", ["x86_64", "x64", "arm64", "aarch64"], "x86_64")?
+    let winappsdk = t.text("winappsdk", if ui_backend == "winui3" { "1.8" } else { "" })?
+    Windows {
+        ui_backend, subsystem, winappsdk
+        arch: if arch == "arm64" || arch == "aarch64" { "arm64" } else { "x64" }
+        min_os: t.system("min_os", "10.0.19041")?
+        dpi_awareness: t.one("dpi_awareness", ["per-monitor-v2", "per-monitor", "system", "unaware"], "per-monitor-v2")?
+        utf8_codepage: t.yes("utf8_codepage", true)?
+        formats: t.some("formats", ["exe", "zip", "msix"], ["exe", "zip"])?
+        winappsdk_mode: t.one("winappsdk_mode", ["self-contained", "framework", "framework-bootstrap", "framework-unpackaged"], "self-contained")?
+        winappsdk_profile: t.one("winappsdk_profile", ["ui", "full"], "ui")?
+    }
+}
+
+fn variants_of(t: Table) -> Vec<Variant> fails { Wrong } {
+    let out: Vec<Variant> = []
+    for name in t.keys {
+        if slug_of(name) != name { fail wrong("\"variant.$name\": the name has small letters, digits and - only") }
+        let v = t.table(name)?
+        v.only(["id_suffix", "name_suffix", "version_suffix", "channel"])?
+        out.push(Variant {
+            name: name.clone()
+            id_suffix: v.text("id_suffix")?
+            name_suffix: v.raw("name_suffix")?
+            version_suffix: v.text("version_suffix")?
+            channel: if v.has("channel") { Option<Channel>.Some(channel_of(v.one("channel", ["direct", "store"], "direct")?)) } else { Option<Channel>.None }
+        })
+    }
+    out
+}
+
+/// A text with the spaces it begins with: " Beta" goes after a name.
+fn Table.raw(t: Table, key: str) -> str fails { Wrong } {
+    let _ = t.text(key)?
+    match t.find(key) { .Some(.Str { value }) => value.clone(), _ => "" }
+}
+
+/// The app as this variant of it.
+pub fn Config.variant(move c: Config, name: str) -> Config fails { Wrong } {
+    for v in c.variants {
+        if v.name != name { continue }
+        let id = "${c.app.id}${v.id_suffix}"
+        let title = "${c.app.name}${v.name_suffix}"
+        let version = "${c.app.version}${v.version_suffix}"
+        if !is_id(id) { fail wrong("the id of the variant \"$name\" would be \"$id\"") }
+        if !is_file_name(title) { fail wrong("the name of the variant \"$name\" would be \"$title\"") }
+        if updates.Version.of(version) is .None { fail wrong("the version of the variant \"$name\" would be \"$version\"") }
+        if c.linux.startup_wm_class == c.app.id { c.linux.startup_wm_class = id.clone() }
+        c.android.id = "${c.android.id}${v.id_suffix.replace("-", "_")}"
+        c.app.id = id
+        c.app.name = title
+        c.app.version = version
+        if v.channel is .Some(ch) { c.app.channel = ch }
+        return c
+    }
+    let there: Vec<str> = [v.name.clone() for v in c.variants]
+    fail wrong(if there.is_empty() { "there is no variant \"$name\", nor any other" } else { "there is no variant \"$name\"; there are: ${listed(there)}" })
+}
+
+/// A file for a new app. `guest` is for one whose screens are in a module. It starts on `systems`, each from its folder in cmd/.
+pub fn fresh(name: str, slug: str, id: str, guest: bool, systems: Vec<str> = ["macos", "ios", "android", "linux", "windows"]) -> str {
+    let starts: Vec<str> = [",\n    \"$s\": \"cmd/$s\"" for s in systems]
+    let package = slug.replace("-", "_")
+    let quoted = std.json.encode(name)
+    let model = if guest { "guest" } else { "native" }
+    let modules = if guest { "\n  \"guest\": { \"modules\": { \"$slug.wasm\": \"${package}_guest\" } }," } else { "" }
+    "{\n  \"schema_version\": 1,\n  \"app\": { \"name\": $quoted, \"slug\": \"$slug\", \"id\": \"$id\", \"version\": \"0.1.0\", \"build_number\": 1 },\n  \"entry\": {\n    \"model\": \"$model\"${std.text.join(starts, "")}\n  },$modules\n  \"capabilities\": { \"allow\": [\"network.client\"] }\n}\n"
+}

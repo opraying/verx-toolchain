@@ -1,0 +1,58 @@
+namespace verx
+
+fn hint_of(file: Option<str>, env: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } { try { if seed_of(file, env)? is .Some(k) { "key ${k[0]}" } else { "none" } } catch { Failed { text, hint, .. } => "$text; $hint" } }
+
+/// The files in memory have no owner.
+layer Modes: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { let s = std.sys.Fs.stat(path)?; s.mode = if path.ends_with("open") { 0o644 } else { 0o600 }; s }
+    ..
+}
+
+/// The real disk, but this checkout is no repository.
+layer Outside: std.sys.Fs needs { std.sys.Fs } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } { if path.ends_with("/.git") { false } else { std.sys.Fs.exists(path)? } }
+    ..
+}
+fn makes(folder: str, file: str, old: Option<str>) -> str needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let o = KeyArgs { place: place(folder), common: Common { json: false, no_color: true }, file: "$folder/$file", key_file: match old { .Some(n) => .Some("$folder/$n"), .None => .None }, key_env: .None }
+    try { let _ = new_key(Manner { json: true, colored: false }, o)?; "" } catch { Failed { text, .. } => text.clone() }
+}
+
+test "a new key is a file of its own, and the public ones say who announced it" {
+    let folder = "tmp/verx_keys"
+    provide { std.sys.Host, std.os.Libc } {
+        let _ = try std.sys.Fs.remove_tree(folder)
+        std.sys.Fs.make_dir_all(folder)?
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        put("$folder/verx.jsonc", APP)
+        // As it is, this lies in a repository.
+        assert makes(folder, "one", .None).contains("would lie in a repository")
+        provide { Outside } {
+            assert makes(folder, "one", .None) == ""
+            assert std.sys.Fs.read("$folder/one")?.len() == 32 && (std.os.windows() || (std.sys.Fs.stat("$folder/one")?.mode & 0o777) == 0o600)
+            assert makes(folder, "one", .Some("one")).contains("is there already")
+            // Without the old one, nothing is made.
+            assert makes(folder, "two", .None).contains("has a key already") && !std.sys.Fs.exists("$folder/two")?
+            assert makes(folder, "two", .Some("one")) == "" && makes(folder, "three", .Some("one")).contains("not the newest key")
+            let keys = updates.keys_of(std.sys.Fs.read_text("$folder/updates.keys")?) ?? []
+            let two = seed_of(.Some("$folder/two"), .None)? ?? [0u8; 32]
+            assert keys.len() == 2 && updates.reached("org.example.demo", keys[0].key, keys).len() == 2 && keys[1].key == updates.first_key(two).key
+        }
+    }
+}
+
+test "the key that signs comes from where the user says, never from a repository, and is never said" {
+    let digits = std.enc.hex_32([5u8; 32])
+    let env = std.sys.EnvMap.from([("SIGNS", digits.clone()), ("WRONG", "${digits}77")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } { provide { Modes } {
+        for d in ["/keys", "/work/.git", "/work/app/deep"] { std.sys.Fs.make_dir_all(d)? }
+        for f in ["/keys/raw", "/work/app/deep/raw"] { std.sys.Fs.write(f, std.bytes.of_str(digits))? }
+        assert hint_of(.None, .None) == "none" && hint_of(.None, .Some("SIGNS")) == "key 5" && hint_of(.Some("/keys/raw"), .None) == "key 5"
+        assert hint_of(.Some("/work/app/deep/raw"), .None).contains("lies in a repository") && in_repository("/work/app/not-there-yet") && !in_repository("/keys/not-there-yet")
+        let wrong = hint_of(.None, .Some("WRONG"))
+        assert wrong.contains("is no key") && !wrong.contains("0505")
+        assert hint_of(.Some("/keys/raw"), .Some("SIGNS")).contains("both") && hint_of(.None, .Some("NONE")).contains("no NONE")
+        std.sys.Fs.write("/keys/open", std.bytes.of_str(digits))?
+        assert std.os.windows() || hint_of(.Some("/keys/open"), .None).contains("others on this machine")
+    } }
+}

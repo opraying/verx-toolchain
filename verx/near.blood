@@ -1,0 +1,281 @@
+/// A workspace with only the packages of one app. Blood reads the whole workspace again after many changes, and ours has thousands of files.
+namespace verx
+
+/// `home` is the workspace that is written in, `folder` the small copy.
+struct Near {
+    home: str
+    folder: str
+    /// Where each package is, and its folder as seen from the workspace.
+    packages: Vec<(str, str)>
+    /// The folders of what the program is made of, and of what the guests and the check of them are made of. A package can be in both.
+    program: Vec<str> = []
+    guests: Vec<str> = []
+    /// Where the words of the functions are in tables: see `words.blood`. Empty while they are not.
+    worded: Vec<str> = []
+    could: Vec<str> = []
+    /// The folder of `guest_dev`, if the app has it. It is known by its name: an app may have a folder like that itself.
+    live: Option<str> = .None
+}
+
+fn below(folders: [str], path: str) -> bool { for f in folders { if path.starts_with("$f/") { return true } }; false }
+
+/// The folders of these packages and of all that they lead to.
+fn folders_of(known: verx_guest.Known, roots: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in roots { for name in known.inside(r) { if known.find(name) is .Some(k) && !out.contains(k.folder) { out.push(k.folder.clone()) } } }
+    out
+}
+
+/// The names of the packages that this app begins with on a system.
+fn beginnings(p: Project, folder: str, t: verx_toolchain.Target) -> Vec<str> needs { std.sys.Fs } fails { Failed } {
+    let start = beside(folder, entry_of(p.config.entry, t)?)
+    let out: Vec<str> = [package_in(start)]
+    for e in p.extensions(t) { out.push(package_in(beside(folder, entry_of(e.config.entry, t)?))) }
+    if p.config.entry.model is .Guest && p.config.guest is .Some(g) {
+        for m in g.modules { out.push(m.package.clone()) }
+    }
+    out
+}
+
+/// The names that the package of a function can have: `a.b.main` is of `a.b` or of `a`.
+fn may_hold(name: str) -> Vec<str> {
+    let words = name.split(".")
+    let out: Vec<str> = []
+    let way = ""
+    for i in 0..words.len() - 1 { way = if i == 0 { words[0].clone() } else { "$way.${words[i]}" }; out.push(way.clone()) }
+    out
+}
+
+/// A package without what only its tests need: that would bring in packages that the app does not use, and `blood pkg info` asks for all.
+fn untested(text: str) -> str {
+    let parts = text.split("test_deps: [")
+    if parts.len() != 2 { return text.clone() }
+    let depth: i64 = 1
+    for i in 0..parts[1].len() {
+        // [ and ]
+        if parts[1].byte(i) == 91u8 { depth += 1 }
+        if parts[1].byte(i) == 93u8 { depth -= 1 }
+        if depth == 0 { return "${parts[0]}${parts[1][i + 1..parts[1].len()]}" }
+    }
+    text.clone()
+}
+
+fn switched_on(text: str) -> str fails { Failed } {
+    let off = "pub const ON: bool = false"
+    if !text.contains(off) { fail Failed { text: "on.blood of guest_dev does not say \"$off\", so the app would not take what is saved", hint: "this framework and this verx do not go together" } }
+    text.replace(off, "pub const ON: bool = true")
+}
+
+fn in_quotes(words: [str]) -> str { let said = [std.json.encode(w) for w in words]; std.text.join(said, ", ") }
+
+/// The workspace file of the copy. What a package from elsewhere may do is granted there by a package of ours that names it; if none of
+/// those is in the copy, the workspace has to grant it. The lock of the whole workspace has the same packages, by their hashes.
+fn near_workspace(toolchain: str, ours: [verx_guest.Package], others: [verx_guest.Package], known: verx_guest.Known) -> str {
+    let grants: Vec<str> = []
+    for o in others {
+        if o.caps.is_empty() && !o.allow_ffi { continue }
+        let direct = false
+        for k in ours { if k.deps.contains(o.name) { direct = true } }
+        if direct { continue }
+        let best: Vec<str> = []
+        for first in others {
+            let named = false
+            for k in ours { if k.deps.contains(first.name) { named = true } }
+            if !named { continue }
+            for way in known.ways(first.name) { if way[way.len() - 1] == o.name && (best.is_empty() || way.len() < best.len()) { best = way.clone() } }
+        }
+        let caps = [".$c" for c in o.caps]
+        grants.push("        Grant { via: [${in_quotes(best)}], caps: [${std.text.join(caps, ", ")}]${if o.allow_ffi { ", allow_ffi: true" } else { "" }} }\n")
+    }
+    let members = [k.shown.clone() for k in ours]
+    "Workspace {\n    members: [${in_quotes(members)}]\n    toolchain: ${std.json.encode(toolchain)}\n    grants: [\n${std.text.join(grants, "")}    ]\n}\n"
+}
+
+/// The lock with these packages only. One that no package of ours names has no tag in it.
+fn near_lock(text: str, ours: [verx_guest.Package], others: [verx_guest.Package]) -> str {
+    let parts = text.split("    LockedDep {\n")
+    let out: Vec<str> = []
+    for i in 1..parts.len() {
+        for o in others {
+            if !parts[i].contains("      name: \"${o.name}\"\n") { continue }
+            let direct = false
+            for k in ours { if k.deps.contains(o.name) { direct = true } }
+            let lines: Vec<str> = []
+            for l in parts[i].split("\n    }\n")[0].split("\n") { if direct || !l.starts_with("      ref: ") { lines.push(l.clone()) } }
+            out.push("    LockedDep {\n${std.text.join(lines, "\n")}\n    }\n")
+            break
+        }
+    }
+    "Lock {\n  deps: [\n${std.text.join(out, "")}  ]\n}\n"
+}
+
+fn toolchain_of(text: str) -> Option<str> {
+    let parts = text.split("toolchain: \"")
+    if parts.len() != 2 { return .None }
+    .Some(parts[1].split("\"")[0].clone())
+}
+
+/// Copies the packages in `list`, each from its folder to its place in `near`. `app` is the folder of the app, which may be a package itself.
+fn lay_near(home: str, near: str, app: str, list: Vec<(str, str)>, live: Option<str>) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    try {
+        if there(near) { std.sys.Fs.remove_tree(near)? }
+        for (from, shown) in list {
+            let to = "$near/$shown"
+            std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
+            // Where the disk can, a copy that takes no room.
+            let line: Vec<str> = ["cp", "-R", if std.os.target() is .MacOs { "-c" } else { "--reflink=auto" }]
+            // An app that is one package with its file beside it has this very copy in its folder.
+            if from == app {
+                std.sys.Fs.make_dir_all(to)?
+                for e in std.sys.Fs.list(from)? { if !e.name.starts_with(".") && e.name != "dist" { line.push("$from/${e.name}") } }
+            } else { line.push(from.clone()) }
+            line.push(to.clone())
+            let _ = told_by(line)?
+            std.sys.Fs.write_atomic("$to/package.blood", untested(std.sys.Fs.read_text("$from/package.blood")?))?
+            // Tests that only an app on a device can run, with what only tests need.
+            if there("$to/live") && !there("$to/live/package.blood") { std.sys.Fs.remove_tree("$to/live")? }
+            // Only an app of verx dev takes another guest while it runs.
+            if live == .Some(from.clone()) { std.sys.Fs.write_atomic("$to/on.blood", switched_on(std.sys.Fs.read_text("$from/on.blood")?)?)? }
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
+        std.Malformed { .. } => fail Failed { text: "a package below $home is no text" }
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+}
+
+/// The files beside them that make it a workspace.
+fn write_near(home: str, near: str, ours: [verx_guest.Package], others: [verx_guest.Package], known: verx_guest.Known) needs { std.sys.Fs } fails { Failed } {
+    try {
+        let text = std.sys.Fs.read_text("$home/workspace.blood")?
+        std.sys.Fs.write_atomic("$near/workspace.blood", near_workspace(toolchain_of(text) ?? fail Failed { text: "$home/workspace.blood names no toolchain" }, ours, others, known))?
+        if there("$home/package.lock") { std.sys.Fs.write_atomic("$near/package.lock", near_lock(std.sys.Fs.read_text("$home/package.lock")?, ours, others))? }
+    } catch {
+        std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
+        std.Malformed { .. } => fail Failed { text: "$home/workspace.blood is no text" }
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+}
+
+fn Near.make(p: Project, t: verx_toolchain.Target) -> Near needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
+    let folder = whole(p.folder)?
+    let (home, _) = workspace_of(whole(beside(folder, entry_of(p.config.entry, t)?))?)?
+    let blood = verx_toolchain.find_blood() catch { e => fail trouble(e) }
+    let begins = beginnings(p, folder, t)?
+    let perhaps: Vec<str> = if p.config.entry.model is .Guest && p.config.guest is .Some(g) && g.check is .Some(c) { may_hold(c) } else { [] }
+    for one in perhaps { begins.push(one.clone()) }
+    let known = verx_guest.Known.load(home, blood, begins) catch { e => fail Failed { text: e.what, hint: e.fix } }
+    let found: u64 = 0
+    for one in perhaps { if known.find(one) is .Some(_) { found += 1 } }
+    for (name, said) in known.strange { if !perhaps.contains(name) || found == 0 { fail Failed { text: "Blood does not know the package $name", hint: said.clone() } } }
+    let near = "$folder/.verx/near"
+    let list: Vec<(str, str)> = []
+    let ours: Vec<verx_guest.Package> = []
+    let others: Vec<verx_guest.Package> = []
+    for k in known.packages { if k.folder.starts_with("$home/") { list.push((k.folder.clone(), k.shown.clone())); ours.push(k.clone()) } else { others.push(k.clone()) } }
+    let live: Option<str> = if known.find("guest_dev") is .Some(k) { .Some(k.folder.clone()) } else { .None }
+    lay_near(home, near, folder, list, live)?
+    write_near(home, near, ours, others, known)?
+    // The program and its extensions.
+    let own = 1 + p.extensions(t).len()
+    let first: Vec<str> = [begins[i].clone() for i in 0..own]
+    let rest: Vec<str> = [begins[i].clone() for i in own..begins.len()]
+    let guests = folders_of(known, rest)
+    // What one works on: the packages of the app itself, as far as they are in its guests.
+    let could: Vec<str> = []
+    for g in guests { let own = false; for m in begins { if known.find(m) is .Some(k) && k.folder == g { own = true } }; if own || g.starts_with("$folder/") { could.push(g.clone()) } }
+    Near { home, folder: near, packages: list, program: folders_of(known, first), guests, could, live }
+}
+
+/// A number for the table of this file: the same as long as the packages are the same.
+fn Near.table(n: Near, path: str) -> Option<u64> {
+    if !below(n.worded, path) || !path.ends_with(".blood") || path.ends_with("_tests.blood") || path.ends_with("/package.blood") { return .None }
+    let id: u64 = 7
+    for b in std.bytes.of_str(path) { id = (id * 131 + b.to_u64()) % 999_983 }
+    .Some(id)
+}
+
+/// Puts the words of the guest into tables, or back into the code.
+fn Near.set_words(mut n: Near, on: bool) needs { std.sys.Fs } fails { Failed } {
+    if !n.worded.is_empty() == on { return }
+    let files: Vec<str> = []
+    for f in n.could { walked(f, mut files) }
+    if on { n.worded = n.could.clone() }
+    try {
+        for path in files {
+            if n.table(path) is .Some(id) && n.place(path) is .Some(to) {
+                let text = std.sys.Fs.read_text(path)?
+                let file = if on { renewed(text, .None, id).0 } else { text.clone() }
+                if file != text || !on { std.sys.Fs.write_atomic(to, std.bytes.of_str(file))? }
+            }
+        }
+    } catch { std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind }), std.Malformed { .. } => fail Failed { text: "a source of the guest is no text" } }
+    if !on { n.worded = [] }
+}
+
+/// Where a file of the workspace is in the copy; nothing if the app does not use it.
+fn Near.place(n: Near, path: str) -> Option<str> {
+    for (from, shown) in n.packages { if path.starts_with("$from/") { return .Some("${n.folder}/$shown${path[from.len()..path.len()]}") } }
+    .None
+}
+
+/// All files below a folder.
+fn walked(folder: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let there = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return }
+    for e in there {
+        if !is_source(if e.kind is .Dir { "${e.name}/x" } else { e.name.clone() }) { continue }
+        if e.kind is .Dir { walked("$folder/${e.name}", mut out) } else { out.push("$folder/${e.name}") }
+    }
+}
+
+/// All files of the packages, there now or in the copy, as paths in the workspace.
+fn Near.files(n: Near) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for (from, shown) in n.packages {
+        walked(from, mut out)
+        let copy: Vec<str> = []
+        let at = "${n.folder}/$shown"
+        walked(at, mut copy)
+        for path in copy { let own = "$from${path[at.len()..path.len()]}"; if !there(own) { out.push(own) } }
+    }
+    out
+}
+
+/// Whether what a package needs is other than in the copy.
+fn Near.is_other(n: Near, path: str) -> bool needs { std.sys.Fs } {
+    if !path.ends_with("/package.blood") { return false }
+    let at = n.place(path) ?? return false
+    let now = std.sys.Fs.read_text(path) catch { _ => return true }
+    let before = std.sys.Fs.read_text(at) catch { _ => return true }
+    untested(now) != before
+}
+
+/// Takes over what was changed. Answers which files of the app are other than before; for those where only words are, `fresh` has them.
+fn Near.follow(n: Near, changed: [str], mut fresh: Vec<Fresh>) -> Vec<str> needs { std.sys.Fs } fails { Failed } {
+    let ours: Vec<str> = []
+    for path in changed {
+        let to = n.place(path) ?? continue
+        // Changed on its way into the copy, by `Near.make`.
+        if path.ends_with("/package.blood") || (n.live is .Some(at) && path == "$at/on.blood") { continue }
+        try {
+            if there(path) {
+                if std.sys.Fs.stat(path)?.kind is .Dir { continue }
+                let bytes = std.sys.Fs.read(path)?
+                let news: Option<Fresh> = .None
+                if n.table(path) is .Some(id) && (try std.sys.Fs.read_text(path)).ok() is .Some(text) {
+                    let before: Option<str> = if there(to) { (try std.sys.Fs.read_text(to)).ok() } else { .None }
+                    let (file, f) = renewed(text, before, id)
+                    bytes = std.bytes.of_str(file)
+                    news = f
+                }
+                // Saved as it was.
+                if there(to) && std.sys.Fs.read(to)?.view_of() == bytes.view_of() { continue }
+                std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
+                std.sys.Fs.write_atomic(to, bytes)?
+                ours.push(path.clone())
+                if news is .Some(f) { fresh.push(f.clone()) }
+            } else if there(to) { std.sys.Fs.remove_tree(to)?; ours.push(path.clone()) }
+        } catch { e => fail unwritten(e) }
+    }
+    ours
+}

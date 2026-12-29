@@ -1,0 +1,124 @@
+/// Who signs an app for a system of Apple. The files with the certificate and the key are named by variables, never by
+/// words of the command, which others on the machine can read; and where the key lies is not said anywhere.
+namespace verx
+
+/// What the variables name; empty if they are not set.
+struct Papers { certificate: str = "", key: str = "", p12: str = "", keychain: str = "", profile: str = "" }
+
+fn Papers.told() -> Papers needs { std.sys.Env } {
+    Papers { certificate: told("VERX_APPLE_CERT_PEM"), key: told("VERX_APPLE_KEY_PEM"), p12: told("VERX_APPLE_P12"), keychain: told("VERX_APPLE_SIGN_IDENTITY"), profile: told("VERX_APPLE_MOBILEPROVISION") }
+}
+
+/// Whether no variable names a certificate, in whatever form.
+fn Papers.name_nobody(given: Papers) -> bool { given.certificate.is_empty() && given.key.is_empty() && given.p12.is_empty() && given.keychain.is_empty() }
+
+/// The certificate that the variables name, with its key. `what` is what is to be signed, `none` is said if they name nothing.
+fn Papers.identity(given: Papers, what: str, none: str, now: i64) -> signing.Identity needs { std.sys.Fs } fails { Failed } {
+    if given.certificate.is_empty() || given.key.is_empty() {
+        if !given.p12.is_empty() { fail Failed { text: "verx does not read the .p12 file that VERX_APPLE_P12 names", hint: "${signing.p12_help("\"$$VERX_APPLE_P12\"")}; then $PEM_HELP" } }
+        if !given.keychain.is_empty() { fail Failed { text: "$what: only verx pack and run hand an app to codesign for the identity that VERX_APPLE_SIGN_IDENTITY names", hint: PEM_HELP } }
+        let why: str = if !given.certificate.is_empty() { "VERX_APPLE_CERT_PEM is set, but VERX_APPLE_KEY_PEM is not" } else if !given.key.is_empty() { "VERX_APPLE_KEY_PEM is set, but VERX_APPLE_CERT_PEM is not" } else { none.clone() }
+        fail Failed { text: "$what: $why", hint: PEM_HELP }
+    }
+    try { signing.Identity.read(read_named(given.certificate, "VERX_APPLE_CERT_PEM")?, read_named(given.key, "VERX_APPLE_KEY_PEM")?, now)? } catch {
+        signing.SignError { path, why } => fail Failed { text: "${if path == "key" { "VERX_APPLE_KEY_PEM" } else { "VERX_APPLE_CERT_PEM" }}: $why" }
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+}
+
+/// How an app is signed: ad hoc if there is no identity. A device also wants the profile. `by_codesign` names an identity of the keychain:
+/// then codesign signs once more, over what verx did. verx itself never looks into a keychain.
+struct Signer { identity: Option<signing.Identity> = .None, rights: Vec<signing.Rights>, profile: Option<Vec<u8>> = .None, by_codesign: str = "" }
+
+const PEM_HELP: str = "set VERX_APPLE_CERT_PEM to a PEM file with the certificate and all above it, and VERX_APPLE_KEY_PEM to one with its private key"
+
+/// Without a certificate only what asks for none is signed ad hoc; all else fails and says what is missing.
+fn signer_of(p: Project, t: verx_toolchain.Target, given: Papers, now: i64) -> Signer needs { std.sys.Fs } fails { Failed } {
+    let c = p.config
+    let phone = t.family() is .Ios
+    let own = with_groups(if phone { c.apple.ios.entitlements } else { c.apple.macos.entitlements }, c.apple.groups)
+    // A simulator takes no other signature.
+    if t is .IosSimArm64 { return Signer { rights: rights_of(p, own, false)? } }
+    let profile = if !phone { "" } else if given.profile.is_empty() { match c.apple.ios.mobileprovision { .Some(name) => beside(p.folder, name), .None => "" } } else { given.profile.clone() }
+    let asked = c.apple.signing.clone()
+    if asked == "adhoc" && given.name_nobody() && profile.is_empty() { return Signer { rights: rights_of(p, own, false)? } }
+
+    // Files come before the keychain, as they did when there was no other way.
+    if !given.keychain.is_empty() && given.certificate.is_empty() && given.key.is_empty() && given.p12.is_empty() { return codesign_signer(p, t, given, profile, own, now)? }
+    let who = given.identity(t.name(), if asked != "adhoc" { "\"apple.signing\" is \"$asked\", but there is no certificate" } else { "there is a provisioning profile, but no certificate" }, now)?
+    if asked != "adhoc" && asked != "auto" && !who.name().starts_with(asked) { fail Failed { text: "\"apple.signing\" is \"$asked\", and the certificate is \"${who.name()}\"" } }
+    let team = who.team() ?? ""
+    if !c.apple.team_id.is_empty() && c.apple.team_id != team { fail Failed { text: "\"apple.team_id\" is ${c.apple.team_id}, and the certificate is ${if team.is_empty() { "of no team" } else { "of the team $team" }}" } }
+    if !phone { return Signer { identity: .Some(who), rights: rights_of(p, own, false)? } }
+
+    if profile.is_empty() { fail no_profile(p, t) }
+    let bytes = read_named(profile, given.names_profile(p))?
+    let wanted = if own is .Object { .. } { listed_value(own)? } else { plist.dict([]) }
+    let xml = try { signing.device_rights(plist.read_profile(bytes)?, who, c.app.id, wanted, now)? } catch {
+        plist.BadPlist { why } => fail Failed { text: "the provisioning profile: $why" }
+        signing.SignError { why, .. } => fail Failed { text: why }
+    }
+    Signer { identity: .Some(who), rights: [signing.Rights { path: "", xml }], profile: .Some(bytes) }
+}
+
+fn no_profile(p: Project, t: verx_toolchain.Target) -> Failed { Failed { text: "${t.name()}: there is no provisioning profile${if p.extension is .Some(e) { " for the extension \"${e.key}\"" } else { "" }}, and no iPhone takes the app without one", hint: "name it in \"${p.profile_key()}\" or ${p.profile_variable()}" } }
+
+fn Papers.names_profile(given: Papers, p: Project) -> str { if given.profile.is_empty() { "\"${p.profile_key()}\"" } else { p.profile_variable() } }
+
+/// For an identity in the keychain. `auto` is the certificate that the profile names first.
+fn codesign_signer(p: Project, t: verx_toolchain.Target, given: Papers, profile: str, own: std.json.Value, now: i64) -> Signer needs { std.sys.Fs } fails { Failed } {
+    let auto = given.keychain == "auto"
+    if !(t.family() is .Ios) {
+        if auto { fail Failed { text: "${t.name()}: VERX_APPLE_SIGN_IDENTITY is \"auto\", which takes the certificate from a provisioning profile, and an app for the Mac has none", hint: "name the identity, such as \"Developer ID Application\"" } }
+        return Signer { rights: rights_of(p, own, false)?, by_codesign: given.keychain.clone() }
+    }
+    if profile.is_empty() { fail no_profile(p, t) }
+    let bytes = read_named(profile, given.names_profile(p))?
+    let wanted = if own is .Object { .. } { listed_value(own)? } else { plist.dict([]) }
+    try {
+        let read = plist.read_profile(bytes)?
+        let xml = signing.profile_rights(read, p.config.app.id, wanted, now)?
+        if auto && read.certificates.is_empty() { fail Failed { text: "the provisioning profile \"${read.name}\" names no certificate" } }
+        Signer { rights: [signing.Rights { path: "", xml }], profile: .Some(bytes), by_codesign: if auto { std.enc.hex_str(std.crypto.sha1(read.certificates[0])) } else { given.keychain.clone() } }
+    } catch {
+        plist.BadPlist { why } => fail Failed { text: "the provisioning profile: $why" }
+        signing.SignError { why, .. } => fail Failed { text: why }
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+}
+
+/// The words for codesign to sign one piece of code. For an iPhone it needs no time from Apple's server.
+fn codesign_words(who: str, path: str, rights: Option<str>, phone: bool, hardened: bool) -> Vec<str> {
+    let out: Vec<str> = ["codesign", "--force", "--sign", who.clone()]
+    if phone || who == "-" { out.push("--timestamp=none") }
+    if hardened { out.push("--options"); out.push("runtime") }
+    if rights is .Some(file) { out.push("--entitlements"); out.push(file.clone()) }
+    out.push(path.clone())
+    out
+}
+
+/// Signs the app in the folder with an identity of the keychain: what lies in it first, the app last. macOS may ask whether codesign may have the key.
+fn sign_by_codesign(app: str, who: str, options: signing.Options, phone: bool, work: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    try {
+        let files = signing.read_folder(app)?
+        let code = signing.code_in(mut files)?
+        for i in 0..code.len() {
+            let c = code[code.len() - 1 - i]
+            // Without its own, codesign takes away what verx gave an extension.
+            let rights: Option<str> = .None
+            for k in 0..options.rights.len() { if options.rights[k].path == c.path { let file = "$work/signed-$k.xcent"; std.sys.Fs.write(file, options.rights[k].xml)?; rights = .Some(file) } }
+            let _ = told_by(codesign_words(who, if c.path.is_empty() { app.clone() } else { "$app/${c.path}" }, rights, phone, options.hardened))?
+        }
+    } catch {
+        signing.SignError { path, why } => fail Failed { text: "$path: $why" }
+        std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
+        Failed { text, hint, .. } => fail Failed { text: "codesign could not sign with \"$who\": $text", hint: "${hint}\n       security find-identity -v -p codesigning lists the identities there are" }
+    }
+}
+
+/// A file that a variable or a key names. An error says who named it, not where it lies.
+fn read_named(path: str, by: str) -> Vec<u8> needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Failed { text: "the file that $by names cannot be read: ${kind.message()}" } }
+}
+
+fn seconds_now() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }

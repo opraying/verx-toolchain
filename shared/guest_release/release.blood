@@ -1,0 +1,55 @@
+/// What is said about a version, by whom, and whether that is to be believed. The text, its signature and the keys are those of `updates.seal`.
+namespace guest_release
+
+/// Signed together with what follows, so that it cannot stand for a release of an app, nor the other way round.
+const BODY: str = "guest-update\0"
+
+@derive(Eq, Show)
+pub enum Refused {
+    /// The signature is not of this app, or of a key that was replaced.
+    Unsigned
+    /// It cannot be read, or is of another app.
+    Unreadable
+    /// The file is not the one that was signed, or not all of it.
+    Damaged
+    /// There was a newer one, or this one was tried before.
+    Old
+    /// It is for this version of the app or a later one.
+    Later(str)
+    /// The guest does not run in this app.
+    NotForUs(str)
+    /// It could not be written.
+    Disk(str)
+    /// It did not come, or not in time, or it was too much.
+    Net(str)
+}
+
+/// `number` only grows, and never stands for two files. `app`: the oldest version of the app that can run it, or nothing.
+@derive(Eq, Show)
+pub struct Release { pub number: u64, pub version: str, pub app: str = "", pub notes: str = "", pub url: str, pub sha256: str, pub size: u64 }
+
+fn q(s: str) -> str { updates.quoted(s) }
+
+/// The text of a release, signed with the last of the keys.
+pub fn publish(seed: [u8; 32], keys: [updates.Handed], id: str, r: Release) -> str {
+    updates.seal(seed, keys, BODY, "{\"format\":1,\"id\":${q(id)},\"number\":${r.number},\"version\":${q(r.version)},\"app\":${q(r.app)},\"notes\":${q(r.notes)},\"url\":${q(r.url)},\"sha256\":${q(r.sha256)},\"size\":${r.size}}")
+}
+
+/// A release that is of this app, and the keys that lead to it.
+pub struct Read { pub release: Release, pub keys: Vec<str> }
+
+/// `version` and `key` are those that were compiled into the app.
+pub fn read(id: str, version: str, key: str, text: str) -> Read fails { Refused } {
+    let updates.Opened { body, keys } = updates.open(id, key, BODY, text) catch { e => fail if e is .Unsigned { Refused.Unsigned } else { Refused.Unreadable } }
+    let r = release_in(body) ?? fail Refused.Unreadable
+    if r.sha256.len() != 64 || !r.url.starts_with("https://") { fail Refused.Unreadable }
+    if !r.app.is_empty() {
+        let (least, here) = (updates.Version.of(r.app) ?? fail Refused.Unreadable, updates.Version.of(version) ?? fail Refused.Unreadable)
+        if least.is_newer(here) { fail Refused.Later(r.app.clone()) }
+    }
+    Read { release: r, keys }
+}
+
+fn release_in(b: std.json.Value) -> Option<Release> {
+    .Some(Release { number: updates.number_at(b, "number")?, version: updates.text_at(b, "version")?, app: updates.text_at(b, "app")?, notes: updates.text_at(b, "notes")?, url: updates.text_at(b, "url")?, sha256: updates.text_at(b, "sha256")?, size: updates.number_at(b, "size")? })
+}

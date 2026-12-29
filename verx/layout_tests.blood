@@ -1,0 +1,23 @@
+namespace verx
+
+test "the packages of an app are found by their places, and each belongs to the app around it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.os.temp_dir("tmp", "verx-layout")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        for at in ["notes/verx.jsonc", "notes/app/package.blood", "notes/server/store/package.blood", "notes/server/api/package.blood", "notes/cmd/macos/package.blood", "notes/cmd/readme/none.txt", "core/kit/package.blood"] {
+            std.sys.Fs.make_dir_all(std.path.parent("$home/$at") ?? home)?
+            std.sys.Fs.write_atomic("$home/$at", "")?
+        }
+        let app = "$home/notes"
+        assert packages_below(app, "app") == ["app"] && packages_below(app, "server") == ["server/api", "server/store"] && packages_below(app, "cmd") == ["cmd/macos"] && packages_below(app, "api").is_empty()
+        assert app_around("$app/server/store", home) == .Some(app) && app_around("$home/core/kit", home) is .None
+    }
+}
+
+test "the way from what is the same everywhere to the binding of a system is told" {
+    let known = verx_guest.Known { packages: [
+        verx_guest.Package { name: "notes", deps: ["ui", "sound"], shown: "apps/notes/app" }, verx_guest.Package { name: "ui", shown: "ui/core" }
+        verx_guest.Package { name: "sound", deps: ["avfaudio"], shown: "hosts/apple/sound" }, verx_guest.Package { name: "avfaudio", shown: "bindings/apple/avfaudio" }
+    ] }
+    assert way_to_binding(known, "notes") == .Some("notes -> sound -> avfaudio") && way_to_binding(known, "ui") is .None
+}

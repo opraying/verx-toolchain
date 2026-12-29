@@ -1,0 +1,63 @@
+/// Which functions of a guest our interpreter does itself. The interpreter says so, in `natives.tsv` of `guest_vm`: verx comes from elsewhere, and knows only how to read that.
+namespace verx_guest
+
+/// What has to be sure of a function besides its name and its type.
+@derive(Eq)
+enum Sure { Type, Heap, Reads }
+
+struct Native { place: u64, name: str, sure: Sure, params: Vec<u8>, results: Vec<u8>, prints: Vec<str> }
+
+/// `helpers`: what those with `Reads` call.
+pub struct Natives { priv all: Vec<Native> = [], priv helpers: Vec<str> = [] }
+
+/// The interpreter whose table this verx can read.
+const FORMAT: str = "1"
+const TABLE: str = "natives.tsv"
+/// The table of a workspace without an interpreter: its guests run elsewhere, as in a browser.
+const NO_TABLE: str = "format\t1\n"
+
+pub fn Natives.read(text: str) -> Natives fails { Trouble } {
+    let out = Natives {}
+    let known = false
+    let n: u64 = 0
+    for l in text.split("\n") {
+        n += 1
+        let line = if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l.clone() }
+        if line.is_empty() || line.starts_with("#") { continue }
+        let w = line.split("\t")
+        if w[0] == "format" && w.len() == 2 {
+            if w[1] != FORMAT { fail trouble("$TABLE of guest_vm is of format ${w[1]}, and this verx reads $FORMAT", "Install the verx that goes with this version of the framework") }
+            known = true
+        }
+        else if !known { fail trouble("$TABLE of guest_vm does not begin with its format", "Is all of the framework there?") }
+        else if w[0] == "helper" && w.len() == 2 { out.helpers.push(w[1].clone()) }
+        else if w[0] == "native" && w.len() == 7 {
+            let bad = trouble("line $n of $TABLE of guest_vm cannot be read: $line", "Is all of the framework there?")
+            let place = std.num.parse_u64(w[1]) catch { _ => fail bad }
+            let sure = if w[3] == "type" { Sure.Type } else if w[3] == "heap" { Sure.Heap } else if w[3] == "reads" { Sure.Reads } else { fail bad }
+            out.all.push(Native { place, name: w[2].clone(), sure, params: types_in(w[4]) ?? (fail bad), results: types_in(w[5]) ?? (fail bad), prints: words_in(w[6]) })
+        }
+        else { fail trouble("line $n of $TABLE of guest_vm cannot be read: $line", "Is all of the framework there?") }
+    }
+    if !known { fail trouble("$TABLE of guest_vm is empty", "Is all of the framework there?") }
+    out
+}
+
+fn words_in(text: str) -> Vec<str> { [w.clone() for w in text.split(" ") if !w.is_empty()] }
+fn types_in(text: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for w in words_in(text) { out.push(if w == "i32" { 0x7fu8 } else if w == "i64" { 0x7eu8 } else if w == "f32" { 0x7du8 } else if w == "f64" { 0x7cu8 } else if w == "v128" { 0x7bu8 } else { return .None }) }
+    .Some(out)
+}
+
+fn Natives.is_helper(n: Natives, name: str) -> bool { n.helpers.contains(name) }
+/// A function of Blood's library: its name goes on in each guest.
+fn Natives.is_read(n: Natives, name: str) -> bool { n.is_helper(name) || n.all.any({ x => x.sure == Sure.Reads && x.name == name }) }
+
+/// The table of the interpreter in this workspace, as text.
+fn table_of(workspace: str, blood: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let known = Known.load(workspace, blood, ["guest_vm"], false, false)?
+    let vm = known.find("guest_vm") ?? return NO_TABLE.clone()
+    let path = std.path.join(vm.folder, TABLE)
+    std.sys.Fs.read_text(path) catch { _ => fail trouble("there is no $path", "This framework is older than this verx: take a newer one, or the verx that goes with it") }
+}

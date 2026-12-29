@@ -1,0 +1,46 @@
+/// A server as Wasm, for hosts that run JavaScript: see docs/GUEST_SERVERS.md. Nothing of ours interprets it, and its host is written in TypeScript, so there is no program that says
+/// what it has. What the server asks for is told by the Wasm itself, and written into it like into any guest.
+namespace verx_guest
+
+pub struct Server { pub path: str, pub size: u64, pub needs: Vec<crossing.Op>, pub may: Vec<crossing.Op>, pub id: str, pub symbols: str, pub notes: Vec<str> }
+
+/// Prints what `guest_needs` of a file gives, in hex.
+const ASK_JS: str = "import { readFileSync } from 'node:fs'
+let said = new Uint8Array()
+const no = () => { throw new Error('guest_needs asks the host for something') }
+const env = { host_ask: no, host_take: no, host_give: (at, n) => { said = new Uint8Array(is.memory.buffer, at >>> 0, n >>> 0).slice() } }
+const is = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(process.argv[2])), { env }).exports
+is.__wasm_call_ctors?.()
+is.guest_needs()
+process.stdout.write(Buffer.from(said).toString('hex'))
+"
+
+/// `js`: the program bun or node. `out`: the file; what is needed on the way lies in `work`.
+pub fn make_server(workspace: str, package: str, tools: Tools, js: str, work: str, out: str) -> Server needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Troubles } {
+    let known = Known.load(workspace, tools.blood, [package.clone()]) catch { t => fail Troubles { all: [t] } }
+    let m = verx_config.Module { file: "app.wasm", package: package.clone() }
+    let plan = Plan { guest: verx_config.Guest { modules: [m.clone()], check: .None, needs: [], releases: .None, updates: .None }, name: "server", workspace: workspace.clone(), out: work.clone(), app: workspace.clone() }
+    folder("$work/new")?
+    let b = build(plan, tools, known, m, work, table_in(plan, tools, work)?)?
+    let (ask, fresh) = ("$work/needs.mjs", "$work/new/app.wasm")
+    put(ask, std.bytes.of_str(ASK_JS))?
+    let c = std.sys.command(js)
+    c.args = [ask, fresh]
+    let done = std.sys.Process.run_status(c) catch { e => fail disk(js, e) }
+    if !is_well(done) { fail one("$package does not say what it asks for: ${done.stderr.trim()}", "It exports guest_needs, which gives the ops() of the services that it wants from its host") }
+    let hex = done.stdout.trim()
+    let all = try {
+        let bytes: Vec<u8> = Vec.filled(hex.len() / 2, 0u8)
+        let _ = std.enc.hex_decode(hex, mut bytes)?
+        crossing.ops_of_bytes(move bytes)?
+    } catch { _ => fail one("$package does not say what it asks for", "Its guest_needs has to end with guest_side.need") }
+    let a = asked(b.whole.view_of(), b.parts, all.view_of())
+    let whole = with_needs(b.packed.bytes.view_of(), a.needs.view_of(), a.may.view_of())
+    let id = id_of(whole) ?? ""
+    let size = whole.len()
+    put(out, whole)?
+    Server { path: out.clone(), size, needs: a.needs.clone(), may: a.may.clone(), id, symbols: "$work/$package.symbols.wasm", notes: b.packed.notes.clone() }
+}
+
+/// The services of these operations, each once.
+pub fn services(ops: [crossing.Op]) -> Vec<str> { services_of(ops) }

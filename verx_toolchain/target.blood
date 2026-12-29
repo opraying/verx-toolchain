@@ -1,0 +1,103 @@
+/// The systems an app is built for, and the names they go by.
+namespace verx_toolchain
+
+/// What is not there or not right, and what to do about it.
+@derive(Eq)
+pub struct Trouble { pub what: str, pub fix: str }
+
+impl std.Show for Trouble {
+    fn show(x: Self, mut s: str) { s.push("${x.what}\n  ${x.fix}") }
+}
+
+@derive(Eq, Copy, Show)
+pub enum Arch { Arm64, X64 }
+
+@derive(Eq, Copy, Show)
+pub enum Family { MacOs, Ios, Android, Linux, Windows, Wasm }
+
+@derive(Eq, Copy, Show)
+pub enum Target { MacArm64, MacX64, IosArm64, IosSimArm64, AndroidArm64, AndroidX64, LinuxX64, LinuxArm64, WindowsX64, WindowsArm64, Wasm32 }
+
+/// All targets, in the order they are shown.
+pub fn targets() -> Vec<Target> {
+    [.MacArm64, .MacX64, .IosArm64, .IosSimArm64, .AndroidArm64, .AndroidX64, .LinuxX64, .LinuxArm64, .WindowsX64, .WindowsArm64, .Wasm32]
+}
+
+/// The name of a target, which is also the one Blood's `--target` takes.
+pub fn Target.name(t: Target) -> str {
+    match t {
+        .MacArm64 => "macos-arm64"
+        .MacX64 => "macos-x64"
+        .IosArm64 => "ios-arm64"
+        .IosSimArm64 => "ios-sim-arm64"
+        .AndroidArm64 => "android-arm64"
+        .AndroidX64 => "android-x64"
+        .LinuxX64 => "linux-x64"
+        .LinuxArm64 => "linux-arm64"
+        .WindowsX64 => "windows-x64"
+        .WindowsArm64 => "windows-arm64"
+        .Wasm32 => "wasm32"
+    }
+}
+
+/// The other names that are understood: those of mx.
+fn other_names(t: Target) -> Vec<str> {
+    match t {
+        .MacArm64 => ["macos", "macos_arm64", "darwin-arm64"]
+        .MacX64 => ["macos-x86_64", "macos_x86_64", "darwin-x86_64"]
+        .IosArm64 => ["ios", "ios_arm64"]
+        .IosSimArm64 => ["ios-sim", "ios_sim_arm64", "iphonesimulator-arm64"]
+        .AndroidArm64 => ["android", "android_arm64", "android-arm64-v8a"]
+        .AndroidX64 => ["android-x86_64", "android_x86_64"]
+        .LinuxX64 => ["linux", "linux-x86_64", "linux_x86_64"]
+        .LinuxArm64 => ["linux_arm64", "linux-aarch64"]
+        .WindowsX64 => ["windows", "windows-x86_64", "windows_x86_64", "win32-x86_64"]
+        .WindowsArm64 => ["windows_arm64", "win32-arm64", "windows-aarch64"]
+        .Wasm32 => ["wasm32-unknown-unknown"]
+    }
+}
+
+/// Names of mx for what verx is to do later.
+const LATER: [str; 9] = ["web", "browser", "wasm", "js", "ssg", "worker", "workerd", "cloudflare", "cf-worker"]
+
+/// Reads the name of a target.
+pub fn Target.parse(text: str) -> Target fails { Trouble } {
+    let asked = std.text.ascii_lower_str(text.trim())
+    let all = std.text.join([t.name() for t in targets()], ", ")
+    if asked == "" { fail Trouble { what: "no target was named", fix: "The targets are $all." } }
+    let near = ""
+    let least: u64 = 4
+    for t in targets() {
+        let names = other_names(t)
+        names.push(t.name())
+        for n in names {
+            if n == asked { return t }
+            if std.text.damerau_levenshtein(asked, n, 3) is .Some(d) && d < least { least = d; near = t.name() }
+        }
+    }
+    for l in LATER { if l == asked { fail Trouble { what: "verx cannot build for $asked yet", fix: "The targets that there are: $all." } } }
+    fail Trouble { what: "there is no target \"$text\"", fix: if near == "" { "The targets are $all." } else { "Did you mean $near? The targets are $all." } }
+}
+
+pub fn Target.family(t: Target) -> Family {
+    match t {
+        .MacArm64 | .MacX64 => .MacOs
+        .IosArm64 | .IosSimArm64 => .Ios
+        .AndroidArm64 | .AndroidX64 => .Android
+        .LinuxX64 | .LinuxArm64 => .Linux
+        .WindowsX64 | .WindowsArm64 => .Windows
+        .Wasm32 => .Wasm
+    }
+}
+
+pub fn Target.arch(t: Target) -> Arch {
+    match t {
+        .MacX64 | .AndroidX64 | .LinuxX64 | .WindowsX64 => .X64
+        .MacArm64 | .IosArm64 | .IosSimArm64 | .AndroidArm64 | .LinuxArm64 | .WindowsArm64 | .Wasm32 => .Arm64
+    }
+}
+
+/// The oldest system that the bindings and Blood are for: macOS, iOS, the API level of Android, or glibc.
+pub fn Target.oldest(t: Target) -> str {
+    match t.family() { .MacOs => "15.0", .Ios => "18.0", .Android => "28", .Linux => "2.28", .Windows | .Wasm => "" }
+}

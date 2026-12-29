@@ -1,0 +1,69 @@
+/// What we write, read by the tools of the system.
+namespace bundles
+
+/// Runs a script of the shell with `$$1` being the folder. What it prints, or how it failed.
+fn shell(script: str, dir: str) -> str needs { std.sys.Process } {
+    let c = std.sys.command("/bin/sh")
+    for a in ["-euc", script.clone(), "sh", dir.clone()] { std.sys.arg(mut c, a) }
+    try { let out = std.sys.Process.run_status(c)?; "${out.stdout}${out.stderr}" } catch { e => "failed: $e" }
+}
+
+/// With a file that is written in several pieces.
+fn large(dir: str) -> Tree needs { std.sys.Fs } fails { Wrong, std.sys.IoError } {
+    let t = small()?
+    let seed = 7u32
+    let data: Vec<u8> = []
+    for i in 0..9000001u64 {
+        if i % 3 == 0 { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223) }
+        data.push((seed >> 24).to_u8())
+    }
+    std.sys.Fs.write("$dir/large", data)?
+    t.file("lib/large", "$dir/large")?
+    t
+}
+
+test "tar, unzip, ditto and ar unpack what was packed" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } { provide { Disk.Live } {
+        let dir = std.os.temp_dir("tmp", "bundles")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let t = large(dir)?
+        t.write_to("$dir/disk")?
+        t.write_zip("$dir/a.zip")?
+        t.write_tar_gz("$dir/a.tar.gz")?
+        t.write_deb(deb(), "$dir/a.deb")?
+        assert shell("cd \"$$1\"; mkdir tar deb zip; tar xzf a.tar.gz -C tar; diff -r disk tar; ls -l tar/bin/run disk/bin/run | cut -c1-10; readlink tar/share/run; disk/share/run", dir) == "-rwxr-xr-x\n-rwxr-xr-x\n../bin/run\nit runs\n"
+        assert shell("cd \"$$1\"; unzip -tq a.zip >/dev/null; unzip -q a.zip -d zip; diff -r disk zip; readlink zip/share/run; zip/share/run", dir) == "../bin/run\nit runs\n"
+        assert shell("cd \"$$1/deb\"; ar x ../a.deb; cat debian-binary; mkdir c d; tar xzf control.tar.gz -C c; tar xzf data.tar.gz -C d; diff -r ../disk d; ls c; ar t ../a.deb", dir) == "2.0\ncontrol\nmd5sums\ndebian-binary\ncontrol.tar.gz\ndata.tar.gz\n"
+        if std.os.target() is .MacOs {
+            assert shell("cd \"$$1\"; mkdir ditto; ditto -xk a.zip ditto; diff -r disk ditto; ls -l ditto/bin/run | cut -c1-10", dir) == "-rwxr-xr-x\n"
+            assert shell("cd \"$$1/deb/d\"; while read -r sum name; do [ \"$$(md5 -q \"$$name\")\" = \"$$sum\" ] || echo \"$$name\"; done < ../c/md5sums; wc -l < ../c/md5sums | tr -d ' '", dir) == "4\n"
+        }
+    } }
+}
+
+fn drawn() -> Icon {
+    let pixels: Vec<u8> = []
+    for y in 0..1024u32 { for x in 0..1024u32 { pixels.push((x / 4).to_u8()); pixels.push((y / 4).to_u8()); pixels.push(90); pixels.push(if x < 100 { 0 } else { 255 }) } }
+    Icon { picture: image.Image { w: 1024, h: 1024, pixels: move pixels } }
+}
+
+test "icons are read by what Apple has for them" {
+    let i = drawn()
+    let ico = i.ico()?
+    assert ico[2] == 1 && ico[4] == 7 && ico[6] == 16 && ico[6 + 96] == 0
+    assert (try { let _ = Icon.read(i.png(512)?, "a.png")?; "" } catch { w => w.text.clone() }).contains("512 × 512")
+    assert (try { let _ = Icon.read([1u8, 2], "a.png")?; "" } catch { w => w.text.clone() }).contains("a.png")
+    let _ = Icon.read(i.png(1024)?, "a.png")?
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.os.Libc } { provide { Disk.Live } {
+        let dir = std.os.temp_dir("tmp", "bundles")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let t = Tree.new()
+        t.bytes("a.icns", i.icns()?)?
+        t.bytes("a.ico", ico.clone())?
+        t.take(i.phone()?, "phone")?
+        t.write_to("$dir/i")?
+        assert shell("cd \"$$1/i\"; iconutil -c iconset a.icns; ls a.iconset; sips -g pixelWidth a.iconset/icon_16x16@2x.png a.iconset/icon_512x512@2x.png | grep -o '[0-9]*$$'; sips -g format a.ico | grep -o ' ico$$'; sips -g pixelWidth phone/AppIcon60x60@3x.png | grep -o '[0-9]*$$'", dir) == "icon_128x128.png\nicon_128x128@2x.png\nicon_16x16@2x.png\nicon_256x256.png\nicon_256x256@2x.png\nicon_32x32@2x.png\nicon_512x512.png\nicon_512x512@2x.png\n32\n1024\n ico\n180\n"
+    } }
+}

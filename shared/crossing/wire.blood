@@ -1,0 +1,140 @@
+/// Values as bytes: numbers as they lie in memory, a length before what has one, a number before a variant. Nothing in the bytes says what they are:
+/// that both ends mean the same is said by `Op.id`.
+namespace crossing
+
+/// The bytes are not what was asked for.
+@derive(Copy, Eq, Show)
+pub struct Damaged {}
+
+pub struct Writer { pub bytes: Vec<u8> = [] }
+
+/// Reads what the other side wrote, which may be anything: it never reads outside, and never makes room for more than there are bytes.
+pub struct Reader { bytes: Vec<u8>, at: u64 = 0, looks: bool = false, held: u64 = 0 }
+/// How much memory the lists of one message may take. What is a byte in it can be a hundred here.
+priv const MOST_HELD: u64 = 268_435_456
+pub fn Reader.of(move bytes: Vec<u8>) -> Reader { Reader { bytes } }
+pub fn Reader.is_done(r: Reader) -> bool { r.at == r.bytes.len() }
+pub fn Reader.place(r: Reader) -> u64 { r.at }
+/// Goes over what comes next if it is `same`.
+pub fn Reader.goes_over(mut r: Reader, same: [u8]) -> bool {
+    if same.len() > r.bytes.len() - r.at || r.bytes[r.at..r.at + same.len()] != same { return false }
+    r.at += same.len()
+    true
+}
+
+priv fn Reader.next(mut r: Reader, n: u64) -> u64 fails { Damaged } {
+    if n > r.bytes.len() - r.at { fail Damaged {} }
+    let at = r.at
+    r.at += n
+    at
+}
+
+/// What can go across. Most types need no word: `Crosses` looks into structs and enums by itself, also into those of other packages. Derive it for a type that
+/// contains itself, or that has private fields.
+@deriver(derive_wire, uses: [Damaged, Writer, Reader, put, take, put_many, take_many, put_count, put_count_of, take_count_of, put_tag, take_tag, empty, add, std.Vec, put_piece, take_bytes])
+pub trait Wire {
+    fn put(v: Self, mut w: Writer)
+    fn take(mut r: Reader) -> Self from {} fails { Damaged }
+    /// The type in full, as a sum: with the same one the bytes mean the same. 0 for one that is written by hand.
+    fn kind() -> u64 { 0 }
+}
+
+@inline(never) pub fn put<T: Wire>(v: T, mut w: Writer) { Wire.put(v, mut w) }
+@inline(never) pub fn take<T: Wire>(mut r: Reader) -> T fails { Damaged } { Wire.take(mut r)? }
+
+@inline(never) pub fn put_count<T>(v: Vec<T>, mut w: Writer) { w.bytes.push_u32_le(v.len().to_u32()) }
+@inline(never) pub fn put_count_of<T>(v: [T], mut w: Writer) { w.bytes.push_u32_le(v.len().to_u32()) }
+/// The same for a list, which is to have room for them all.
+@inline(never) pub fn take_count_of<T>(mut r: Reader) -> u64 fails { Damaged } {
+    let n = take_count(mut r)?
+    r.holds(n * std.mem.size_of<T>())?
+    n
+}
+/// Counts memory that is made for what is read. Whoever reads lists by hand calls it too.
+pub fn Reader.holds(mut r: Reader, bytes: u64) fails { Damaged } {
+    if bytes > MOST_HELD - r.held { fail Damaged {} }
+    r.held += bytes
+}
+/// Each has a byte at least, so a damaged number asks for no more than there is.
+@inline(never) pub fn take_count(mut r: Reader) -> u64 fails { Damaged } {
+    let at = r.next(4)?
+    let n = std.bytes.load_u32_le(r.bytes.view_of(), at).to_u64()
+    if n > r.bytes.len() - r.at { fail Damaged {} }
+    n
+}
+@inline(never) pub fn put_tag(n: u64, mut w: Writer) { if n < 255 { w.bytes.push(n.to_u8()) } else { w.bytes.push(255); w.bytes.push_u32_le(n.to_u32()) } }
+@inline(never) pub fn take_tag(mut r: Reader) -> u64 fails { Damaged } {
+    let at = r.next(1)?
+    let n = r.bytes[at].to_u64()
+    if n < 255 { return n }
+    let more = r.next(4)?
+    std.bytes.load_u32_le(r.bytes.view_of(), more).to_u64()
+}
+pub fn empty<T>() -> Vec<T> { [] }
+pub fn add<T>(mut to: Vec<T>, move x: T) { to.push(move x) }
+
+pub fn put_many<T: Wire>(v: [T], mut w: Writer) { put_count_of(v, mut w); for x in v { Wire.put(x, mut w) } }
+pub fn take_many<T: Wire>(mut r: Reader) -> Vec<T> fails { Damaged } {
+    let n = take_count_of<T>(mut r)?
+    let out: Vec<T> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(Wire.take(mut r)?) }
+    out
+}
+/// Bytes in one piece.
+pub fn put_bytes(v: [u8], mut w: Writer) { w.bytes.push_u32_le(v.len().to_u32()); w.bytes.push_bytes(v) }
+@inline(never) pub fn put_piece(v: Vec<u8>, mut w: Writer) { put_bytes(v.view_of(), mut w) }
+@inline(never) pub fn take_bytes(mut r: Reader) -> Vec<u8> fails { Damaged } {
+    let n = take_count(mut r)?
+    let at = r.next(n)?
+    r.bytes.view_range(at, at + n).to_vec()
+}
+
+impl Wire for bool {
+    fn put(v: bool, mut w: Writer) { w.bytes.push(if v { 1 } else { 0 }) }
+    fn take(mut r: Reader) -> bool fails { Damaged } { let at = r.next(1)?; match r.bytes[at] { 0 => false, 1 => true, _ => fail Damaged {} } }
+}
+impl Wire for u8 {
+    fn put(v: u8, mut w: Writer) { w.bytes.push(v) }
+    fn take(mut r: Reader) -> u8 fails { Damaged } { let at = r.next(1)?; r.bytes[at] }
+}
+impl Wire for u16 {
+    fn put(v: u16, mut w: Writer) { w.bytes.push((v & 255).to_u8()); w.bytes.push((v >> 8).to_u8()) }
+    fn take(mut r: Reader) -> u16 fails { Damaged } { let at = r.next(2)?; r.bytes[at].to_u16() | r.bytes[at + 1].to_u16() << 8 }
+}
+impl Wire for u32 {
+    fn put(v: u32, mut w: Writer) { w.bytes.push_u32_le(v) }
+    fn take(mut r: Reader) -> u32 fails { Damaged } { let at = r.next(4)?; std.bytes.load_u32_le(r.bytes.view_of(), at) }
+}
+impl Wire for u64 {
+    fn put(v: u64, mut w: Writer) { w.bytes.push_u64_le(v) }
+    fn take(mut r: Reader) -> u64 fails { Damaged } { let at = r.next(8)?; std.bytes.load_u64_le(r.bytes.view_of(), at) }
+}
+impl Wire for i8 {
+    @overflow(wrap) fn put(v: i8, mut w: Writer) { Wire.put(v.to_u8(), mut w) }
+    @overflow(wrap) fn take(mut r: Reader) -> i8 fails { Damaged } { let v: u8 = Wire.take(mut r)?; v.to_i8() }
+}
+impl Wire for i16 {
+    @overflow(wrap) fn put(v: i16, mut w: Writer) { Wire.put(v.to_u16(), mut w) }
+    @overflow(wrap) fn take(mut r: Reader) -> i16 fails { Damaged } { let v: u16 = Wire.take(mut r)?; v.to_i16() }
+}
+impl Wire for i32 {
+    @overflow(wrap) fn put(v: i32, mut w: Writer) { Wire.put(v.to_u32(), mut w) }
+    @overflow(wrap) fn take(mut r: Reader) -> i32 fails { Damaged } { let v: u32 = Wire.take(mut r)?; v.to_i32() }
+}
+impl Wire for i64 {
+    @overflow(wrap) fn put(v: i64, mut w: Writer) { Wire.put(v.to_u64(), mut w) }
+    @overflow(wrap) fn take(mut r: Reader) -> i64 fails { Damaged } { let v: u64 = Wire.take(mut r)?; v.to_i64() }
+}
+impl Wire for f32 {
+    fn put(v: f32, mut w: Writer) { Wire.put(v.to_bits(), mut w) }
+    fn take(mut r: Reader) -> f32 fails { Damaged } { let v: u32 = Wire.take(mut r)?; std.f32.from_bits(v) }
+}
+impl Wire for f64 {
+    fn put(v: f64, mut w: Writer) { Wire.put(v.to_bits(), mut w) }
+    fn take(mut r: Reader) -> f64 fails { Damaged } { let v: u64 = Wire.take(mut r)?; std.f64.from_bits(v) }
+}
+impl Wire for str {
+    fn put(v: str, mut w: Writer) { put_bytes(std.bytes.of_str(v), mut w) }
+    /// Bytes that are no text become signs that say so.
+    fn take(mut r: Reader) -> str fails { Damaged } { std.text.from_utf8_lossy(take_bytes(mut r)?.view_of()) }
+}

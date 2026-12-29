@@ -1,0 +1,48 @@
+/// Dates as property lists write them: `2026-12-27T08:00:00Z`.
+namespace plist
+
+const DAY: i64 = 86_400
+/// The first second of the year 1 and of the year 10000: four digits hold no more.
+const FIRST: i64 = -62_135_596_800
+const END: i64 = 253_402_300_800
+
+fn date_in_range(seconds: i64) -> bool { seconds >= FIRST && seconds < END }
+
+fn two(text: [u8], at: u64) -> Option<i64> {
+    let zero: u8 = '0'
+    if text[at] < '0' || text[at] > '9' || text[at + 1] < '0' || text[at + 1] > '9' { return .None }
+    .Some((text[at] - zero).to_i64() * 10 + (text[at + 1] - zero).to_i64())
+}
+
+fn parse_date(text: str) -> Option<i64> {
+    if text.len() != 20 { return .None }
+    let b = std.bytes.of_str(text)
+    let t = b.view_of()
+    if t[10] != 'T' || t[13] != ':' || t[16] != ':' || t[19] != 'Z' { return .None }
+    let day = std.time.parse_date(std.bytes.to_str(t[0..10]) ?? (return .None)) ?? (return .None)
+    let hour = two(t, 11)?
+    let minute = two(t, 14)?
+    let second = two(t, 17)?
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    let whole = std.time.days_from_civil(day) * DAY + hour * 3600 + minute * 60 + second
+    if date_in_range(whole) { .Some(whole) } else { .None }
+}
+
+fn push_two(mut out: str, n: i64) {
+    if n < 10 { out.push("0") }
+    out.push_i64(n)
+}
+
+fn show_date(seconds: i64) -> str {
+    let within = seconds % DAY
+    if within < 0 { within += DAY }
+    let out = std.time.format_date(std.time.civil_from_days((seconds - within) / DAY))
+    out.push("T")
+    push_two(mut out, within / 3600)
+    out.push(":")
+    push_two(mut out, within / 60 % 60)
+    out.push(":")
+    push_two(mut out, within % 60)
+    out.push("Z")
+    out
+}

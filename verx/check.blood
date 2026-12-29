@@ -1,0 +1,131 @@
+/// What can be told of an app before anything is built.
+namespace verx
+
+@derive(Eq, Copy, Show)
+enum Severity { Ok, Warn, Error }
+
+@derive(Eq, Show)
+struct Finding { severity: Severity, category: str, message: str, hint: str = "" }
+
+struct Findings { all: Vec<Finding> = [] }
+
+fn Findings.ok(mut f: Findings, category: str, message: str) { f.all.push(Finding { severity: .Ok, category: category.clone(), message: message.clone() }) }
+
+fn Findings.warn(mut f: Findings, category: str, message: str, hint: str) { f.all.push(Finding { severity: .Warn, category: category.clone(), message: message.clone(), hint: hint.clone() }) }
+
+fn Findings.error(mut f: Findings, category: str, message: str, hint: str) { f.all.push(Finding { severity: .Error, category: category.clone(), message: message.clone(), hint: hint.clone() }) }
+
+fn Findings.count(f: Findings, s: Severity) -> u64 {
+    let n = 0u64
+    for x in f.all { if x.severity == s { n += 1 } }
+    n
+}
+
+/// The entries that the file names, each with its key.
+fn entries(e: verx_config.Entry) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if e.default is .Some(p) { out.push(("default", p.clone())) }
+    if e.macos is .Some(p) { out.push(("macos", p.clone())) }
+    if e.ios is .Some(p) { out.push(("ios", p.clone())) }
+    if e.android is .Some(p) { out.push(("android", p.clone())) }
+    if e.linux is .Some(p) { out.push(("linux", p.clone())) }
+    if e.windows is .Some(p) { out.push(("windows", p.clone())) }
+    if e.server is .Some(p) { out.push(("server", p.clone())) }
+    out
+}
+
+/// What the file says, compared with the files it names.
+fn look(p: Project) -> Findings needs { std.sys.Fs } {
+    let f = Findings {}
+    let c = p.config
+    f.ok("app", "${c.app.name} ${c.app.version} (${c.app.build}), ${c.app.id}")
+    let starts = entries(c.entry)
+    if starts.is_empty() && c.server.hosts is .None && c.entry.web is .None { f.error("entry", "no system has an entry", "say in \"entry\" which folder starts the app, such as \"macos\": \"cmd/macos\"") }
+    for (key, path) in starts {
+        if there(beside(p.folder, "$path/package.blood")) { f.ok("entry", "$key: $path") } else { f.error("entry", "\"entry.$key\" is $path, but there is no package in that folder", "it needs a package.blood") }
+    }
+    for (key, path) in [("web", or(c.entry.web, "")), ("ssg", or(c.entry.ssg, "")), ("worker", or(c.entry.worker, ""))] {
+        if !path.is_empty() { f.warn("entry", "\"entry.$key\" is not used yet", "verx cannot build for it so far") }
+    }
+    if c.app.icon is .Some(icon) { if there(beside(p.folder, icon)) { f.ok("icon", icon) } else { f.error("icon", "\"app.icon\" is $icon, but there is no such file", "") } }
+    for a in c.app.assets { if !there(beside(p.folder, a)) { f.error("assets", "\"app.assets\" names $a, but there is no such file", "") } }
+    for a in c.server.assets { if !there(beside(p.folder, a)) { f.error("assets", "\"server.assets\" names $a, but there is no such file", "") } }
+    for a in c.server.private { if !there(beside(p.folder, "$a/package.blood")) { f.error("server", "\"server.private\" names $a, but there is no package in that folder", "") } }
+    for (key, path) in [("apple.macos.info_plist_merge", or(c.apple.macos.info_plist_merge, "")), ("apple.ios.info_plist_merge", or(c.apple.ios.info_plist_merge, "")), ("apple.ios.mobileprovision", or(c.apple.ios.mobileprovision, ""))] {
+        if !path.is_empty() && !there(beside(p.folder, path)) { f.error("apple", "\"$key\" is $path, but there is no such file", "") }
+    }
+    look_at_extensions(mut f, p)
+    let may = verx_config.allowed(c.capabilities.allow, c.capabilities.reasons)
+    for need in may.without_reason { f.warn("capabilities", "\"$need\" has no reason, so people are asked with a sentence of ours", "say why in \"capabilities.reasons\": { \"$need\": \"…\" }") }
+    if c.entry.android is .Some(_) && !verx_config.is_android_id(c.android.id) { f.error("android", "\"${c.android.id}\" cannot be the id of an app for Android", "give one in \"android.application_id\"") }
+    if c.linux.formats.contains("deb") && c.entry.linux is .Some(_) && c.linux.maintainer.is_empty() { f.error("linux", "a deb names who maintains it", "say it in \"linux.maintainer\": \"Name <address>\"") }
+    if c.app.channel == .Store { store(mut f, c) }
+    f
+}
+
+/// What the stores send back.
+fn store(mut f: Findings, c: verx_config.Config) {
+    if c.app.id.starts_with("com.example.") { f.error("store", "no store takes the id ${c.app.id}", "") }
+    if c.entry.macos is .Some(_) && !c.apple.macos.hardened_runtime { f.error("store", "\"apple.macos.hardened_runtime\" has to be true for a store", "") }
+    if c.entry.android is .Some(_) && c.android.target_sdk < 35 { f.error("store", "\"android.target_sdk\" is ${c.android.target_sdk}, and Google Play takes 35 or more", "") }
+    if c.entry.ios is .Some(_) && c.app.icon is .None && c.apple.assets_car is .None { f.error("store", "an app for iPhone needs an icon", "name one in \"app.icon\"") }
+    let ats = c.apple.ios.info_plist.get_view("NSAppTransportSecurity")
+    if ats is .Some(a) && a.get_view("NSAllowsArbitraryLoads") is .Some(.Bool { value: true }) { f.warn("store", "the app for iPhone allows connections without encryption to everywhere", "Apple asks why") }
+}
+
+fn Severity.word(s: Severity) -> str { match s { .Ok => "ok", .Warn => "warn", .Error => "error" } }
+
+fn Findings.json(f: Findings, ok: bool) -> str {
+    let rows: Vec<str> = []
+    for x in f.all { rows.push("    { \"severity\": \"${x.severity.word()}\", \"category\": ${quoted(x.category)}, \"message\": ${quoted(x.message)}, \"hint\": ${quoted(x.hint)} }") }
+    "{\n  \"ok\": $ok,\n  \"errors\": ${f.count(.Error)},\n  \"warnings\": ${f.count(.Warn)},\n  \"passed\": ${f.count(.Ok)},\n  \"findings\": [\n${std.text.join(rows, ",\n")}\n  ]\n}"
+}
+
+/// What the packages of the app ask of Apple's systems. Without Blood that cannot be told.
+fn Findings.asked(mut f: Findings, p: Project) needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } {
+    let ways: [(verx_toolchain.Target, str); 2] = [(.MacArm64, "macos"), (.IosArm64, "ios")]
+    let idle: Vec<Option<Vec<str>>> = []
+    for (t, name) in ways {
+        let entry = or(if name == "ios" { p.config.entry.ios } else { p.config.entry.macos }, or(p.config.entry.default, ""))
+        if entry.is_empty() || !there(beside(p.folder, "$entry/package.blood")) { continue }
+        try {
+            let phone = name == "ios"
+            let j = join(bringers(program_folders(p, t)?)?, p.config.capabilities, phone, own_keys(p, phone)?)?
+            for (what, by) in j.because { f.ok("capabilities", "$name: $what, for ${std.text.join(by, ", ")}") }
+            for (key, word, by) in j.missing { f.error("capabilities", "$name: $by asks people for something, and the app does not say what for: $key", "write a sentence in \"capabilities.reasons\": { \"$word\": \"…\" }") }
+            idle.push(.Some(j.idle.clone()))
+        } catch { e => { idle.push(.None); f.warn("capabilities", "$name: what the packages ask for cannot be told: ${e.text}", e.hint) } }
+    }
+    for w in idle_in_all(idle) { f.warn("capabilities", "no package of the app asks for \"$w\", so nobody reads the reason", "") }
+}
+
+/// What is idle on every system. The reasons are the same for all of them, and one may have pages that another has not. Nothing, if it is not known of one.
+fn idle_in_all(of: [Option<Vec<str>>]) -> Vec<str> {
+    let out: Option<Vec<str>> = .None
+    for one in of {
+        let there = one ?? return []
+        out = if out is .Some(before) { .Some([w.clone() for w in before if there.contains(w)]) } else { .Some(there.clone()) }
+    }
+    out ?? []
+}
+
+fn check(m: Manner, o: CheckArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    let p = Project.open(o.place)?
+    let f = look(p)
+    f.pictures(p)
+    f.served(p)
+    f.asked(p)
+    f.hosts(p)
+    f.apart(p)
+    f.layout(p)
+    let bad = f.count(.Error) > 0 || (o.strict && f.count(.Warn) > 0)
+    if m.json { report(f.json(!bad))? } else {
+        for x in f.all {
+            let color = match x.severity { .Ok => "32", .Warn => "33", .Error => "31" }
+            report("${m.paint(color, "[${x.severity.word()}]")} ${x.category}: ${x.message}")?
+            if !x.hint.is_empty() { report("       ${x.hint}")? }
+        }
+        report("${f.count(.Error)} errors, ${f.count(.Warn)} warnings")?
+    }
+    if bad { 1u8 } else { 0u8 }
+}

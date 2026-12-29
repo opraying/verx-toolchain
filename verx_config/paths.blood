@@ -1,0 +1,13 @@
+/// All of verx writes paths with `/`, which Windows understands as well. What Windows says of itself has `\`, and is changed where it comes in.
+namespace verx_config
+
+pub fn slashed(path: str) -> str { slashed_in(std.path.host_flavor(), path) }
+
+fn slashed_in(of: std.path.PathFlavor, path: str) -> str {
+    // Anywhere else `\` is a letter like any other.
+    if of is .Posix { return path.clone() }
+    let plain = path.replace("\\", "/")
+    // The long way to write a path, which allows no slashes.
+    if plain.starts_with("//?/UNC/") { return "//${plain[8..plain.len()]}" }
+    if plain.starts_with("//?/") { plain[4..plain.len()].clone() } else { plain }
+}

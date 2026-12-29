@@ -1,0 +1,91 @@
+/// The extensions of an app for Apple's systems: second programs in its package, each with an id, entitlements and a signature of its own.
+///
+/// An extension goes the way of an app: it is a `Project` made of that of the app, so that everything that builds, asks and signs
+/// need not know of it.
+namespace verx
+
+/// Those that there are for this system.
+fn Project.extensions(p: Project, t: verx_toolchain.Target) -> Vec<Project> {
+    let out: Vec<Project> = []
+    for e in p.config.apple.extensions {
+        let entry = match t.family() { .MacOs => or(e.macos, ""), .Ios => or(e.ios, ""), _ => "" }
+        if entry.is_empty() { continue }
+        let one = p.clone()
+        one.extension = .Some(e.clone())
+        one.privacy = []
+        let c = one.config.app.clone()
+        one.config.app.id = "${c.id}.${e.key}"
+        one.config.app.slug = "${c.slug}-${e.key}"
+        if !e.name.is_empty() { one.config.app.name = e.name.clone() }
+        // The system shows it with the icon of the app; and files of the app are not there for it.
+        one.config.app.icon = .None
+        one.config.app.assets = []
+        one.config.app.resources = .None
+        one.config.guest = .None
+        one.config.capabilities.allow = []
+        one.config.entry = verx_config.Entry { model: .Native, default: .Some(entry), macos: .None, ios: .None, android: .None, linux: .None, windows: .None, web: .None, ssg: .None, worker: .None, server: .None }
+        one.config.apple.extensions = []
+        one.config.apple.ios.entitlements = e.entitlements.clone()
+        one.config.apple.ios.info_plist = e.info_plist.clone()
+        one.config.apple.ios.info_plist_merge = .None
+        one.config.apple.ios.mobileprovision = match e.mobileprovision { .Some(f) => .Some(f.clone()), .None => .None }
+        // macOS starts none without a sandbox.
+        one.config.apple.macos.entitlements = bundles.merged(flags(["com.apple.security.app-sandbox"]), e.entitlements)
+        one.config.apple.macos.info_plist = e.info_plist.clone()
+        one.config.apple.macos.info_plist_merge = .None
+        out.push(one)
+    }
+    out
+}
+
+fn flags(keys: [str]) -> std.json.Value {
+    let o = std.json.object()
+    for k in keys { o.push(k, std.json.Value.Bool { value: true }) }
+    (move o).finish()
+}
+
+const GROUPS: str = "com.apple.security.application-groups"
+
+/// Entitlements with the folders that the app shares with its extensions. What `own` says itself stays.
+fn with_groups(own: std.json.Value, groups: Vec<str>) -> std.json.Value {
+    if groups.is_empty() { return own.clone() }
+    let all: Vec<std.json.Value> = [std.json.Value.Str { value: g.clone() } for g in groups]
+    let o = std.json.object()
+    o.push(GROUPS, std.json.Value.List { items: all.items })
+    if own is .Object { .. } { bundles.merged((move o).finish(), own) } else { (move o).finish() }
+}
+
+/// Where an extension lies in the app, as `signing` names it: from the folder of the app.
+fn Project.place(p: Project, t: verx_toolchain.Target) -> str {
+    if p.extension is .None { return "" }
+    "${if t.family() is .Ios { "" } else { "Contents/" }}PlugIns/${p.config.app.slug}.appex"
+}
+
+/// The variable that names the provisioning profile: an extension has one of its own.
+fn Project.profile_variable(p: Project) -> str {
+    match p.extension { .Some(e) => "VERX_APPLE_MOBILEPROVISION_${std.text.ascii_upper_str(e.key).replace("-", "_")}", .None => "VERX_APPLE_MOBILEPROVISION" }
+}
+
+/// And the key in verx.jsonc.
+fn Project.profile_key(p: Project) -> str { match p.extension { .Some(e) => "apple.extensions.${e.key}.mobileprovision", .None => "apple.ios.mobileprovision" } }
+
+/// What the variables say for this program.
+fn Project.papers(p: Project) -> Papers needs { std.sys.Env } {
+    let out = Papers.told()
+    out.profile = told(p.profile_variable())
+    out
+}
+
+/// What the file says of extensions, compared with the folders it names.
+fn look_at_extensions(mut f: Findings, p: Project) needs { std.sys.Fs } {
+    for e in p.config.apple.extensions {
+        for (system, path, app) in [("macos", or(e.macos, ""), or(p.config.entry.macos, or(p.config.entry.default, ""))), ("ios", or(e.ios, ""), or(p.config.entry.ios, or(p.config.entry.default, "")))] {
+            if path.is_empty() { continue }
+            let key = "apple.extensions.${e.key}.$system"
+            if !there(beside(p.folder, "$path/package.blood")) { f.error("extensions", "\"$key\" is $path, but there is no package in that folder", "it needs a package.blood") }
+            else if app.is_empty() { f.error("extensions", "\"$key\" is $path, but there is no app for that system which it could be in", "name one in \"entry.$system\"") }
+            else { f.ok("extensions", "${e.key} for $system: $path") }
+        }
+        if e.mobileprovision is .Some(file) && !there(beside(p.folder, file)) { f.error("extensions", "\"apple.extensions.${e.key}.mobileprovision\" is $file, but there is no such file", "") }
+    }
+}

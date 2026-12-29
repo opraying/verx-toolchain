@@ -1,0 +1,154 @@
+/// Packages taken apart again, in memory: nothing is unpacked to a disk, mounted or run.
+namespace bundles
+
+/// One file or link of a package that was read. Folders are not listed.
+@derive(Eq, Show)
+pub struct Found {
+    pub path: str
+    /// Where a link leads.
+    pub link: Option<str> = .None
+    pub mode: u32 = PLAIN
+    pub data: Vec<u8> = []
+}
+
+/// More than any app here has. It ends an archive that was made to fill the memory.
+const MOST_READ: u64 = 2147483648
+
+fn damaged(what: str) -> Wrong { wrong("the $what is damaged or cut off") }
+
+fn u16_at(b: [u8], at: u64) -> Option<u64> { let p = part(b, at, 2)?; .Some(p[0].to_u64() | p[1].to_u64() << 8) }
+
+fn u32_at(b: [u8], at: u64) -> Option<u64> { .Some(u16_at(b, at)? | u16_at(b, at + 2)? << 16) }
+
+/// A number with its highest byte first, as Apple's formats have it.
+fn be_at(b: [u8], at: u64, bytes: u64) -> Option<u64> {
+    let n = 0u64
+    for x in part(b, at, bytes)? { n = n << 8 | x.to_u64() }
+    .Some(n)
+}
+
+fn part(b: [u8], at: u64, size: u64) -> Option<[u8]> { if at > b.len || size > b.len - at { .None } else { .Some(b[at..at + size]) } }
+
+/// A path without `./` before it and `/` behind it.
+fn bare(path: str) -> str {
+    let out = path.clone()
+    while out.starts_with("./") { out = out[2..].clone() }
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// Reads a zip, and with it an .ipa.
+pub fn read_zip(b: [u8]) -> Vec<Found> fails { Wrong } { zip_files(b)? ?? (fail damaged("zip")) }
+
+/// What the list at the end of a zip says of one file: how and where it lies.
+struct ZipEntry { path: str, how: u64, crc: u64, packed: u64, size: u64, mode: u32, local: u64 }
+
+fn zip_list(b: [u8]) -> Option<Vec<ZipEntry>> fails { Wrong } {
+    // The list of its files is at the end, before a remark of 65535 bytes at most.
+    if b.len < 22 { return .None }
+    let at = b.len - 22
+    while u32_at(b, at)? != 0x06054b50 {
+        if at == 0 || b.len - at > 65557 { return .None }
+        at -= 1
+    }
+    let (count, start) = (u16_at(b, at + 10)?, u32_at(b, at + 16)?)
+    if count == 65535 || start == MOST { fail wrong("the zip has more files or bytes than verx reads (Zip64)") }
+    let out: Vec<ZipEntry> = []
+    let (next, sum) = (start, 0u64)
+    for _ in 0..count {
+        if u32_at(b, next)? != 0x02014b50 { return .None }
+        let (flags, how, crc) = (u16_at(b, next + 8)?, u16_at(b, next + 10)?, u32_at(b, next + 16)?)
+        let (packed, size) = (u32_at(b, next + 20)?, u32_at(b, next + 24)?)
+        let (named, extra, remark) = (u16_at(b, next + 28)?, u16_at(b, next + 30)?, u16_at(b, next + 32)?)
+        let mode = (u32_at(b, next + 38)? >> 16).to_u32()
+        let local = u32_at(b, next + 42)?
+        let path = std.text.from_utf8_lossy(part(b, next + 46, named)?)
+        next += 46 + named + extra + remark
+        if path.ends_with("/") { continue }
+        if flags & 1 != 0 { fail wrong("\"$path\" in the zip has a password") }
+        sum += size
+        if sum > MOST_READ { fail wrong("the zip has more than 2 GB in it") }
+        out.push(ZipEntry { path: bare(path), how, crc, packed, size, mode, local })
+    }
+    .Some(out)
+}
+
+fn zip_files(b: [u8]) -> Option<Vec<Found>> fails { Wrong } {
+    let out: Vec<Found> = []
+    let listed = (zip_list(b)?)?
+    for ZipEntry { path, how, crc, packed, size, mode, local } in listed {
+        // The names before the content may be longer there than in the list.
+        let body = part(b, local + 30 + u16_at(b, local + 26)? + u16_at(b, local + 28)?, packed)?
+        let data = match how {
+            0 => body.to_vec()
+            8 => std.compress.deflate.inflate_raw(body, size) catch { _ => fail damaged("zip") }
+            _ => fail wrong("\"$path\" in the zip is compressed in a way that verx does not read ($how)")
+        }
+        if data.len() != size || std.hash.crc32(data).to_u64() != crc { return .None }
+        out.push(if mode & 0o170000 == 0o120000 { Found { path: path.clone(), link: .Some(std.text.from_utf8_lossy(data)), mode: mode & 0o777 } } else { Found { path: path.clone(), mode: mode & 0o777, data } })
+    }
+    .Some(out)
+}
+
+/// Reads a .tar.gz.
+pub fn read_tar_gz(b: [u8]) -> Vec<Found> fails { Wrong } { read_tar(unzipped(b)?)? }
+
+fn unzipped(b: [u8]) -> Vec<u8> fails { Wrong } {
+    std.compress.gzip.decompress(b, MOST_READ) catch { std.compress.gzip.Error.OutputTooLarge => fail wrong("the archive has more than 2 GB in it"), _ => fail damaged("gzip") }
+}
+
+fn read_tar(plain: [u8]) -> Vec<Found> fails { Wrong } {
+    let r = tar.Reader.new()
+    r.push(plain)
+    r.finish()
+    let out: Vec<Found> = []
+    let wanted = false
+    loop {
+        match r.next() catch { e => fail wrong("the tar archive cannot be read: $e") } {
+            .Entry { header } => {
+                wanted = !(header.kind is .Directory)
+                if wanted { out.push(Found { path: bare(header.path), link: if header.link.is_empty() { .None } else { .Some(header.link.clone()) }, mode: header.mode & 0o777 }) }
+            }
+            .Data { at, len } => if wanted { let n = out.len() - 1; out[n].data.push_bytes(r.buffer()[at..at + len]) }
+            .EntryEnd => {}
+            .End => return out
+            .NeedMore => fail damaged("tar archive")
+        }
+    }
+}
+
+/// A .deb: the names of its three parts, what it says of itself, and its files.
+pub struct Unpacked { pub members: Vec<str>, pub version: str, pub control: str, pub files: Vec<Found> }
+
+/// What `control` says at a key, without the lines that go on below it.
+pub fn Unpacked.says(d: Unpacked, key: str) -> str {
+    for line in d.control.split("\n") { if line.starts_with("$key:") { return line[key.len() + 1..].trim() } }
+    ""
+}
+
+pub fn read_deb(b: [u8]) -> Unpacked fails { Wrong } {
+    let head = part(b, 0, 8) ?? (fail damaged(".deb"))
+    if head != b"!<arch>\n" { fail wrong("this is no .deb: it does not begin as one") }
+    let d = Unpacked { members: [], version: "", control: "", files: [] }
+    let at = 8u64
+    while at < b.len {
+        let row = part(b, at, 60) ?? (fail damaged(".deb"))
+        let name = bare(std.text.from_utf8_lossy(row[0..16]).trim())
+        let size = std.text.parse_u64(std.text.from_utf8_lossy(row[48..58]).trim()) ?? (fail damaged(".deb"))
+        let body = part(b, at + 60, size) ?? (fail damaged(".deb"))
+        at += 60 + size + size % 2
+        if name == "debian-binary" { d.version = std.text.from_utf8_lossy(body).trim() }
+        if name.starts_with("control.tar") { for f in tar_of(name, body)? { if f.path == "control" { d.control = std.text.from_utf8_lossy(f.data) } } }
+        if name.starts_with("data.tar") { d.files = tar_of(name, body)? }
+        d.members.push(name)
+    }
+    if d.control.is_empty() { fail wrong("the .deb has no control file, so it does not say what it is") }
+    d
+}
+
+fn tar_of(name: str, b: [u8]) -> Vec<Found> fails { Wrong } {
+    if name.ends_with(".tar") { return read_tar(b)? }
+    if name.ends_with(".gz") { return read_tar(unzipped(b)?)? }
+    if name.ends_with(".zst") { return read_tar(std.compress.zstd.decompress(b, MOST_READ) catch { _ => fail damaged("zstd") })? }
+    fail wrong("verx does not read $name yet, only .gz and .zst")
+}

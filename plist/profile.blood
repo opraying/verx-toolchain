@@ -1,0 +1,92 @@
+/// Provisioning profiles: a property list that Apple has signed.
+namespace plist
+
+/// What a `.mobileprovision` or `.provisionprofile` allows.
+pub struct Profile {
+    pub name: str
+    pub uuid: str
+    pub team_name: str
+    pub teams: Vec<str>
+    /// `TEAM.com.example.app`, or with a `*` at the end.
+    pub app_id: str
+    /// Seconds since 1970.
+    pub expires: i64
+    /// The devices it is for. None in a profile for the store or for a whole company.
+    pub devices: Vec<str>
+    pub all_devices: bool
+    /// The certificates, in DER, that code with this profile may be signed with.
+    pub certificates: Vec<Vec<u8>>
+    pub entitlements: Value
+}
+
+/// Reads a profile. Only the list is taken out of its envelope: **the signature around it is not checked**, so
+/// what this answers is as good as the place the file came from. The device checks it when it installs.
+pub fn read_profile(bytes: [u8]) -> Profile fails { BadPlist } {
+    let from = std.bytes.find(bytes, 0, bytes.len, b"<?xml")
+    if from == bytes.len { from = std.bytes.find(bytes, 0, bytes.len, b"<plist") }
+    if from == bytes.len { fail BadPlist { why: "no property list in it; this is no provisioning profile" } }
+    let end = std.bytes.find(bytes, from, bytes.len, b"</plist>")
+    if end == bytes.len { fail BadPlist { why: "the property list in it has no end; download the profile again" } }
+    let list = read_xml(bytes[from..end + 8])?
+    let entitlements = if list.at("Entitlements") is .Some(e) { e.to_owned() } else { fail lacks("Entitlements") }
+    let app_id = entitlements.text_at("application-identifier")
+        ?? (entitlements.text_at("com.apple.application-identifier") ?? (fail lacks("Entitlements/application-identifier")))
+    let expires: i64 = 0
+    if list.at("ExpirationDate") is .Some(e) && e is .Date(at) { expires = at } else { fail lacks("ExpirationDate") }
+    let teams = texts_at(list, "TeamIdentifier")
+    if teams.len() == 0 { fail lacks("TeamIdentifier") }
+    Profile {
+        name: list.text_at("Name") ?? (fail lacks("Name"))
+        uuid: list.text_at("UUID") ?? (fail lacks("UUID"))
+        team_name: list.text_at("TeamName") ?? (fail lacks("TeamName"))
+        teams: teams
+        app_id: app_id
+        expires: expires
+        devices: texts_at(list, "ProvisionedDevices")
+        all_devices: list.is_true("ProvisionsAllDevices")
+        certificates: data_at(list, "DeveloperCertificates")
+        entitlements: entitlements
+    }
+}
+
+fn lacks(key: str) -> BadPlist { BadPlist { why: "the provisioning profile has no $key; download it again" } }
+
+fn texts_at(v: Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.at(key) is .Some(found) {
+        if found is .List(items) {
+            for i in items { if i is .Text(t) { out.push(t.clone()) } }
+        }
+    }
+    out
+}
+
+fn data_at(v: Value, key: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if v.at(key) is .Some(found) && found is .List(items) {
+        for i in items { if i is .Data(bytes) { out.push(bytes.clone()) } }
+    }
+    out
+}
+
+/// The team, and the pattern for the bundle's identifier.
+fn halves(app_id: str) -> (str, str) {
+    let dot = app_id.find(".") ?? (return ("", app_id.clone()))
+    (app_id[0..dot].clone(), app_id[dot + 1..].clone())
+}
+
+/// Whether an app with this bundle identifier may use the profile.
+pub fn Profile.allows(p: Profile, bundle_id: str) -> bool {
+    let (_, pattern) = halves(p.app_id)
+    if pattern == "*" || pattern == bundle_id { return true }
+    pattern.ends_with(".*") && bundle_id.starts_with(pattern[0..pattern.len() - 1])
+}
+
+/// The `application-identifier` to sign with: the profile's own, with the bundle's identifier for a `*`.
+pub fn Profile.app_id_for(p: Profile, bundle_id: str) -> str {
+    let (team, pattern) = halves(p.app_id)
+    if team != "" && pattern.ends_with("*") { "$team.$bundle_id" } else { p.app_id.clone() }
+}
+
+/// Whether it is for the App Store and TestFlight: for no devices by name, and not for a whole company.
+pub fn Profile.is_for_store(p: Profile) -> bool { p.devices.len() == 0 && !p.all_devices }

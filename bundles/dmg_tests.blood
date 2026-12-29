@@ -1,0 +1,37 @@
+namespace bundles
+
+fn unfit_for_disk(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let t = Tree.new()
+        t.text(path, "x")?
+        t.write_dmg("Notes", "/a.dmg")?
+        ""
+    } catch { w => w.text.clone() }
+}
+
+test "names that a disk image would change are refused" {
+    provide { std.sys.MemFs } {
+        assert unfit_for_disk("App.app/é.txt").contains("ASCII") && unfit_for_disk("Applications").contains("Applications") && unfit_for_disk("App.app/e.txt").is_empty()
+    }
+}
+
+test "a Mac checks a disk image, mounts it and finds what was packed" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.os.Libc } { provide { Disk.Live } {
+        let dir = std.os.temp_dir("tmp", "bundles")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let t = Tree.new()
+        std.sys.Fs.write("$dir/large", [(i * i >> 7).to_u8() for i in 0..3000001u64])?
+        t.text("Notes.app/Contents/MacOS/notes", "#!/bin/sh\necho it runs\n", PROGRAM)?
+        t.file("Notes.app/Contents/Resources/large", "$dir/large")?
+        t.text("Notes.app/Contents/Resources/none", "")?
+        t.folder("Notes.app/Contents/Resources/empty")?
+        t.link("Notes.app/Contents/run", "MacOS/notes")?
+        // So many that the catalog needs nodes above nodes.
+        for i in 0..900 { t.text("Notes.app/Contents/Resources/many/a file with a long name, so that few are in one node, number $i.TXT", "$i")? }
+        t.write_to("$dir/disk")?
+        t.write_dmg("Notes 1.4", "$dir/a.dmg")?
+        t.write_dmg("Notes 1.4", "$dir/b.dmg")?
+        assert shell("cd \"$$1\"; cmp a.dmg b.dmg; hdiutil verify -quiet a.dmg; disk=$$(hdiutil attach -nomount -readonly a.dmg 2>/dev/null | grep -o '^/dev/disk[0-9]*' | head -1); fsck_hfs -n $$disk >fsck 2>&1 || cat fsck; hdiutil detach -quiet $$disk; grep -c 'appears to be OK' fsck; mkdir m; hdiutil attach -quiet -readonly -nobrowse -mountpoint \"$$PWD/m\" a.dmg; trap 'hdiutil detach -quiet \"$$PWD/m\"' EXIT; diff -r disk/Notes.app m/Notes.app; readlink m/Applications; ls m; m/Notes.app/Contents/run; ls -l m/Notes.app/Contents/MacOS/notes | cut -c1-10", dir) == "1\n/Applications\nApplications\nNotes.app\nit runs\n-rwxr-xr-x\n"
+    } }
+}

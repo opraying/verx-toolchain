@@ -1,0 +1,56 @@
+/// Archives of Linux: .tar.gz and .deb.
+namespace bundles
+
+fn header(item: Item, path: str, size: u64, owner: str) -> tar.Header {
+    let (kind, to) = match item.source {
+        .Folder => (tar.Kind.Directory, "")
+        .Link { to } => (tar.Kind.Symlink, to.clone())
+        .Bytes { .. } | .File { .. } => (tar.Kind.Regular, "")
+    }
+    tar.Header { path: path.clone(), link: to, kind, size, mode: item.mode, uname: owner.clone(), gname: owner.clone() }
+}
+
+fn refused(path: str, e: tar.Error) -> Wrong {
+    match e {
+        .EntryOverrun { .. } | .EntryUnderrun { .. } => wrong("\"$path\" changed while it was packed: try again")
+        _ => wrong("\"$path\" cannot be in a tar archive: $e")
+    }
+}
+
+/// Compresses what is waiting. A gzip may be made of several, one after the other, so an archive is never in memory as a whole.
+fn squeeze(fd: std.os.Fd, mut waiting: Vec<u8>, path: str) needs { std.sys.Fs } fails { Wrong } {
+    let packed = std.compress.gzip.compress(waiting)
+    put(fd, packed, path)?
+    waiting.clear()
+}
+
+/// `top` is put before every path. No times and no numbers of users, so that the same files are the same archive.
+fn Tree.tar_into(t: Tree, fd: std.os.Fd, move w: tar.Writer, top: str, owner: str, folders: bool, path: str) needs { std.sys.Fs } fails { Wrong } {
+    let out: Vec<u8> = []
+    if folders {
+        let all: Vec<str> = [""]
+        for folder in t.folders() { all.push(folder.clone()) }
+        for folder in all {
+            let name = "$top$folder"
+            try { w.write_entry(header(Item { path: name.clone(), source: .Folder, mode: PROGRAM }, name, 0, owner), [], mut out)? } catch { e => fail refused(name, e) }
+        }
+    }
+    for item in t.all {
+        if folders && item.source is .Folder { continue }
+        let name = "$top${item.path}"
+        try { w.begin_entry(header(item, name, item.size()?, owner), mut out)? } catch { Wrong { text } => fail Wrong { text }, e => fail refused(name, e) }
+        item.pieces(|b| {
+            try { w.write_data(b, mut out)? } catch { e => fail refused(name, e) }
+            if out.len() >= PIECE * 4 { squeeze(fd, mut out, path)? }
+        })?
+        try { w.end_entry(mut out)? } catch { e => fail refused(name, e) }
+    }
+    try { (move w).finish(mut out)? } catch { e => fail refused(path, e) }
+    squeeze(fd, mut out, path)?
+}
+
+/// The tree as a .tar.gz at `path`.
+pub fn Tree.write_tar_gz(t: Tree, path: str) needs { std.sys.Fs } fails { Wrong } {
+    t.whole()?
+    whole_file(path, |fd| t.tar_into(fd, tar.Writer.for_format(.Pax, tar.Options.raw()), "", "", false, path)?)?
+}

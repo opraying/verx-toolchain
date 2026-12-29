@@ -1,0 +1,122 @@
+/// DER, the form of certificates, keys and signatures: written strictly, read loosely. The reader of `pkg/tls`
+/// refuses certificates for the critical marks that Apple puts in them; this one only takes them apart.
+namespace signing
+
+/// One value in `src`: its tag, where it begins, where its content begins, and where both end.
+@derive(Copy)
+struct Piece { tag: u8, from: u64, body: u64, end: u64 }
+
+fn piece_at(src: [u8], at: u64, end: u64) -> Option<Piece> {
+    if end > src.len || at + 2 > end { return .None }
+    let size = src[at + 1].to_u64()
+    let body = at + 2
+    if size >= 128 {
+        let octets = size - 128
+        if octets == 0 || octets > 4 || body + octets > end { return .None }
+        size = 0
+        for i in 0..octets { size = size << 8 | src[body + i].to_u64() }
+        body += octets
+    }
+    if size > end - body { return .None }
+    .Some(Piece { tag: src[at], from: at, body: body, end: body + size })
+}
+
+/// The values from `from` to `end`, one after the other. Nothing if they are damaged.
+fn pieces(src: [u8], from: u64, end: u64) -> Option<Vec<Piece>> {
+    let out: Vec<Piece> = []
+    let at = from
+    while at < end {
+        let p = piece_at(src, at, end)?
+        at = p.end
+        out.push(p)
+    }
+    .Some(out)
+}
+
+/// The values inside a value.
+fn inside(src: [u8], p: Piece) -> Option<Vec<Piece>> { pieces(src, p.body, p.end) }
+
+/// The first value inside a value.
+fn first_in(src: [u8], p: Piece) -> Option<Piece> { piece_at(src, p.body, p.end) }
+
+/// The content of an OID, from how it is written: `1.2.840`.
+fn oid_bytes(dotted: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let above: u64 = 0
+    let i: u64 = 0
+    for part in dotted.split(".") {
+        let n = std.text.parse_u64(part) ?? 0
+        i += 1
+        if i == 1 { above = n; continue }
+        // The first two numbers are one; every byte but the last of a number has the high bit.
+        if i == 2 { n += above * 40 }
+        let shift: u64 = 63
+        while shift > 0 {
+            if n >> shift != 0 { out.push((n >> shift & 127).to_u8() | 128) }
+            shift -= 7
+        }
+        out.push((n & 127).to_u8())
+    }
+    out
+}
+
+fn oid(dotted: str) -> Vec<u8> { der(DER_OID, [oid_bytes(dotted)]) }
+
+fn is_oid(src: [u8], p: Piece, dotted: str) -> bool { p.tag == DER_OID && std.bytes.eq(src[p.body..p.end], oid_bytes(dotted)) }
+
+/// The name of a kind of hash or signature, which has no settings.
+fn algorithm(dotted: str) -> Vec<u8> { der(DER_SEQUENCE, [oid(dotted), der(DER_NULL, [])]) }
+
+const SHA256: str = "2.16.840.1.101.3.4.2.1"
+
+/// A value of these parts, one behind the other.
+fn der(tag: u8, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    for p in parts { body.push_bytes(p) }
+    let out = std.bytes.Bytes.new()
+    push_der(mut out, tag, body.view_of())
+    out.into_vec()
+}
+
+const DER_INTEGER: u8 = 0x02
+const DER_OCTETS: u8 = 0x04
+const DER_NULL: u8 = 0x05
+const DER_OID: u8 = 0x06
+const DER_UTC_TIME: u8 = 0x17
+const DER_ANY_TIME: u8 = 0x18
+const DER_SEQUENCE: u8 = 0x30
+const DER_SET: u8 = 0x31
+/// `[0]` and `[3]` with values in them.
+const DER_FIRST: u8 = 0xA0
+const DER_FOURTH: u8 = 0xA3
+
+const DAY: i64 = 86_400
+
+/// Seconds since 1970 of a UTCTime or a GeneralizedTime.
+fn time_of(src: [u8], p: Piece) -> Option<i64> {
+    let text = std.text.from_utf8_lossy(src[p.body..p.end])
+    if p.tag == DER_UTC_TIME && text.len() == 13 { text = if src[p.body] >= '5' { "19$text" } else { "20$text" } }
+    if text.len() != 15 || !text.ends_with("Z") { return .None }
+    let day = std.time.parse_date("${text[0..4]}-${text[4..6]}-${text[6..8]}") ?? (return .None)
+    let of_day: i64 = 0
+    for i in 0..3 { of_day = of_day * 60 + (std.text.parse_i64(text[8 + 2 * i..10 + 2 * i]) ?? (return .None)) }
+    .Some(std.time.days_from_civil(day) * DAY + of_day)
+}
+
+fn day_of(seconds: i64) -> std.time.Date {
+    let days = seconds / DAY
+    std.time.civil_from_days(if seconds % DAY < 0 { days - 1 } else { days })
+}
+
+/// The other way: as CMS wants it, in the short form up to 2049.
+fn der_time(seconds: i64) -> Vec<u8> {
+    let day = day_of(seconds)
+    let left = seconds - std.time.days_from_civil(day) * DAY
+    let text = std.time.format_date(day).replace("-", "")
+    for n in [left / 3600, left / 60 % 60, left % 60] {
+        if n < 10 { text.push("0") }
+        text.push_i64(n)
+    }
+    text.push("Z")
+    if day.year >= 1950 && day.year < 2050 { der(DER_UTC_TIME, [std.bytes.of_str(text[2..])]) } else { der(DER_ANY_TIME, [std.bytes.of_str(text)]) }
+}

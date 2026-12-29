@@ -1,0 +1,254 @@
+/// Turns the addresses of a crash into names: reports of macOS and iOS with the program or its dSYM, and guests with the file that has their names.
+namespace verx
+
+@derive(cli.Command)
+struct SymbolizeArgs {
+    common: Common
+    @cli.Command(positional: true, value_name: "LOG", help: "The report of the crash (.ips, .crash), or any text that says function N of a guest")
+    log: str
+    @cli.Command(short: "C", value_name: "DIR", help: "The folder of the app, where verx keeps the names of its releases (default: this one)")
+    project: Option<str>
+    @cli.Command(short: "b", value_name: "FILE", help: "What knows the names, if not those: the .dSYM, the program or .app before it was stripped, or .verx/guest/work/NAME.symbols.wasm")
+    binary: Option<str>
+}
+
+/// One line of the report. `offset` is how far it is from the start of its module, whose UUID may be empty if the report does not say it.
+@derive(Eq, Show)
+struct Frame { address: u64, module: str, uuid: str, offset: Option<u64>, raw: str, name: str = "", place: str = "", thread: str = "", is_call: bool = false }
+
+fn symbolize(m: Manner, o: SymbolizeArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    if !there(o.log) { fail Failed { text: "there is no ${o.log}", usage: true } }
+    let log = std.text.from_utf8_lossy(read_all(o.log)?)
+    let binary = match o.binary { .Some(b) => b.clone(), .None => kept_names(or(o.project, "."), log)? }
+    if !there(binary) { fail Failed { text: "there is no $binary", usage: true } }
+    refuse_others(binary, "read")?
+    let known = read_all(names_file(binary)?)?
+    let (frames, notes) = named_frames(log, known, binary)?
+    if !m.json { for n in notes { std.sys.Stdio.eprintln("${m.paint("33", "warning:")} $n") } }
+    report(if m.json { frames_json(frames, notes) } else { frames_text(frames) })?
+    0u8
+}
+
+fn frames_of(log: str) -> Vec<Frame> fails { Failed } { if log.trim().starts_with("{") { ips_frames(log)? } else { text_frames(log) } }
+
+/// What a report calls the guest that ended: `guest 0123456789abcdef: …`.
+fn guest_said(log: str) -> Option<str> {
+    let parts = log.split("guest ")
+    for i in 1..parts.len() {
+        let id = parts[i].split(":")[0].clone()
+        if id.len() == 16 && std.bytes.of_str(id).all({ b => (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) }) { return .Some(id) }
+    }
+    .None
+}
+
+/// The names of the release that a report is of, by the UUIDs in it. If a guest ended the report is about that one.
+fn kept_names(folder: str, log: str) -> str needs { std.sys.Fs } fails { Failed } {
+    if guest_said(log) is .Some(id) {
+        let at = "$folder/$SYMBOLS/$id.wasm"
+        if there(at) { return at }
+    }
+    let said: Vec<str> = []
+    for f in frames_of(log)? {
+        if f.uuid.is_empty() || said.contains(f.uuid) { continue }
+        let at = "$folder/$SYMBOLS/${f.uuid}.dSYM"
+        if there(at) { return at }
+        said.push(f.uuid.clone())
+    }
+    fail Failed { text: "$folder/$SYMBOLS has the names of nothing in this report", hint: "verx puts them there with every release: of a program on a Mac, of a guest everywhere; say with -C where the app is, or with -b which file has them", usage: true }
+}
+
+/// The file with the table of names in a dSYM or an app, which are folders.
+fn names_file(path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let at = without_slash(path)
+    try {
+        if !(std.sys.Fs.stat(std.sys.Fs.resolve(at)?)?.kind is .Dir) { return at }
+        let low = at.lower()
+        if low.ends_with(".dsym") {
+            let all = std.sys.Fs.list("$at/Contents/Resources/DWARF")?
+            if all.len() != 1 { fail Failed { text: "$at has ${all.len()} files with names; name the one that is meant", usage: true } }
+            return "$at/Contents/Resources/DWARF/${all[0].name}"
+        }
+        if low.ends_with(".app") {
+            let mac = there("$at/Contents/Info.plist")
+            let list = plist.read(std.sys.Fs.read(if mac { "$at/Contents/Info.plist" } else { "$at/Info.plist" })?)?
+            let program = list.text_at("CFBundleExecutable") ?? (fail Failed { text: "$at does not say what its program is" })
+            return if mac { "$at/Contents/MacOS/$program" } else { "$at/$program" }
+        }
+    } catch {
+        std.sys.IoError { path: which, kind } => fail unwritten(std.sys.IoError { path: which, kind })
+        plist.BadPlist { why } => fail Failed { text: "$at: $why" }
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+    fail Failed { text: "$at is a folder, but no .dSYM or .app", usage: true }
+}
+
+/// `by` is only for what is said.
+fn named_frames(log: str, known: Vec<u8>, by: str) -> (Vec<Frame>, Vec<str>) fails { Failed } {
+    if known.len() >= 4 && known.view_of()[0..4] == b"\0asm" { return guest_frames(log, known, by)? }
+    if !signing.is_program(known) { fail Failed { text: "$by is no program for a Mac or an iPhone, no dSYM and no guest", hint: "verx does not read programs of Android, Linux and Windows for this yet", usage: true } }
+    let frames = frames_of(log)?
+    let programs = signing.look(known) catch { e => fail Failed { text: "$by: ${e.why}" } }
+    let own = (std.path.file_name(without_slash(by)) ?? "").replace(".dSYM", "").replace(".app", "")
+    let notes: Vec<str> = []
+    let (known_uuid, other) = (false, "")
+    for p in programs {
+        let at: Vec<u64> = []
+        let offsets: Vec<u64> = []
+        for i in 0..frames.len() {
+            let f = frames[i]
+            let .Some(offset) = f.offset else { continue }
+            // Without a UUID in the report only the name tells which module is meant.
+            if f.uuid != p.uuid && !(f.uuid.is_empty() && f.module == own && programs.len() == 1) { continue }
+            at.push(i)
+            // The address behind a call may be that of the next function already.
+            offsets.push(if f.is_call && offset > 0 { offset - 1 } else { offset })
+        }
+        if at.is_empty() { continue }
+        known_uuid = true
+        let found = signing.names_at(known, p.uuid, offsets) catch { e => fail Failed { text: "$by: ${e.why}" } }
+        for k in 0..at.len() {
+            if found[k] is .Some(s) {
+                let past = s.past + (if frames[at[k]].is_call && (frames[at[k]].offset ?? 0) > 0 { 1u64 } else { 0u64 })
+                frames[at[k]].name = "${s.name} + $past"
+                if !s.file.is_empty() { frames[at[k]].place = "${s.file}:${s.line}" }
+            }
+        }
+    }
+    for f in frames { if f.module == own && !f.uuid.is_empty() && !programs.any({ p => p.uuid == f.uuid }) { other = f.uuid.clone() } }
+    if !other.is_empty() { fail Failed { text: "$by was not built together with the program that crashed: the report says $other, and this is ${programs[0].uuid}", hint: "names of another build would be wrong; take the dSYM or the program of that one" } }
+    if !known_uuid && !frames.is_empty() { notes.push("nothing in the report is in $by") }
+    (frames, notes)
+}
+
+fn number_at(v: std.json.Value, key: str) -> Option<u64> { v.get_view(key)?.as_u64() }
+
+/// A report since macOS 12 and iOS 15: a line about it, then a JSON with all threads.
+fn ips_frames(log: str) -> Vec<Frame> fails { Failed } {
+    let strange = Failed { text: "the report is no crash that verx can read", hint: "it reads those with threads in them, as macOS and iOS write them (.ips, bug type 309)" }
+    let cut = log.find("\n") ?? 0
+    // Without its first line it may have come through another tool.
+    let v = std.json.decode<std.json.Value>(log[cut..].clone()) catch { _ => std.json.decode<std.json.Value>(log) catch { _ => fail strange } }
+    let images: Vec<(str, str, u64)> = []
+    if v.get_view("usedImages") is .Some(.List { items }) { for k in 0..items.len() { images.push((text_at(items[k], "name"), text_at(items[k], "uuid").lower(), number_at(items[k], "base") ?? 0)) } }
+    let out: Vec<Frame> = []
+    // Where an exception came from is not in the thread that ended the program.
+    if v.get_view("lastExceptionBacktrace") is .Some(.List { items }) { for i in 0..items.len() { out.push(ips_frame(items[i], images, "exception", true)) } }
+    let .Some(.List { items: threads }) = v.get_view("threads") else { fail strange }
+    let faulting = number_at(v, "faultingThread")
+    for k in 0..threads.len() {
+        let is_it = if faulting is .Some(n) { n == k } else { threads[k].get_view("triggered") is .Some(.Bool { value: true }) }
+        if !is_it { continue }
+        if threads[k].get_view("frames") is .Some(.List { items }) { for i in 0..items.len() { out.push(ips_frame(items[i], images, "$k", i > 0)) } }
+    }
+    out
+}
+
+fn ips_frame(v: std.json.Value, images: Vec<(str, str, u64)>, thread: str, is_call: bool) -> Frame {
+    let offset = number_at(v, "imageOffset") ?? 0
+    let at = number_at(v, "imageIndex") ?? images.len()
+    let (module, uuid, base) = if at < images.len() { (images[at].0.clone(), images[at].1.clone(), images[at].2) } else { ("???", "", 0u64) }
+    // What the Mac could tell itself, which is only what others may see of a program.
+    let symbol = text_at(v, "symbol")
+    let name = if symbol.is_empty() { "" } else { "$symbol + ${number_at(v, "symbolLocation") ?? 0}" }
+    let address = base.wrapping_add(offset)
+    Frame { address, raw: "$module 0x${hex(address)} 0x${hex(base)} + $offset", module, uuid, offset: .Some(offset), name, thread: thread.clone(), is_call }
+}
+
+fn hex(n: u64) -> str { let out = ""; out.push_hex_u64(n, 1); out }
+
+fn from_hex(s: str) -> Option<u64> {
+    if !s.starts_with("0x") { return .None }
+    .Some(std.num.parse_u64_radix(s[2..].clone(), 16) ?? (return .None))
+}
+
+/// A report as text: `3  Notes  0x0000000100a4c2f0 0x100a48000 + 17136`, or with the name of a function before the `+`.
+/// The list of the modules at its end says where each begins and what UUID it has.
+fn text_frames(log: str) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    // Name, where it begins, UUID.
+    let images: Vec<(str, u64, str)> = []
+    let lines = log.split("\n")
+    for line in lines {
+        let words = line.split_whitespace()
+        if words.len() < 5 || words[1] != "-" { continue }
+        let from = from_hex(words[0]) ?? continue
+        let (a, b) = (line.find("<") ?? continue, line.find(">") ?? continue)
+        if b < a { continue }
+        let bare = line[a + 1..b].clone().replace("-", "").lower()
+        if bare.len() != 32 { continue }
+        // The name may have spaces in it. Behind it are a version in brackets, or the processor, or nothing.
+        let name = ""
+        for k in 3..words.len() {
+            if words[k].starts_with("<") || words[k].starts_with("(") || (k > 3 && (words[k].starts_with("arm64") || words[k] == "x86_64")) { break }
+            name = if k == 3 { words[k].clone() } else { "$name ${words[k]}" }
+        }
+        if name.starts_with("+") { name = name[1..].clone() }
+        images.push((name, from, "${bare[0..8]}-${bare[8..12]}-${bare[12..16]}-${bare[16..20]}-${bare[20..32]}"))
+    }
+    let thread = ""
+    let told = 0u64
+    for line in lines {
+        let words = line.split_whitespace()
+        if line.starts_with("Thread ") { thread = if words.len() > 1 { words[1].replace(":", "") } else { "" } }
+        if line.starts_with("Last Exception Backtrace") { thread = "exception" }
+        if words.len() < 4 { continue }
+        let n = std.text.parse_u64(words[0]) ?? continue
+        // The name of a module may have spaces in it: the address is the first word that is one.
+        let k = 1u64
+        while k < words.len() && from_hex(words[k]) is .None { k += 1 }
+        if k == 1 || k >= words.len() { continue }
+        let address = from_hex(words[k]) ?? 0
+        let module_words: Vec<str> = [words[i].clone() for i in 1..k]
+        let module = std.text.join(module_words, " ")
+        let (offset, uuid, name) = (Option<u64>.None, "", "")
+        for i in images { if (i.0 == module || i.0.ends_with(".$module")) && address >= i.1 { offset = .Some(address - i.1); uuid = i.2.clone() } }
+        let rest: Vec<str> = [words[i].clone() for i in k + 1..words.len()]
+        if rest.len() >= 3 && from_hex(rest[0]) is .Some(base) && rest[1] == "+" { if offset is .None && address >= base { offset = .Some(address - base) } } else { name = std.text.join(rest, " ") }
+        out.push(Frame { address, module, uuid, offset, raw: line.trim(), name, thread: thread.clone(), is_call: n > 0 })
+        told += 1
+    }
+    out
+}
+
+/// The numbers of functions in a text: `function 12` as our interpreter says it, `wasm-function[12]` as browsers and other engines do.
+fn guest_frames(log: str, known: Vec<u8>, by: str) -> (Vec<Frame>, Vec<str>) fails { Failed } {
+    let names = verx_guest.names_by_number(known) catch { _ => fail Failed { text: "$by is no Wasm, or it is damaged" } }
+    if names.is_empty() { fail Failed { text: "$by has no names in it", hint: "they are in .verx/guest/work/NAME.symbols.wasm, which is made with the guest" } }
+    let out: Vec<Frame> = []
+    for line in log.split("\n") {
+        let at = 0u64
+        while at < line.len() {
+            at = std.text.find_from(line, "function", at) ?? break
+            at += 8
+            if at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '[') { at += 1 } else { continue }
+            let (n, from) = (0u64, at)
+            while at < line.len() && line.byte(at) >= '0' && line.byte(at) <= '9' && at - from < 10 { n = n * 10 + (line.byte(at) - '0').to_u64(); at += 1 }
+            if at == from { continue }
+            out.push(Frame { address: n, module: "guest", uuid: "", offset: .Some(n), raw: line.trim(), name: names.lookup(n) ?? "" })
+        }
+    }
+    (out, [])
+}
+
+fn address_text(f: Frame) -> str { if f.module == "guest" { "function ${f.address}" } else { let h = hex(f.address); "0x${"0".repeat(if h.len() < 16 { 16 - h.len() } else { 0 })}$h" } }
+
+fn frames_json(frames: Vec<Frame>, notes: Vec<str>) -> str {
+    let rows: Vec<str> = []
+    for i in 0..frames.len() {
+        let f = frames[i]
+        rows.push("{ \"index\": $i, \"thread\": ${quoted(f.thread)}, \"address\": ${quoted(address_text(f))}, \"module_name\": ${quoted(f.module)}, \"resolved_symbol\": ${quoted(f.name)}, \"resolved_location\": ${quoted(f.place)}, \"raw_line\": ${quoted(f.raw)} }")
+    }
+    "{\n  \"ok\": true,\n  \"count\": ${frames.len()},\n${rows_of("frames", rows)},\n${rows_of("warnings", [quoted(n) for n in notes])}\n}"
+}
+
+fn frames_text(frames: Vec<Frame>) -> str {
+    if frames.is_empty() { return "No crash frames found." }
+    let out: Vec<str> = ["verx symbolize (${frames.len()} frames)"]
+    let thread = ""
+    for i in 0..frames.len() {
+        let f = frames[i]
+        if f.thread != thread { thread = f.thread.clone(); out.push(if thread == "exception" { "  where the exception came from:" } else { "  thread $thread:" }) }
+        out.push("  #$i ${address_text(f)} ${f.module} ${if f.name.is_empty() { "<unresolved>" } else { f.name }}${if f.place.is_empty() { "" } else { " (${f.place})" }}")
+    }
+    std.text.join(out, "\n")
+}

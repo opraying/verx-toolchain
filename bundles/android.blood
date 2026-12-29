@@ -1,0 +1,171 @@
+/// Apps of Android: what the manifest says, and which file lies where in the APK.
+namespace bundles
+
+pub struct AndroidInfo {
+    pub name: str
+    pub id: str
+    /// What the user reads, and the number that has to grow with each one.
+    pub version: str
+    pub build: u32
+    pub min_sdk: u32
+    pub target_sdk: u32
+    /// The class that Android starts.
+    pub activity: str = "blood.runtime.BloodActivity"
+    /// Everybody with a cable may look into it while it runs.
+    pub debuggable: bool = false
+    pub has_icon: bool = false
+    /// Permissions beside those that the program names itself.
+    pub permissions: Vec<str> = []
+    /// What the app opens: `tea` is what begins with `tea:`, `https://example.org/tea` that part of a site.
+    pub links: Vec<str> = []
+}
+
+/// Services of libraries that Android makes itself, by what they are asked for with.
+const MADE: [(str, str, str); 2] = [
+    ("com.google.firebase.messaging.FirebaseMessagingService", "com.google.firebase.MESSAGING_EVENT", "android:exported=\"false\"")
+    ("androidx.media3.session.MediaSessionService", "androidx.media3.session.MediaSessionService", "android:exported=\"true\" android:foregroundServiceType=\"mediaPlayback\"")
+]
+
+/// Other apps that a program may talk to by what they do. Android hides them from one that does not say so.
+const ASKED: [str; 2] = ["android.intent.action.TTS_SERVICE", "android.speech.RecognitionService"]
+
+const PERMISSION: str = "android.permission."
+const LASTING: str = "android.permission.FOREGROUND_SERVICE_"
+
+/// Whether these bytes have the text in them.
+fn names_it(b: [u8], text: str) -> bool {
+    let first = text.byte(0)
+    let n = text.len()
+    if b.len < n { return false }
+    for i in 0..b.len - n + 1 {
+        if b[i] != first { continue }
+        let k = 1u64
+        while k < n && b[i + k] == text.byte(k) { k += 1 }
+        if k == n { return true }
+    }
+    false
+}
+
+/// The permissions that a program names, each once and sorted.
+fn permissions_in(code: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let first = PERMISSION.byte(0)
+    let at = 0u64
+    while at + PERMISSION.len() < code.len {
+        if code[at] != first || !names_it(code[at..at + PERMISSION.len()], PERMISSION) { at += 1; continue }
+        let end = at + PERMISSION.len()
+        while end < code.len && (code[end] == '_' || code[end] >= 'A' && code[end] <= 'Z') { end += 1 }
+        if end > at + PERMISSION.len() { let name = std.text.from_utf8_lossy(code[at..end]); if !out.contains(name) { out.push(name) } }
+        at = end
+    }
+    out.sort()
+    out
+}
+
+/// `MEDIA_PLAYBACK` as `mediaPlayback`.
+fn kind_of(word: str) -> str {
+    let parts = word.lower().split("_")
+    let out = parts[0].clone()
+    for i in 1..parts.len() { if !parts[i].is_empty() { out = "$out${std.text.upper(parts[i][0..1])}${parts[i][1..parts[i].len()]}" } }
+    out
+}
+
+fn link_of(where_: str) -> str {
+    let data = "android:scheme=\"${xml(where_)}\""
+    let verify = ""
+    if where_.starts_with("https://") {
+        let rest = where_[8..where_.len()].clone()
+        let parts = std.text.splitn(rest, "/", 2)
+        verify = " android:autoVerify=\"true\""
+        data = "android:scheme=\"https\" android:host=\"${xml(parts[0])}\"${if parts.len() > 1 && !parts[1].is_empty() { " android:pathPrefix=\"/${xml(parts[1])}\"" } else { "" }}"
+    }
+    "      <intent-filter$verify>
+        <action android:name=\"android.intent.action.VIEW\"/>
+        <category android:name=\"android.intent.category.DEFAULT\"/>
+        <category android:name=\"android.intent.category.BROWSABLE\"/>
+        <data $data/>
+      </intent-filter>
+"
+}
+
+/// The manifest for this program: what it is, and what the program itself names, the permissions and the classes that Android makes.
+pub fn AndroidInfo.manifest(i: AndroidInfo, program: [u8]) -> str {
+    let names = permissions_in(program)
+    for p in i.permissions { if !names.contains(p) { names.push(p.clone()) } }
+    if !names.contains("android.permission.INTERNET") { names.push("android.permission.INTERNET") }
+    names.sort()
+    let parts = ""
+    if names_it(program, "blood.runtime.BloodFiles") { parts = "    <provider android:name=\"blood.runtime.BloodFiles\" android:authorities=\"${xml(i.id)}.files\" android:exported=\"false\" android:grantUriPermissions=\"true\"/>\n" }
+    if names_it(program, "blood.sub.android.content.BroadcastReceiver") { parts = "$parts    <receiver android:name=\"blood.sub.android.content.BroadcastReceiver\" android:exported=\"false\"/>\n" }
+    let kinds: Vec<str> = [kind_of(n[LASTING.len()..n.len()]) for n in names if n.starts_with(LASTING)]
+    if !kinds.is_empty() && names_it(program, "blood.sub.android.app.Service") {
+        parts = "$parts    <service android:name=\"blood.sub.android.app.Service\" android:exported=\"false\" android:foregroundServiceType=\"${std.text.join(kinds, "|")}\"/>\n"
+    }
+    for (name, event, how) in MADE {
+        if names_it(program, "blood.sub.$name") { parts = "$parts    <service android:name=\"blood.sub.$name\" $how>\n      <intent-filter><action android:name=\"$event\"/></intent-filter>\n    </service>\n" }
+    }
+    let asks: Vec<str> = ["  <queries><intent><action android:name=\"$n\"/></intent></queries>\n" for n in ASKED if names_it(program, n)]
+    let uses: Vec<str> = ["  <uses-permission android:name=\"$n\"/>\n" for n in names]
+    let links: Vec<str> = [link_of(l) for l in i.links]
+    let more = "${if i.has_icon { " android:icon=\"@mipmap/ic_launcher\"" } else { "" }}${if i.debuggable { " android:debuggable=\"true\"" } else { "" }}"
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"${xml(i.id)}\" android:versionCode=\"${i.build}\" android:versionName=\"${xml(i.version)}\">
+${std.text.join(uses, "")}  <application android:name=\"blood.runtime.BloodApplication\" android:label=\"${xml(i.name)}\"$more android:extractNativeLibs=\"false\" android:enableOnBackInvokedCallback=\"true\" android:supportsRtl=\"true\"
+      android:theme=\"@android:style/Theme.DeviceDefault.DayNight\">
+    <activity android:name=\"${xml(i.activity)}\" android:exported=\"true\" android:launchMode=\"singleTask\" android:windowSoftInputMode=\"adjustResize\"
+        android:configChanges=\"orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|keyboard|keyboardHidden|navigation|uiMode|locale|layoutDirection\">
+      <intent-filter>
+        <action android:name=\"android.intent.action.MAIN\"/>
+        <category android:name=\"android.intent.category.LAUNCHER\"/>
+      </intent-filter>
+${std.text.join(links, "")}    </activity>
+$parts  </application>
+${std.text.join(asks, "")}</manifest>
+"
+}
+
+/// The parts of an APK beside what `aapt2` made of the manifest and the resources.
+pub struct AndroidApp {
+    /// What `aapt2` made, as a zip.
+    pub base: Vec<u8>
+    /// `classes.dex`, and more of them.
+    pub code: Tree
+    /// The library with the program, for arm64.
+    pub library: Source
+    /// What the app opens by name.
+    pub files: Tree
+    pub libraries: Vec<AndroidLibrary> = []
+}
+
+/// What D8 and R8 made, without what else they put beside it. META-INF/services says which of its parts a library finds by itself.
+pub fn android_code(zip: [u8]) -> Tree fails { Wrong } {
+    let t = Tree.new()
+    for f in read_zip(zip)? { if f.path.ends_with(".dex") || f.path.starts_with("META-INF/services/") { t.bytes(f.path, f.data.clone())? } }
+    t
+}
+
+pub fn AndroidApp.tree(move a: AndroidApp) -> Tree fails { Wrong } {
+    let AndroidApp { base, code, library, files, libraries } = move a
+    let t = Tree.new()
+    for f in read_zip(base)? { t.bytes(f.path, f.data.clone())? }
+    t.take(move code, "")?
+    t.take(move files, "assets")?
+    t.add("lib/arm64-v8a/libapp.so", move library, PLAIN)?
+    for l in libraries {
+        for (from, to) in [("jni/arm64-v8a", "lib/arm64-v8a"), ("assets", "assets")] {
+            for (path, data) in l.below(from) { try { t.bytes("$to/$path", data.clone())? } catch { w => fail l.no(w.text) } }
+        }
+    }
+    t
+}
+
+/// The module of an .aab, of an APK whose manifest and resources `aapt2` has turned into the store's form.
+pub fn android_module(apk: [u8]) -> Tree fails { Wrong } {
+    let t = Tree.new()
+    for f in read_zip(apk)? {
+        let same = f.path == "resources.pb" || f.path.starts_with("res/") || f.path.starts_with("lib/") || f.path.starts_with("assets/")
+        let folder = if f.path == "AndroidManifest.xml" { "manifest/" } else if f.path.ends_with(".dex") && !f.path.contains("/") { "dex/" } else if same { "" } else { "root/" }
+        t.bytes("$folder${f.path}", f.data.clone())?
+    }
+    t
+}

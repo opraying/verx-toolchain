@@ -1,0 +1,76 @@
+namespace signing
+
+/// Flags of the kernel that follow from entitlements; found by signing with each and reading what codesign wrote.
+const RIGHT_FLAGS: [(str, u64); 7] = [
+    ("get-task-allow", 0x10),
+    ("run-unsigned-code", 0x10),
+    ("com.apple.private.cs.debugger", 0x20),
+    ("dynamic-codesigning", 0x40),
+    ("com.apple.private.skip-library-validation", 0x80),
+    ("com.apple.private.amfi.can-load-cdhash", 0x100),
+    ("com.apple.private.amfi.can-execute-cdhash", 0x200),
+]
+
+struct Entitled { der: Vec<u8>, flags: u64 }
+
+/// Reads entitlements in XML, and answers the second form a signature carries: DER, which iOS 15 and later read.
+fn read_entitlements(xml: [u8]) -> Entitled fails { plist.BadPlist } {
+    let list = plist.read_xml(xml)?
+    if !(list is .Dict(_)) { fail plist.BadPlist { why: "entitlements have to be a <dict>" } }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(b"\x02\x01\x01")
+    push_value(mut body, list, "entitlements")?
+    let out = std.bytes.Bytes.new()
+    push_der(mut out, 0x70, body.view_of())
+    let flags: u64 = 0
+    for f in RIGHT_FLAGS { if list.is_true(f.0) { flags |= f.1 } }
+    Entitled { der: out.into_vec(), flags: flags }
+}
+
+fn push_der(mut out: std.bytes.Bytes, tag: u8, body: [u8]) {
+    out.push_byte(tag)
+    if body.len < 128 {
+        out.push_byte(body.len.to_u8())
+    } else {
+        let octets: u64 = 1
+        while body.len >> (octets * 8) != 0 { octets += 1 }
+        out.push_byte(128 + octets.to_u8())
+        for i in 0..octets { out.push_byte(((body.len >> (8 * (octets - 1 - i))) & 255).to_u8()) }
+    }
+    out.push_bytes(body)
+}
+
+fn push_value(mut out: std.bytes.Bytes, v: plist.Value, key: str) fails { plist.BadPlist } {
+    let body = std.bytes.Bytes.new()
+    match v {
+        .Flag(yes) => push_der(mut out, 1, if yes { b"\xff" } else { b"\x00" }),
+        .Text(t) => push_der(mut out, 12, t),
+        .Int(n) => {
+            // As few bytes as keep the sign.
+            let octets: i64 = 1
+            while octets < 8 && (n >> (octets * 8 - 1)) != 0 && (n >> (octets * 8 - 1)) != -1 { octets += 1 }
+            for i in 0..octets { body.push_byte((n >> (8 * (octets - 1 - i))).to_u8()) }
+            push_der(mut out, 2, body.view_of())
+        },
+        .List(items) => {
+            for i in items { push_value(mut body, i, key)? }
+            push_der(mut out, 0x30, body.view_of())
+        },
+        .Dict(d) => {
+            let keys = d.keys()
+            keys.sort_by { (a: str, b: str) -> Ordering => std.bytes.cmp(a, b) }
+            for k in keys {
+                if d.get_view(k) is .Some(value) {
+                    let pair = std.bytes.Bytes.new()
+                    push_der(mut pair, 12, k)
+                    push_value(mut pair, value, k)?
+                    push_der(mut body, 0x30, pair.view_of())
+                }
+            }
+            push_der(mut out, 0xB0, body.view_of())
+        },
+        .Real(_) | .Date(_) | .Data(_) => {
+            fail plist.BadPlist { why: "\"$key\" is a <real>, <date> or <data>; an entitlement is true, false, a whole number, text, or a list or <dict> of these" }
+        },
+    }
+}

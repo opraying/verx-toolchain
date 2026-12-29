@@ -1,0 +1,6 @@
+out/
+.scratch/
+.verx/
+tmp/*
+!tmp/.keep
+.DS_Store

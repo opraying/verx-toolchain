@@ -1,0 +1,14 @@
+namespace crossing
+
+@derive(Wire) struct Plain { title: str, size: u32 }
+@derive(Wire) struct More { title: str, size: u32, dark: bool }
+@derive(Wire) struct Around { inner: Within }
+struct Within { size: u32 }
+@derive(Wire) struct Around2 { inner: Within2 }
+struct Within2 { size: u64 }
+@derive(Wire) enum Said { Picked(str), Moved }
+
+test "each type has a number of its own" {
+    let all: [u64; 5] = [Plain.kind(), More.kind(), Around.kind(), Around2.kind(), Said.kind()]
+    for i in 0..all.len() { for j in 0..i { assert all[i] != all[j] } }
+}

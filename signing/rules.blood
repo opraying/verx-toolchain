@@ -1,0 +1,102 @@
+/// Which files of a bundle its seal names, and how. A seal carries the rules it was made by; these are the two
+/// sets codesign writes, one for bundles with a `Contents` or `Versions` folder and one for flat ones as on the iPhone.
+namespace signing
+
+/// A pattern, what it means besides "seal it", and how it stands against others: the heaviest that fits counts.
+struct Rule { pattern: str, flag: str, weight: i64 }
+
+const LOCAL: str = "optional"
+
+const MAC_FILES: [Rule; 5] = [
+    Rule { pattern: "^Resources/", flag: "", weight: 0 },
+    Rule { pattern: r"^Resources/.*\.lproj/", flag: LOCAL, weight: 1000 },
+    Rule { pattern: r"^Resources/.*\.lproj/locversion.plist$", flag: "omit", weight: 1100 },
+    Rule { pattern: r"^Resources/Base\.lproj/", flag: "", weight: 1010 },
+    Rule { pattern: "^version.plist$", flag: "", weight: 0 },
+]
+
+const MAC_FILES2: [Rule; 13] = [
+    Rule { pattern: r".*\.dSYM($|/)", flag: "", weight: 11 },
+    Rule { pattern: r"^(.*/)?\.DS_Store$", flag: "omit", weight: 2000 },
+    Rule { pattern: "^(Frameworks|SharedFrameworks|PlugIns|Plug-ins|XPCServices|Helpers|MacOS|Library/(Automator|Spotlight|LoginItems))/", flag: "nested", weight: 10 },
+    Rule { pattern: "^.*", flag: "", weight: 0 },
+    Rule { pattern: r"^Info\.plist$", flag: "omit", weight: 20 },
+    Rule { pattern: "^PkgInfo$", flag: "omit", weight: 20 },
+    Rule { pattern: "^Resources/", flag: "", weight: 20 },
+    Rule { pattern: r"^Resources/.*\.lproj/", flag: LOCAL, weight: 1000 },
+    Rule { pattern: r"^Resources/.*\.lproj/locversion.plist$", flag: "omit", weight: 1100 },
+    Rule { pattern: r"^Resources/Base\.lproj/", flag: "", weight: 1010 },
+    Rule { pattern: "^[^/]+$", flag: "nested", weight: 10 },
+    Rule { pattern: r"^embedded\.provisionprofile$", flag: "", weight: 20 },
+    Rule { pattern: r"^version\.plist$", flag: "", weight: 20 },
+]
+
+const FLAT_FILES: [Rule; 5] = [
+    Rule { pattern: "^.*", flag: "", weight: 0 },
+    Rule { pattern: r"^.*\.lproj/", flag: LOCAL, weight: 1000 },
+    Rule { pattern: r"^.*\.lproj/locversion.plist$", flag: "omit", weight: 1100 },
+    Rule { pattern: r"^Base\.lproj/", flag: "", weight: 1010 },
+    Rule { pattern: "^version.plist$", flag: "", weight: 0 },
+]
+
+const FLAT_FILES2: [Rule; 10] = [
+    Rule { pattern: r".*\.dSYM($|/)", flag: "", weight: 11 },
+    Rule { pattern: r"^(.*/)?\.DS_Store$", flag: "omit", weight: 2000 },
+    Rule { pattern: "^.*", flag: "", weight: 0 },
+    Rule { pattern: r"^.*\.lproj/", flag: LOCAL, weight: 1000 },
+    Rule { pattern: r"^.*\.lproj/locversion.plist$", flag: "omit", weight: 1100 },
+    Rule { pattern: r"^Base\.lproj/", flag: "", weight: 1010 },
+    Rule { pattern: r"^Info\.plist$", flag: "omit", weight: 20 },
+    Rule { pattern: "^PkgInfo$", flag: "omit", weight: 20 },
+    Rule { pattern: r"^embedded\.provisionprofile$", flag: "", weight: 20 },
+    Rule { pattern: r"^version\.plist$", flag: "", weight: 20 },
+]
+
+fn rules_as_plist(rules: [Rule]) -> plist.Value {
+    let out: Vec<(str, plist.Value)> = []
+    for r in rules {
+        let about: Vec<(str, plist.Value)> = []
+        if r.flag != "" { about.push((r.flag.clone(), .Flag(true))) }
+        if r.weight != 0 { about.push(("weight", .Real(r.weight.to_f64()))) }
+        out.push((r.pattern.clone(), if about.len() == 0 { .Flag(true) } else { plist.dict(about) }))
+    }
+    plist.dict(out)
+}
+
+/// The old rules, which name SHA-1 hashes, and those that count.
+fn rules_of(flat: bool) -> (plist.Value, plist.Value) {
+    if flat { (rules_as_plist(FLAT_FILES), rules_as_plist(FLAT_FILES2)) } else { (rules_as_plist(MAC_FILES), rules_as_plist(MAC_FILES2)) }
+}
+
+const NESTED: [str; 10] = ["Frameworks/", "SharedFrameworks/", "PlugIns/", "Plug-ins/", "XPCServices/", "Helpers/", "MacOS/",
+    "Library/Automator/", "Library/Spotlight/", "Library/LoginItems/"]
+
+/// What the rules make of a file.
+@derive(Eq, Show, Copy)
+enum Place { Left, Code, Sealed, Optional }
+
+// The rules above, worked out by hand from the heaviest down: they never change, and so need no patterns at run time.
+
+fn is_local(path: str, flat: bool) -> Option<Place> {
+    let inside = if flat { path.clone() } else if path.starts_with("Resources/") { path[10..].clone() } else { return .None }
+    if !inside.contains(".lproj/") { return .None }
+    if inside.ends_with(".lproj/locversion.plist") { return .Some(.Left) }
+    .Some(if inside.starts_with("Base.lproj/") { .Sealed } else { .Optional })
+}
+
+/// By the rules that count.
+fn place_of(path: str, flat: bool) -> Place {
+    if path == ".DS_Store" || path.ends_with("/.DS_Store") { return .Left }
+    if is_local(path, flat) is .Some(p) { return p }
+    if path == "Info.plist" || path == "PkgInfo" { return .Left }
+    if flat || path.starts_with("Resources/") || path == "embedded.provisionprofile" || path == "version.plist" { return .Sealed }
+    if path.ends_with(".dSYM") || path.contains(".dSYM/") { return .Sealed }
+    for n in NESTED { if path.starts_with(n) { return .Code } }
+    if path.contains("/") { .Sealed } else { .Code }
+}
+
+/// By the old rules.
+fn old_place_of(path: str, flat: bool) -> Place {
+    if is_local(path, flat) is .Some(p) { return p }
+    if flat || path.starts_with("Resources/") || path == "version.plist" { .Sealed } else { .Left }
+}

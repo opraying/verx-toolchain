@@ -1,0 +1,138 @@
+/// Which operations a guest asks for, and whether an app has them.
+namespace verx_guest
+
+/// As in `core/crossing`: `S.Has.operation()` and `S.Try.operation()` have the number of the operation, changed by this.
+const ASKED: u64 = 0x5a3c96e10f7bd248
+
+pub struct Asked {
+    /// Those it cannot do without, by their numbers.
+    pub needs: Vec<crossing.Op>
+    /// Those it only tries or asks about.
+    pub may: Vec<crossing.Op>
+    /// Those of the first that it does that with too.
+    pub both: Vec<str>
+}
+
+/// `all`: what its `guest_needs` names. That is whole services, but the compiler leaves out what is never called: then the number of the operation stands only where the list of all is
+/// made. What is not certain counts as asked for.
+pub fn asked(d: [u8], p: Parts, all: [crossing.Op]) -> Asked {
+    let services = services_of(all)
+    let lists: Vec<bool> = Vec.filled(p.codes.len(), false)
+    for name in p.names.keys() { let f = p.names.get(name) ?? 0; if f >= p.hosts && f - p.hosts < lists.len() && makes_list(name, services.view_of()) { lists[f - p.hosts] = true } }
+    let wanted = Numbers.of([o.id for o in all])
+    for o in all { wanted.add(o.id ^ ASKED) }
+    for i in 0..p.codes.len() { if !lists[i] { let (from, end) = p.codes[i]; wanted.look(d[from..end], true, true) } }
+    for (from, end) in p.data { wanted.look(d[from..end], false, true) }
+
+    let tries = false
+    for o in all { if wanted.has(o.id ^ ASKED) { tries = true } }
+    let out = Asked { needs: [], may: [], both: [] }
+    for o in sorted(all) {
+        // Whoever answers what is asked about has this one too.
+        let must = wanted.has(o.id) || tries && o.name == "crossing.Offers.has"
+        let tried = wanted.has(o.id ^ ASKED)
+        if must { out.needs.push(o.clone()) } else if tried { out.may.push(o.clone()) }
+        if must && tried { out.both.push(o.name.clone()) }
+    }
+    out
+}
+
+/// What a guest asks for though its `guest_needs` does not say so: a host that lacks it would let it in, and it would end at the first question. `sources`: those of its package.
+pub fn forgotten(d: [u8], p: Parts, sources: [Source], needs: [crossing.Op], has: [crossing.Op]) -> Vec<str> {
+    // Every question begins with its number, which is as good as unique.
+    let known = Numbers.of([o.id for o in has])
+    for (from, end) in p.codes { known.look(d[from..end], true, false) }
+    let out: Vec<str> = []
+    for o in has { if known.has(o.id) && !is_in(o.id, needs) && !out.contains(o.name) { out.push(o.name.clone()) } }
+    // The app may not have it either, and then nobody knows its number: but the guest says where it gets the service.
+    let said = services_of(needs)
+    for name in out { said.push(service_of(name)) }
+    for s in sources { for name in far_layers(s.text) { if !said.contains(name) && !out.contains(name) { out.push(name.clone()) } } }
+    out.sort()
+    out
+}
+
+/// What a guest needs and a host does not have, in words.
+pub fn lacks(needs: [crossing.Op], has: [crossing.Op]) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in needs {
+        if is_in(n.id, has) { continue }
+        let other = false
+        for h in has { if h.name == n.name { other = true } }
+        out.push(if other { "${n.name} (there is one, but with other types)" } else { n.name.clone() })
+    }
+    out
+}
+
+/// The file that says what a version of an app has for guests: `NAME.ops`, kept with each version that is given out.
+pub fn write_ops(has: [crossing.Op]) -> str {
+    let out = ""
+    for o in has { out.push("${o.id} ${o.name}\n") }
+    out
+}
+
+pub fn read_ops(path: str, text: str) -> Vec<crossing.Op> fails { Trouble } {
+    let out: Vec<crossing.Op> = []
+    for line in text.split("\n") {
+        let row = line.trim()
+        if row.is_empty() || row.starts_with("#") { continue }
+        let i = place_of(row, " ") ?? fail no_ops(path)
+        let id = std.num.parse_u64(row[0..i]) catch { _ => fail no_ops(path) }
+        out.push(crossing.Op { id, name: row[i + 1..row.len()].clone() })
+    }
+    if out.is_empty() { fail no_ops(path) }
+    out
+}
+fn no_ops(path: str) -> Trouble { trouble("$path does not say what an app has", "It has to be the .ops that was written when that version was built") }
+
+fn sorted(ops: [crossing.Op]) -> Vec<crossing.Op> {
+    let out: Vec<crossing.Op> = []
+    for o in ops { if !is_in(o.id, out.view_of()) { out.push(o.clone()) } }
+    out.sort_by(|a: crossing.Op, b: crossing.Op| a.id.cmp(b.id))
+    out
+}
+fn is_in(id: u64, ops: [crossing.Op]) -> bool { for o in ops { if o.id == id { return true } }; false }
+
+fn service_of(operation: str) -> str { match last_dot(operation) { .Some(i) => operation[0..i].clone(), .None => operation.clone() } }
+fn last_dot(s: str) -> Option<u64> { let i = s.len(); while i > 0 { i -= 1; if s.byte(i) == '.' { return .Some(i) } }; .None }
+fn services_of(ops: [crossing.Op]) -> Vec<str> { let out: Vec<str> = []; for o in ops { let s = service_of(o.name); if !out.contains(s) { out.push(s) } }; out }
+
+/// The functions that only make lists of operations: `guest_needs`, and `S.ops` of a service.
+fn makes_list(name: str, services: [str]) -> bool {
+    if name == "guest_needs" { return true }
+    if !name.starts_with(START) { return false }
+    if name.contains(".guest_needs$$") { return true }
+    for s in services {
+        let word = "$s.ops_"
+        for i in all_of(name, word) {
+            if i == 0 || is_word(name.byte(i - 1)) { continue }
+            let j = i + word.len()
+            while j < name.len() && is_hex(name.byte(j)) { j += 1 }
+            if j > i + word.len() && j < name.len() && name.byte(j) == '$' { return true }
+        }
+    }
+    false
+}
+fn is_hex(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'f' }
+
+/// Numbers that are looked for in code, all at once: a guest has a million places where one could stand.
+struct Numbers { seen: Map<u64, bool>, first: Vec<bool> }
+fn Numbers.of(ids: Vec<u64>) -> Numbers { let n = Numbers { seen: Map.new(), first: Vec.filled(65536, false) }; for i in ids { n.add(i) }; n }
+fn Numbers.add(mut n: Numbers, id: u64) { n.seen.insert(id, false); n.first[id & 65535] = true }
+fn Numbers.has(n: Numbers, id: u64) -> bool { n.seen.get(id) ?? false }
+fn Numbers.found(mut n: Numbers, id: u64) { if n.first[id & 65535] && n.seen.contains(id) { n.seen.insert(id, true) } }
+/// `constants`: as the operand of an instruction. `plain`: as eight bytes that are copied.
+fn Numbers.look(mut n: Numbers, d: [u8], constants: bool, plain: bool) {
+    let last8: u64 = 0
+    for i in 0..d.len() {
+        if plain {
+            last8 = last8 >> 8 | d[i].to_u64() << 56
+            if i >= 7 { n.found(last8) }
+        }
+        if constants && d[i] == 0x42u8 {
+            let at = i + 1
+            let id = signed(d, mut at) catch { _ => continue }
+            n.found(id.to_u64())
+        }
+    }
+}

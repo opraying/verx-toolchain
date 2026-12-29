@@ -1,0 +1,7 @@
+/// `updates`: which version is newer, what is said about one, by whom, and whether that is to be believed. Only values: no files, no network. `app_updates` fetches a version of an app and
+/// puts it in its place, `guest_updates` does so for a guest. See `docs/UPDATES.md`.
+Package {
+    name: "updates"
+    version: "0.1.0"
+    caps: []
+}

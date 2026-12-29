@@ -1,0 +1,322 @@
+namespace signing
+
+/// A program as a linker leaves it, unsigned: as small as codesign still takes it.
+fn program(cpu: u32, kind: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let library = kind == binfmt.MH_DYLIB
+    let sizes: u32 = 72 + 152 + 72 + 24 + 24 + 24
+    for n in [binfmt.MH_MAGIC_64, cpu, if cpu == binfmt.CPU_TYPE_X86_64 { 3 } else { 0 }, kind, if library { 5u32 } else { 6 }, if library { sizes - 24 } else { sizes }, 0x85, 0] { b.push_u32_le(n) }
+    push_segment(mut b, "__PAGEZERO", 0, 0x1_0000_0000, 0, 0, 0)
+    push_segment(mut b, "__TEXT", 0x1_0000_0000, 0x4000, 0, 0x4000, 1)
+    push_name(mut b, "__text")
+    push_name(mut b, "__TEXT")
+    for n in [0x1_0000_0800u64, 0x100] { b.push_u64_le(n) }
+    for n in [0x800u32, 2, 0, 0, 0x8000_0400, 0, 0, 0] { b.push_u32_le(n) }
+    push_segment(mut b, "__LINKEDIT", 0x1_0000_4000, 0x4000, 0x4000, 24, 0)
+    b.push_u32_le(binfmt.LC_UUID)
+    b.push_u32_le(24)
+    for i in 0..16 { b.push_byte(i.to_u8() + 1) }
+    for n in [binfmt.LC_BUILD_VERSION, 24, 1, 0xF_0000, 0x1B_0200, 0] { b.push_u32_le(n) }
+    if !library {
+        for n in [binfmt.LC_MAIN, 24, 0x800, 0, 0, 0] { b.push_u32_le(n) }
+    }
+    b.resize(0x4018, 0)
+    b.into_vec()
+}
+
+fn push_segment(mut b: std.bytes.Bytes, name: str, address: u64, size: u64, offset: u64, length: u64, sections: u32) {
+    b.push_u32_le(binfmt.LC_SEGMENT_64)
+    b.push_u32_le(72 + 80 * sections)
+    push_name(mut b, name)
+    for n in [address, size, offset, length] { b.push_u64_le(n) }
+    for n in [5u32, 5, sections, 0] { b.push_u32_le(n) }
+}
+
+fn push_name(mut b: std.bytes.Bytes, name: str) {
+    b.push_str(name)
+    for _ in name.len()..16 { b.push_byte(0) }
+}
+
+fn arm() -> Vec<u8> { program(binfmt.CPU_TYPE_ARM64, binfmt.MH_EXECUTE) }
+fn intel() -> Vec<u8> { program(binfmt.CPU_TYPE_X86_64, binfmt.MH_EXECUTE) }
+fn library() -> Vec<u8> { program(binfmt.CPU_TYPE_ARM64, binfmt.MH_DYLIB) }
+
+fn info(name: str) -> Vec<u8> {
+    std.bytes.of_str("<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>$name</string><key>CFBundleIdentifier</key><string>dev.test.${name.lower()}</string></dict></plist>")
+}
+
+const RIGHTS: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>get-task-allow</key><true/><key>a.list</key><array><string>x</string><integer>300</integer></array></dict></plist>\n"
+
+fn text(path: str, content: str) -> Entry { Entry { path: path.clone(), content: .File(std.bytes.of_str(content)) } }
+fn code(path: str, move image: Vec<u8>) -> Entry { Entry { path: path.clone(), content: .File(image), executable: true } }
+fn link(path: str, target: str) -> Entry { Entry { path: path.clone(), content: .Link(target.clone()) } }
+
+fn mac_app() -> Vec<Entry> {
+    [
+        Entry { path: "Contents/Info.plist", content: .File(info("Demo")) },
+        text("Contents/PkgInfo", "APPL????"),
+        code("Contents/MacOS/Demo", arm()),
+        code("Contents/MacOS/helper", arm()),
+        code("Contents/Frameworks/libplain.1.dylib", library()),
+        link("Contents/Frameworks/libplain.dylib", "libplain.1.dylib"),
+        code("Contents/Frameworks/Inner.framework/Versions/A/Inner", library()),
+        Entry { path: "Contents/Frameworks/Inner.framework/Versions/A/Resources/Info.plist", content: .File(info("Inner")) },
+        link("Contents/Frameworks/Inner.framework/Versions/Current", "A"),
+        link("Contents/Frameworks/Inner.framework/Inner", "Versions/Current/Inner"),
+        link("Contents/Frameworks/Inner.framework/Resources", "Versions/Current/Resources"),
+        // Sparkle ships such a one, which leads nowhere.
+        link("Contents/Frameworks/Inner.framework/XPCServices", "Versions/Current/XPCServices"),
+        code("Contents/PlugIns/Share.appex/Contents/MacOS/Share", arm()),
+        Entry { path: "Contents/PlugIns/Share.appex/Contents/Info.plist", content: .File(info("Share")) },
+        text("Contents/Resources/a&b é.txt", "a & b"),
+        text("Contents/Resources/en.lproj/Main.strings", "hi"),
+        text("Contents/Resources/Base.lproj/Main.strings", "hi"),
+        text("Contents/Resources/.DS_Store", "x"),
+        link("Contents/Resources/short.txt", "a&b é.txt"),
+    ]
+}
+
+fn phone_app() -> Vec<Entry> {
+    [
+        Entry { path: "Info.plist", content: .File(info("Phone")) },
+        code("Phone", arm()),
+        code("Frameworks/Inner.framework/Inner", library()),
+        Entry { path: "Frameworks/Inner.framework/Info.plist", content: .File(info("Inner")) },
+        code("PlugIns/Share.appex/Share", arm()),
+        Entry { path: "PlugIns/Share.appex/Info.plist", content: .File(info("Share")) },
+        text("en.lproj/Main.strings", "hi"),
+        text("guest.wasm", "wasm"),
+    ]
+}
+
+fn set(mut files: Vec<Entry>, path: str, move content: Content) {
+    for i in 0..files.len() {
+        if files[i].path == path {
+            files[i].content = content
+            return
+        }
+    }
+    assert false
+}
+
+fn paths(ps: Vec<Problem>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in ps { out.push(p.path.clone()) }
+    out
+}
+
+fn refusal(move files: Vec<Entry>, options: Options) -> str {
+    try { let _ = sign_bundle(mut files, options)?; "" } catch { SignError { path, why } => "$path: $why" }
+}
+
+test "a program that was never signed is, and a changed byte is found" {
+    for image in [arm(), intel(), library()] {
+        assert verify_file("tool", image) == [Problem { path: "tool", why: "not signed" }]
+        let made = sign_file("tool", image.clone(), Options {})?
+        assert verify_file("tool", made).len() == 0
+        // Signed again it is the same to the last byte.
+        assert sign_file("tool", made.clone(), Options {})? == made
+        made[0x900] = 1
+        let found = verify_file("tool", made)
+        assert found.len() == 1 && found[0].why.starts_with("changed after it was signed (1 of")
+    }
+}
+
+test "the bytes are those codesign made on a Mac" {
+    // Recorded there; the test against codesign itself holds both together.
+    let plain = sign_file("tool", arm(), Options {})?
+    assert std.enc.hex_str(std.crypto.sha256(plain)) == "14bceb844ecffba45e44c92a1a2bb6d3e279781c93be20f95101d4a68c379a1a"
+    let full = sign_file("tool", join_fat([arm(), intel()])?, Options { hardened: true, rights: [Rights { path: "", xml: std.bytes.of_str(RIGHTS) }] })?
+    assert std.enc.hex_str(std.crypto.sha256(full)) == "e435208b6004190810a3c775a39274bea41eab38799d82cbf5563663e4c65004"
+}
+
+test "identifiers are made from file names as codesign makes them" {
+    let image = arm()
+    let tail = "-555549440102030405060708090a0b0c0d0e0f10"
+    for pair in [("foo", "foo$tail"), ("foo.dylib", "foo$tail"), ("foo.1.dylib", "foo.1"), ("foo.1.2", "foo.1"), ("foo.txt.2", "foo.txt.2"), ("a.b.c", "a.b"), ("foo.1a", "foo.1a")] {
+        assert identifier_of(pair.0, image, false)? == pair.1
+    }
+}
+
+test "programs for two processors are joined, and arm64 comes last" {
+    let both = join_fat([arm(), intel()])?
+    assert architectures(both)? == ["x86_64", "arm64"]
+    let twice = try { let _ = join_fat([both.clone(), arm()])?; "" } catch { SignError { why, .. } => why }
+    assert twice.contains("two programs for arm64")
+    assert verify_file("both", sign_file("both", both.clone(), Options {})?).len() == 0
+    let text = try { let _ = architectures(b"#!/bin/sh")?; "" } catch { SignError { why, .. } => why }
+    assert text.contains("not a Mach-O file")
+}
+
+test "the stack size is set in every program, and only in programs" {
+    let made = set_stack_size(join_fat([arm(), intel()])?, 8_388_608)?
+    for s in slices(made)? {
+        let part = made.view_of()[s.offset..s.offset + s.size]
+        let at = command_at(part, binfmt.parse_macho64(part) ?? (fail bad("")), binfmt.LC_MAIN) ?? 0
+        assert std.bytes.load_u64_le(part, at + 16) == 8_388_608
+    }
+    let odd = try { let _ = set_stack_size(arm(), 1000)?; "" } catch { SignError { why, .. } => why }
+    assert odd.contains("multiple of 16384")
+    let none = try { let _ = set_stack_size(library(), 0x4000)?; "" } catch { SignError { why, .. } => why }
+    assert none.contains("LC_MAIN")
+}
+
+test "a Mac app is signed from the inside out, and is as it was signed" {
+    let files = mac_app()
+    let changed = sign_bundle(mut files, Options {})?
+    assert changed.contains("Contents/Frameworks/Inner.framework/Versions/A/_CodeSignature/CodeResources")
+    assert changed.contains("Contents/MacOS/helper") && !changed.contains("Contents/Info.plist")
+    assert verify_bundle(mut files).len() == 0
+    let seal = plist.read(file_at(files, "Contents/_CodeSignature/CodeResources") ?? b"")?
+    let .Some(named) = seal.at("files2") else { fail bad("no files2") }
+    // Code inside is named as a whole, a link by where it leads, and what the rules leave out not at all.
+    for key in ["Frameworks/Inner.framework", "PlugIns/Share.appex", "MacOS/helper", "Frameworks/libplain.dylib", "Resources/a&b é.txt"] { assert named.at(key).is_some() }
+    for key in ["MacOS/Demo", "Info.plist", "PkgInfo", "Resources/.DS_Store", "PlugIns/Share.appex/Contents/Info.plist"] { assert named.at(key).is_none() }
+    // Nothing is left to do the second time.
+    assert sign_bundle(mut files, Options {})?.len() == 0
+}
+
+test "whatever is changed in a signed app is named" {
+    let good = mac_app()
+    let _ = sign_bundle(mut good, Options {})?
+    let resource = good.clone()
+    set(mut resource, "Contents/Resources/a&b é.txt", .File(b"other"))
+    assert paths(verify_bundle(mut resource)) == ["Contents/Resources/a&b é.txt"]
+    let added = good.clone()
+    added.push(text("Contents/Resources/new.txt", "x"))
+    assert verify_bundle(mut added) == [Problem { path: "Contents/Resources/new.txt", why: "added after the app was signed" }]
+    let gone = good.clone()
+    let _ = gone.remove(find(gone, "Contents/Resources/Base.lproj/Main.strings") ?? 999)?
+    assert verify_bundle(mut gone) == [Problem { path: "Contents/Resources/Base.lproj/Main.strings", why: "missing" }]
+    let language = good.clone()
+    let _ = language.remove(find(language, "Contents/Resources/en.lproj/Main.strings") ?? 999)?
+    assert verify_bundle(mut language).len() == 0
+    let bent = good.clone()
+    set(mut bent, "Contents/Resources/short.txt", .Link("Base.lproj"))
+    assert paths(verify_bundle(mut bent)) == ["Contents/Resources/short.txt"]
+    let details = good.clone()
+    set(mut details, "Contents/Info.plist", .File(std.bytes.of_str(std.text.from_utf8_lossy(info("Demo")).replace("dev.test", "org.test"))))
+    assert verify_bundle(mut details) == [Problem { path: "Contents/MacOS/Demo", why: "its Info.plist changed after it was signed" }]
+    let swapped = good.clone()
+    set(mut swapped, "Contents/MacOS/helper", .File(sign_file("another", arm(), Options {})?))
+    assert verify_bundle(mut swapped) == [Problem { path: "Contents/MacOS/helper", why: "not the code that was there when the app was signed" }]
+    let bare = mac_app()
+    assert paths(verify_bundle(mut bare)).contains("Contents/_CodeSignature/CodeResources")
+}
+
+test "an iPhone app is sealed file by file, with rights for the app and its extension" {
+    let files = phone_app()
+    let xml = std.bytes.of_str(RIGHTS)
+    let _ = sign_bundle(mut files, Options { rights: [Rights { path: "", xml: xml.clone() }, Rights { path: "PlugIns/Share.appex", xml: xml }] })?
+    assert verify_bundle(mut files).len() == 0
+    for path in ["Phone", "PlugIns/Share.appex/Share"] { assert std.bytes.find(file_at(files, path) ?? b"", 0, (file_at(files, path) ?? b"").len, b"get-task-allow") < 0x8000 }
+    let inner = file_at(files, "Frameworks/Inner.framework/Inner") ?? b""
+    assert std.bytes.find(inner, 0, inner.len, b"get-task-allow") == inner.len
+    set(mut files, "guest.wasm", .File(b"else"))
+    assert paths(verify_bundle(mut files)) == ["guest.wasm"]
+}
+
+test "what cannot be signed is refused with its path" {
+    let stray = mac_app()
+    stray.push(text("Contents/MacOS/note.txt", "x"))
+    assert refusal(stray, Options {}).starts_with("Contents/MacOS/note.txt: not code")
+    let beside = mac_app()
+    beside.push(text("note.txt", "x"))
+    assert refusal(beside, Options {}).starts_with("note.txt: beside the folder")
+    for target in ["/etc/hosts", "../../../out", "nowhere"] {
+        let leads = mac_app()
+        leads.push(link("Contents/Resources/odd", target))
+        assert refusal(leads, Options {}).starts_with("Contents/Resources/odd: a link to \"$target\"")
+    }
+    let system = mac_app()
+    system.push(link("Contents/Resources/fine", "/System/Library"))
+    assert refusal(system, Options {}) == ""
+    let nameless = mac_app()
+    set(mut nameless, "Contents/Info.plist", .File(b"<plist><dict/></plist>"))
+    assert refusal(nameless, Options {}).contains("no CFBundleExecutable")
+    assert refusal(mac_app(), Options { rights: [Rights { path: "Contents/PlugIns/No.appex", xml: [] }] }).starts_with("Contents/PlugIns/No.appex: entitlements for it")
+    assert refusal(mac_app(), Options { rights: [Rights { path: "", xml: b"<plist><dict><key>k</key><real>1</real></dict></plist>" }] }).contains("\"k\" is a <real>")
+}
+
+test "an app on disk is signed where it lies" {
+    provide { std.sys.MemFs } {
+        for f in mac_app() {
+            let path = "work/Demo.app/${f.path}"
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            match f.content { .File(bytes) => std.sys.Fs.write(path, bytes)?, .Link(target) => std.sys.Fs.symlink(target, path)? }
+        }
+        sign_folder("work/Demo.app", Options {})?
+        let files = read_folder("work/Demo.app")?
+        assert files.len() == mac_app().len() + 3 && verify_bundle(mut files).len() == 0
+        std.sys.Fs.write("work/tool", arm())?
+        sign_program("work/tool", Options {})?
+        assert verify_file("tool", std.sys.Fs.read("work/tool")?).len() == 0
+        let none = try { sign_folder("work/None.app", Options {})?; "" } catch { SignError { path, .. } => path }
+        assert none.contains("work/None.app")
+    }
+}
+
+test "the places of files follow the rules" {
+    assert place_of("Resources/en.lproj/a", false) == .Optional && place_of("Resources/Base.lproj/a", false) == .Sealed
+    assert place_of("Resources/x/Base.lproj/a", false) == .Optional && place_of("Resources/en.lproj/locversion.plist", false) == .Left
+    assert place_of("Library/LaunchDaemons/a", false) == .Sealed && place_of("Library/LoginItems/a", false) == .Code
+    assert place_of("Frameworks/a.dSYM/b", false) == .Sealed && place_of("a", false) == .Code && place_of("a", true) == .Sealed
+    assert old_place_of("Info.plist", true) == .Sealed && old_place_of("MacOS/a", false) == .Left
+}
+
+/// Runs a tool of the Mac and answers what it printed, after its exit code.
+fn told(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    "${if out.status is .Code(0) { "ok" } else { "refused" }} ${out.stdout}${out.stderr}"
+}
+
+test "codesign and lipo make the same files, and codesign takes ours and refuses what we refuse" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host } {
+        let dir = "tmp/signing"
+        if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+        std.sys.Fs.make_dir_all(dir)?
+        let fat = join_fat([arm(), intel()])?
+        std.sys.Fs.write("$dir/arm", arm())?
+        std.sys.Fs.write("$dir/intel", intel())?
+        assert told("/usr/bin/lipo", ["-create", "$dir/arm", "$dir/intel", "-output", "$dir/fat"])?.starts_with("ok")
+        assert std.sys.Fs.read("$dir/fat")? == fat
+
+        std.sys.Fs.write("$dir/rights", std.bytes.of_str(RIGHTS))?
+        std.sys.Fs.make_dir_all("$dir/theirs")?
+        std.sys.Fs.write("$dir/theirs/tool", arm())?
+        assert told("/usr/bin/codesign", ["--force", "--sign", "-", "$dir/theirs/tool"])?.starts_with("ok")
+        assert std.sys.Fs.read("$dir/theirs/tool")? == sign_file("tool", arm(), Options {})?
+        std.sys.Fs.write("$dir/theirs/tool", fat)?
+        assert told("/usr/bin/codesign", ["--force", "--sign", "-", "--options", "runtime", "--entitlements", "$dir/rights", "$dir/theirs/tool"])?.starts_with("ok")
+        assert std.sys.Fs.read("$dir/theirs/tool")? == sign_file("tool", fat, Options { hardened: true, rights: [Rights { path: "", xml: std.bytes.of_str(RIGHTS) }] })?
+
+        for f in mac_app() {
+            for app in ["Ours.app", "Theirs.app"] {
+                let path = "$dir/$app/${f.path}"
+                std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+                match f.content { .File(bytes) => std.sys.Fs.write(path, bytes)?, .Link(target) => std.sys.Fs.symlink(target, path)? }
+            }
+        }
+        sign_folder("$dir/Ours.app", Options {})?
+        assert told("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", "$dir/Theirs.app"])?.starts_with("ok")
+        assert read_sorted("$dir/Ours.app")? == read_sorted("$dir/Theirs.app")?
+        let check: Vec<str> = ["--verify", "--deep", "--strict", "$dir/Ours.app"]
+        assert told("/usr/bin/codesign", check)? == "ok "
+        std.sys.Fs.write("$dir/Ours.app/Contents/Resources/en.lproj/Main.strings", b"other")?
+        assert told("/usr/bin/codesign", check)?.starts_with("refused")
+        let files = read_folder("$dir/Ours.app")?
+        assert paths(verify_bundle(mut files)) == ["Contents/Resources/en.lproj/Main.strings"]
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+fn read_sorted(dir: str) -> Vec<Entry> needs { std.sys.Fs } fails { SignError } {
+    let files = read_folder(dir)?
+    sort_files(mut files)?
+    files
+}

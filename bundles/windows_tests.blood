@@ -1,0 +1,194 @@
+namespace bundles
+
+/// A program with one section of code, as small as Windows takes one: it returns at once.
+fn tiny_pe() -> Vec<u8> {
+    let b: Vec<u8> = [0u8 for _ in 0..0x400]
+    b[0] = 'M'
+    b[1] = 'Z'
+    for (at, n) in [(60u64, 0x80u32), (0x80, 0x4550), (0x84, 0x18664), (0x94, 0x2200F0), (0x98, 0x20B), (0xA8, 0x1000), (0xB8, 0x1000), (0xBC, 0x200), (0xD0, 0x2000), (0xD4, 0x200), (0xDC, 3), (0x104, 16)] { b.put_u32_le(at, n) }
+    put_name(mut b, 0x188, ".text")
+    for (at, n) in [(8u64, 0x200u32), (12, 0x1000), (16, 0x200), (20, 0x200), (36, 0x60000020)] { b.put_u32_le(0x188 + at, n) }
+    b[0x200] = 0xC3
+    b
+}
+
+fn icon_file(sizes: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(0x10000)
+    out.push_u16_le(sizes.len().to_u16())
+    for i in 0..sizes.len() {
+        out.push_bytes([sizes[i], sizes[i], 0, 0, 1, 0, 32, 0])
+        out.push_u32_le(3)
+        out.push_u32_le((6 + 16 * sizes.len() + 3 * i).to_u32())
+    }
+    for s in sizes { out.push_bytes([s, 'p', 'x']) }
+    out
+}
+
+fn stamp(manifest: str, icon: Option<Vec<u8>>) -> Stamp {
+    Stamp { manifest: manifest.clone(), icon: match icon { .Some(i) => .Some(i.clone()), .None => .None }, version: Version { version: "1.4.2-beta", product: "记事 Notes", description: "Notes", file: "notes.exe" }, console: false }
+}
+
+fn unstamped(b: [u8]) -> str { try { let _ = stamped(b, stamp("m", .None))?; "" } catch { w => w.text.clone() } }
+
+/// A program of somebody else, whose resources have texts for names and a section behind them.
+fn furnished(behind: bool) -> Vec<u8> fails { Wrong } {
+    let b = tiny_pe()
+    if behind {
+        // Linkers leave room for more sections than three.
+        let code = b.view_of()[0x200..0x400].to_vec()
+        b.truncate(0x200)
+        for _ in 0..0x200 { b.push(0) }
+        b.push_bytes(code)
+        b.put_u32_le(0xD4, 0x400)
+        b.put_u32_le(0x188 + 20, 0x400)
+    }
+    let p = pe(b)?
+    let all: Vec<Resource> = [
+        Resource { kind: Key { number: 10 }, name: Key { units: std.utf16.utf8_to_utf16("ZWEI") }, data: [2u8] }
+        Resource { kind: Key { units: std.utf16.utf8_to_utf16("OWN") }, name: Key { number: 7 }, language: 0x0407, page: 1252, data: std.bytes.of_str("something") }
+        Resource { kind: Key { number: 10 }, name: Key { units: std.utf16.utf8_to_utf16("EINS") }, data: [1u8, 1] }
+        Resource { kind: Key { number: MANIFEST }, name: Key { number: 1 }, language: 0x0407, data: std.bytes.of_str("<old/>") }
+        Resource { kind: Key { number: VERSION }, name: Key { number: 102 }, data: [7u8] }
+        Resource { kind: Key { number: ICON }, name: Key { number: 1 }, data: [9u8] }
+        Resource { kind: Key { number: ICON }, name: Key { number: 2 }, data: [8u8] }
+        Resource { kind: Key { number: ICON_GROUP }, name: Key { number: 1 }, data: [0u8, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, 1, 0, 0, 0, 1, 0] }
+        Resource { kind: Key { number: ICON_GROUP }, name: Key { number: 5 }, data: [0u8, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, 1, 0, 0, 0, 2, 0] }
+    ]
+    let out = b.clone()
+    p.put_resources(b, move all, mut out)?
+    if behind {
+        // As lld has it: what moves the program about comes last.
+        let end = out.len()
+        out.put_u16_le(0x86, 3)
+        put_name(mut out, 0x1D8, ".reloc")
+        for (at, n) in [(8u64, 12u32), (12, 0x3000), (16, 0x200), (20, end.to_u32()), (36, 0x42000040)] { out.put_u32_le(0x1D8 + at, n) }
+        for _ in 0..0x200 { out.push(0x55) }
+        out.put_u32_le(0xD0, 0x4000)
+    }
+    out
+}
+
+/// What Windows looks at before it starts a program.
+fn fits(b: [u8]) -> bool fails { Wrong } {
+    let p = pe(b)?
+    let next = 0x1000u64
+    for s in p.sections {
+        if s.at != next || s.from % p.file_align != 0 { return false }
+        next = up(s.at + s.size, p.align)
+    }
+    u32_at(b, p.optional + 56) == .Some(next)
+}
+
+fn of(all: Vec<Resource>, kind: u32, name: u32) -> Vec<u8> {
+    for r in all { if numbered(r, kind) && r.name.units.is_empty() && r.name.number == name { return r.data.clone() } }
+    []
+}
+
+test "a program without resources gets a manifest, an icon and a version" {
+    let b = stamped(tiny_pe(), stamp("<assembly/>", .Some(icon_file([16, 32]))))?
+    let p = read_program(b)?
+    assert fits(b)? && p.arch == "x64" && !p.console && p.libraries.is_empty()
+    assert p.manifest() == "<assembly/>" && p.says("ProductName") == "记事 Notes" && p.says("FileVersion") == "1.4.2.0" && p.says("OriginalFilename") == "notes.exe" && p.says("CompanyName").is_empty()
+    // The numbers themselves, which installers compare.
+    let v = of(p.resources, VERSION, 1)
+    assert u32_at(v, 40) == .Some(0xFEEF04BD) && u32_at(v, 48) == .Some(0x10004) && u32_at(v, 52) == .Some(0x20000)
+    // Each row of the group leads to its picture.
+    let g = of(p.resources, ICON_GROUP, 1)
+    assert g.len() == 6 + 2 * 14 && g[6] == 16 && g[20] == 32
+    assert of(p.resources, ICON, (u16_at(g, 18) ?? 0).to_u32())[0] == 16 && of(p.resources, ICON, (u16_at(g, 32) ?? 0).to_u32())[0] == 32
+    assert b == stamped(tiny_pe(), stamp("<assembly/>", .Some(icon_file([16, 32]))))?
+    // The code is where it was.
+    assert b[0x200] == 0xC3 && u32_at(b, 0xA8) == .Some(0x1000)
+}
+
+test "a program that has resources keeps them, wherever they are" {
+    for behind in [false, true] {
+        let old = furnished(behind)?
+        assert fits(old)?
+        let b = stamped(old, stamp("<new/>", .Some(icon_file([48]))))?
+        let p = read_program(b)?
+        assert fits(b)? && p.manifest() == "<new/>"
+        let had = read_program(old)?.resources
+        for r in had { if !numbered(r, MANIFEST) && !numbered(r, VERSION) && !(is_first(r) && (numbered(r, ICON) || numbered(r, ICON_GROUP))) { assert p.resources.contains(r) } }
+        // One manifest in all languages and one version, ours; and the picture that only the old icon had is gone.
+        assert [r.language for r in p.resources if numbered(r, MANIFEST)] == [ENGLISH]
+        assert !p.resources.any({ r => r.data == [9u8] }) && p.resources.len() == had.len() && p.says("FileVersion") == "1.4.2.0"
+        let kinds: Vec<u32> = [r.kind.number for r in p.resources]
+        let names: Vec<str> = [std.utf16.utf16_to_utf8_lossy(r.name.units) for r in p.resources if r.kind.number == 10]
+        assert kinds == [0, 3, 3, 10, 10, 14, 14, 16, 24] && names == ["EINS", "ZWEI"]
+        if behind { let s = pe(b)?.sections; assert s.len() == 4 && b[s[2].from] == 0x55 && b[s[0].from] == 0xC3 } else { assert pe(b)?.sections.len() == 2 }
+        // Doing it again adds nothing.
+        assert read_program(stamped(b, stamp("<new/>", .Some(icon_file([48]))))?)?.resources.len() == p.resources.len()
+    }
+}
+
+test "the checksum is the one of Windows" {
+    // Worked out by hand: 0x0201 + 0xFFFF + 0x0005 runs over once, and there are five bytes.
+    assert checksum([1u8, 2, 255, 255, 5]) == 0x0206 + 5
+    let b = stamped(tiny_pe(), stamp("m", .None))?
+    let said = u32_at(b, 0xD8) ?? 0
+    b.put_u32_le(0xD8, 0)
+    assert said == checksum(b).to_u64() && said != 0
+}
+
+test "what is no program, is signed or has something behind it is refused" {
+    assert unstamped(b"#!/bin/sh").contains("no program for Windows")
+    let b = tiny_pe()
+    b.put_u16_le(0x98, 0x10B)
+    assert unstamped(b).contains("32 bits")
+    b = tiny_pe()
+    b.put_u32_le(0x98 + 144, 0x400)
+    b.put_u32_le(0x98 + 148, 8)
+    b.push_bytes([1u8, 2, 3, 4, 5, 6, 7, 8])
+    assert unstamped(b).contains("is signed")
+    b = tiny_pe()
+    b.push(1)
+    assert unstamped(b).contains("behind its last section")
+    // Names for a debugger may go, but not what is behind them.
+    b = tiny_pe()
+    b.put_u32_le(0x8C, 0x400)
+    b.put_u32_le(0x90, 1)
+    for _ in 0..18 { b.push(7) }
+    b.push_u32_le(4)
+    assert stamped(b, stamp("m", .None))?.len() == stamped(tiny_pe(), stamp("m", .None))?.len()
+    b.push(1)
+    assert unstamped(b).contains("behind its last section")
+    b = tiny_pe()
+    b.put_u32_le(0xD4, 0x1B0)
+    assert unstamped(b).contains("no room")
+    let whole = furnished(true)?
+    for i in 0..60u64 { assert !unstamped(whole.view_of()[0..whole.len() * i / 60]).is_empty() }
+}
+
+const APPX: str = "<?xml version=\"1.0\"?><Package xmlns=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\"><Identity Name=\"Microsoft.WindowsAppRuntime.1.8\"/><Extensions><Extension Category=\"windows.activatableClass.inProcessServer\"><InProcessServer><Path>Microsoft.UI.Xaml.dll</Path><ActivatableClass ActivatableClassId=\"Microsoft.UI.Xaml.Application\" ThreadingModel=\"Both\"/></InProcessServer></Extension><Extension><InProcessServer><Path>onnxruntime.dll</Path><ActivatableClass ActivatableClassId=\"Ort\" ThreadingModel=\"both\"/></InProcessServer></Extension><Extension><InProcessServer><Path>Gone.dll</Path><ActivatableClass ActivatableClassId=\"Gone\" ThreadingModel=\"both\"/></InProcessServer></Extension><Extension><InProcessServer><Path>Microsoft.UI.Xaml.dll</Path><ActivatableClass ActivatableClassId=\"A&amp;B\" ThreadingModel=\"STA\"/></InProcessServer></Extension></Extensions></Package>"
+
+test "an app takes of the runtime what it needs, and says which classes are in it" {
+    provide { std.sys.MemFs } {
+        for d in ["/rt/en-us", "/rt/AppxMetadata", "/rt/NpuDetect"] { std.sys.Fs.make_dir_all(d)? }
+        for name in ["microsoft.ui.xaml.dll", "Microsoft.WindowsAppRuntime.dll", "Microsoft.WindowsAppRuntime.Bootstrap.dll", "en-us/Microsoft.ui.xaml.dll.mui", "onnxruntime.dll", "Microsoft.UI.winmd", "AppxSignature.p7x", "AppxMetadata/x", "NpuDetect/y.dll", ".sdk-stamp"] { std.sys.Fs.write("/rt/$name", [1u8])? }
+        std.sys.Fs.write("/rt/AppxManifest.xml", std.bytes.of_str(APPX))?
+        assert (try { let _ = read_windows_runtime("/rt", false)?; "" } catch { w => w.text.clone() }).contains("no resources.pri")
+        std.sys.Fs.write("/rt/resources.pri", [1u8])?
+        let r = read_windows_runtime("/rt", false)?
+        let names: Vec<str> = [i.path.clone() for i in r.files.items()]
+        names.sort()
+        assert names == ["Microsoft.WindowsAppRuntime.dll", "en-us/Microsoft.ui.xaml.dll.mui", "microsoft.ui.xaml.dll", "resources.pri"]
+        assert r.served == [Served { file: "microsoft.ui.xaml.dll", classes: [("Microsoft.UI.Xaml.Application", "both"), ("A&B", "sta")] }]
+        assert read_windows_runtime("/rt", true)?.served.len() == 2
+        let m = Manifest { name: "notes", description: "x", version: "1", arch: "x64", dpi_awareness: "system", utf8: true, served: r.served.clone() }
+        let text = m.xml()?
+        assert text.contains("<file name=\"microsoft.ui.xaml.dll\">\n    <activatableClass name=\"Microsoft.UI.Xaml.Application\" threadingModel=\"both\" xmlns=\"urn:schemas-microsoft-com:winrt.v1\"/>") && text.contains("A&amp;B")
+    }
+}
+
+test "an app for Windows is one folder in a zip" {
+    provide { std.sys.MemFs } {
+        let a = WindowsApp { slug: "notes", program: .Bytes { data: [1u8] }, icon: .Some([2u8]), files: Tree.new(), libraries: Tree.new() }
+        a.files.text("notes.wasm", "w")?
+        a.libraries.text("en-us/a.dll.mui", "l")?
+        let t = (move a).portable("notes-1.4.0-windows-x64")?
+        t.write_zip("/a.zip")?
+        assert [f.path.clone() for f in read_zip(std.sys.Fs.read("/a.zip")?)?] == ["notes-1.4.0-windows-x64/notes.exe", "notes-1.4.0-windows-x64/notes.ico", "notes-1.4.0-windows-x64/notes.wasm", "notes-1.4.0-windows-x64/en-us/a.dll.mui"]
+    }
+}

@@ -1,0 +1,252 @@
+/// What of all this is on the machine: for `sdk list` and for `doctor`.
+namespace verx_toolchain
+
+@derive(Eq, Copy, Show)
+pub enum State {
+    Good
+    /// Something is built without it, or there is another way.
+    Warn
+    Missing
+}
+
+/// One thing that was looked for. The names of the fields are those of mx's JSON, for scripts that read them.
+@derive(std.Json)
+pub struct Probe {
+    pub name: str
+    pub category: str
+    pub ok: bool
+    /// "good", "warn" or "missing".
+    pub state: str
+    pub path: str = ""
+    pub version: str = ""
+    pub detail: str = ""
+    pub fix: str = ""
+}
+
+/// Whether a target can be built, packed and started here: "ok", "missing", or "na" where no machine of this kind can.
+@derive(std.Json)
+pub struct Row { pub target: str, pub build: str, pub pack: str, pub run: str, pub fix: str }
+
+@derive(std.Json)
+pub struct Report {
+    pub ok: bool
+    pub host_os: str
+    pub host_arch: str
+    pub blood: str
+    pub summary_ok: u64
+    pub summary_warn: u64
+    pub summary_missing: u64
+    pub probes: Vec<Probe>
+    pub matrix: Vec<Row>
+}
+
+/// One line of `sdk list`.
+@derive(std.Json)
+pub struct Sdk { pub id: str, pub target: str, pub installed: bool, pub path: str, pub version: str, pub detail: str, pub install_hint: str }
+
+@derive(std.Json)
+pub struct SdkList { pub ok: bool, pub count: u64, pub installed: u64, pub sdks: Vec<Sdk> }
+
+enum Look {
+    Blood, Clang, WasmLinker, Llvm { name: str }, Apple { sdk: AppleSdk }, Libtool, Ndk, BuildTools, Platform, Adb, Java, Zig, Linux { arch: Arch }, Windows { arch: Arch }, WinAppSdk { arch: Arch }, Xwin
+}
+
+struct Item { id: str, category: str, target: str, look: Look, state: State = .Missing }
+
+/// All that is looked for on this system.
+fn items(host: Host) -> Vec<Item> {
+    let out: Vec<Item> = [
+        Item { id: "blood", category: "core", target: "all", look: .Blood }
+        Item { id: "llvm-clang", category: "core", target: "all", look: .Clang }
+        Item { id: "wasm-ld", category: "core", target: "wasm32", look: .WasmLinker }
+        Item { id: "apple-macos-sdk", category: "apple", target: "macos", look: .Apple { sdk: .Mac } }
+        Item { id: "apple-ios-sdk", category: "apple", target: "ios", look: .Apple { sdk: .Phone } }
+        Item { id: "apple-ios-simulator-sdk", category: "apple", target: "ios-sim", look: .Apple { sdk: .Simulator } }
+    ]
+    if !(host.system is .MacOs) {
+        out.push(Item { id: "ld64.lld", category: "apple", target: "macos,ios", look: .Llvm { name: "ld64.lld" } })
+        out.push(Item { id: "libtool", category: "apple", target: "ios", look: .Libtool })
+    }
+    let more: Vec<Item> = [
+        Item { id: "android-ndk", category: "android", target: "android", look: .Ndk }
+        Item { id: "android-build-tools", category: "android", target: "android", look: .BuildTools }
+        Item { id: "android-platform", category: "android", target: "android", look: .Platform }
+        Item { id: "adb", category: "android", target: "android", look: .Adb, state: .Warn }
+        Item { id: "java", category: "android", target: "android", look: .Java }
+        Item { id: "linux-x64", category: "linux", target: "linux-x64", look: .Linux { arch: .X64 } }
+        Item { id: "linux-arm64", category: "linux", target: "linux-arm64", look: .Linux { arch: .Arm64 } }
+        Item { id: "linux-zig", category: "linux", target: "linux", look: .Zig, state: .Warn }
+        Item { id: "ld.lld", category: "llvm", target: "linux", look: .Llvm { name: "ld.lld" }, state: .Warn }
+        Item { id: "lld-link", category: "llvm", target: "windows", look: .Llvm { name: "lld-link" }, state: .Warn }
+        Item { id: "llvm-lib", category: "llvm", target: "windows", look: .Llvm { name: "llvm-lib" }, state: .Warn }
+        Item { id: "llvm-rc", category: "llvm", target: "windows", look: .Llvm { name: "llvm-rc" }, state: .Warn }
+        Item { id: "llvm-symbolizer", category: "llvm", target: "all", look: .Llvm { name: "llvm-symbolizer" }, state: .Warn }
+        Item { id: "windows-x64", category: "windows", target: "windows-x64", look: .Windows { arch: .X64 } }
+        Item { id: "windows-arm64", category: "windows", target: "windows-arm64", look: .Windows { arch: .Arm64 } }
+        // Only apps with WinUI need it.
+        Item { id: "winappsdk-x64", category: "windows", target: "windows-x64", look: .WinAppSdk { arch: .X64 }, state: .Warn }
+        Item { id: "winappsdk-arm64", category: "windows", target: "windows-arm64", look: .WinAppSdk { arch: .Arm64 }, state: .Warn }
+    ]
+    out.append_move(move more)
+    if !(host.system is .Windows) { out.push(Item { id: "windows-xwin", category: "windows", target: "windows", look: .Xwin, state: .Warn }) }
+    out
+}
+
+struct Seen { path: str, version: str = "", detail: str = "" }
+
+fn version_line(path: str) -> str needs { Machine } { (Machine.says([path.clone(), "--version"]) ?? "").trim().split("\n")[0].clone() }
+
+fn look(it: Look) -> Seen needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    match it {
+        .Blood => { let p = find_blood()?; let v = version_line(p); Seen { path: p, version: v } }
+        .Clang => { let p = find_clang()?; let v = version_line(p); Seen { path: p, version: v } }
+        .WasmLinker => { let p = find_wasm_linker()?; let v = version_line(p); Seen { path: p, version: v } }
+        .Llvm { name } => Seen { path: find_llvm(name)? }
+        .Apple { sdk } => match find_apple(sdk)? {
+            .Xcode { sdk: path } => Seen { path, detail: "from Xcode" }
+            .Folder { sdk: path, .. } => Seen { path, detail: "with LLVM" }
+        }
+        .Libtool => { check_libtool()?; Seen { path: LIBTOOL } }
+        .Ndk => { let n = find_ndk()?; Seen { path: n.path.clone(), version: n.revision.clone() } }
+        .BuildTools => in_android("build-tools/$BUILD_TOOLS", "build-tools;$BUILD_TOOLS", BUILD_TOOLS)?
+        .Platform => in_android("platforms/$PLATFORM", "platforms;$PLATFORM", PLATFORM)?
+        .Adb => { let s = in_android("platform-tools", "platform-tools", "")?; Seen { path: host.join(s.path, host.program("adb")) } }
+        .Java => { let p = find_java()?; let v = version_line(p); Seen { path: p, version: v } }
+        .Zig => Seen { path: find_zig()? ?? (fail Trouble { what: "zig is not on PATH", fix: "Install zig, or name it with VERX_ZIG." }) }
+        .Linux { arch } => match find_linux(arch)? {
+            .Sysroot { dir, .. } => Seen { path: dir, detail: "a folder with the libraries" }
+            .Zig { zig, .. } => Seen { path: zig, detail: "zig's own glibc" }
+            .Own => Seen { path: "/", detail: "this machine's own libraries" }
+        }
+        .Windows { arch } => match find_windows(arch)? {
+            .Xwin { dir, .. } => Seen { path: dir, detail: "from xwin" }
+            .Installed { clang } => Seen { path: clang, detail: "clang finds Visual Studio's build tools when it links; whether they are there was not looked at" }
+        }
+        .WinAppSdk { arch } => { let p = find_winappsdk(WINAPPSDK, arch)?; let v = winappsdk_version(p); Seen { path: p, version: v } }
+        .Xwin => { let p = find_xwin()?; let v = version_line(p); Seen { path: p, version: v } }
+    }
+}
+
+fn in_android(inner: str, package: str, version: str) -> Seen needs { Machine } fails { Trouble } {
+    let path = Machine.host().join(find_android()?, inner)
+    if !is_folder(path) { fail Trouble { what: "there is no $path", fix: "Install it with sdkmanager \"$package\"." } }
+    Seen { path, version: version.clone() }
+}
+
+fn probe(it: Item, toolchain: str) -> Probe needs { Machine } {
+    let out = Probe { name: it.id.clone(), category: it.category.clone(), ok: false, state: "missing" }
+    try {
+        let s = look(it.look)?
+        out.path = s.path.clone()
+        out.version = s.version.clone()
+        out.detail = s.detail.clone()
+        out.ok = true
+        if it.look is .Blood && toolchain != "" && !s.version.contains(" $toolchain ") {
+            out.ok = false
+            out.state = "warn"
+            out.detail = "the workspace asks for $toolchain"
+            out.fix = "Blood changes over by itself in the workspace. If it says that it does not have it: blood toolchain install $toolchain."
+        }
+    } catch { Trouble { what, fix } => {
+        out.detail = what
+        out.fix = fix
+        if it.state is .Warn { out.state = "warn" }
+    } }
+    if out.ok { out.state = "good" }
+    out
+}
+
+/// Which groups matter for a target.
+fn matters(category: str, target: Option<Target>, host: Host) -> bool {
+    let family = match target { .None => return true, .Some(t) => t.family() }
+    if category == "core" { return true }
+    match family {
+        .MacOs | .Ios => category == "apple" || category == "llvm" && !(host.system is .MacOs)
+        .Android => category == "android"
+        .Linux => category == "linux" || category == "llvm"
+        .Windows => category == "windows" || category == "llvm"
+        .Wasm => false
+    }
+}
+
+fn word(good: bool) -> str { if good { "ok" } else { "missing" } }
+
+fn row(t: Target) -> Row needs { Machine } {
+    let host = Machine.host()
+    let fix = ""
+    let build = try { let _ = plan(Ask { target: t, work: "" })?; "ok" } catch { Trouble { what, fix: how } => { fix = "$what. $how"; "missing" } }
+    let (pack, run): (str, str) = match t.family() {
+        .MacOs => ("ok", if host.system is .MacOs && (host.arch is .Arm64 || t is .MacX64) { "ok" } else { "na" })
+        .Ios => ("ok", if host.system is .MacOs { word(Machine.says(["xcrun", "--find", if t is .IosArm64 { "devicectl" } else { "simctl" }]) is .Some) } else { "na" })
+        .Android => (word((try look(.BuildTools)) is .Ok && (try look(.Platform)) is .Ok && (try find_java()) is .Ok), word((try look(.Adb)) is .Ok))
+        .Linux => ("ok", if host.system is .Linux && host.arch == t.arch() { "ok" } else { "na" })
+        .Windows => ("ok", if host.system is .Windows && (host.arch is .Arm64 || t is .WindowsX64) { "ok" } else { "na" })
+        .Wasm => ("na", "na")
+    }
+    Row { target: t.name(), build, pack, run, fix }
+}
+
+fn system_word(s: System) -> str { match s { .MacOs => "macos", .Linux => "linux", .Windows => "windows" } }
+
+/// Looks at everything, or at what one target needs. `toolchain` is the Blood that the workspace asks for, empty if there is none.
+pub fn doctor(target: Option<Target>, toolchain: str) -> Report needs { Machine } {
+    let host = Machine.host()
+    let probes: Vec<Probe> = [probe(i, toolchain) for i in items(host) if matters(i.category, target, host)]
+    let matrix: Vec<Row> = match target { .Some(t) => [row(t)], .None => [row(t) for t in targets()] }
+    let good: u64 = 0
+    let warn: u64 = 0
+    for p in probes { if p.ok { good += 1 } else if p.state == "warn" { warn += 1 } }
+    let missing = probes.len() - good - warn
+    let blood = ""
+    for p in probes { if p.name == "blood" { blood = p.version.clone() } }
+    Report { ok: missing == 0, host_os: system_word(host.system), host_arch: match host.arch { .Arm64 => "arm64", .X64 => "x64" }, blood, summary_ok: good, summary_warn: warn, summary_missing: missing, probes, matrix }
+}
+
+/// For people: a line for each thing, what to do about those that are not good, and a table of the targets.
+pub fn Report.text(r: Report) -> str {
+    let out = "verx doctor on ${r.host_os} ${r.host_arch}\n"
+    let category = ""
+    for p in r.probes {
+        if p.category != category { category = p.category.clone(); out.push("\n[$category]\n") }
+        out.push("  [${if p.ok { "ok" } else { p.state }}] ${p.name}")
+        for word in [p.version.clone(), p.path.clone()] { if word != "" { out.push(" ${word}") } }
+        if p.detail != "" { out.push(": ${p.detail}") }
+        out.push("\n")
+        if p.fix != "" { out.push("      ${p.fix}\n") }
+    }
+    out.push("\n  TARGET         BUILD    PACK     RUN      NOTE\n")
+    for m in r.matrix { out.push("  ${padded(m.target, 14)} ${padded(m.build, 8)} ${padded(m.pack, 8)} ${padded(m.run, 8)} ${m.fix}".trim_end()); out.push("\n") }
+    out.push("\nSummary: ${r.summary_ok} ok, ${r.summary_warn} warn, ${r.summary_missing} missing\n")
+    out
+}
+
+fn padded(text: str, width: u64) -> str { "$text${std.text.repeat(" ", if text.len() < width { width - text.len() } else { 0 })}" }
+
+/// The SDKs and tools for one target, or all, and which of them are there.
+pub fn sdk_list(target: Option<Target>) -> SdkList needs { Machine } {
+    let host = Machine.host()
+    let sdks: Vec<Sdk> = []
+    let installed: u64 = 0
+    for i in items(host) {
+        if i.look is .Blood || !matters(i.category, target, host) { continue }
+        let p = probe(i, "")
+        if p.ok { installed += 1 }
+        sdks.push(Sdk { id: p.name.clone(), target: i.target.clone(), installed: p.ok, path: p.path.clone(), version: p.version.clone(), detail: p.detail.clone(), install_hint: p.fix.clone() })
+    }
+    SdkList { ok: true, count: sdks.len(), installed, sdks }
+}
+
+/// The same for people.
+pub fn SdkList.text(l: SdkList) -> str {
+    let out = "${l.installed} of ${l.count} are there\n"
+    for s in l.sdks {
+        out.push("  [${if s.installed { "installed" } else { "missing" }}] ${s.id} (${s.target})")
+        if s.version != "" { out.push(" (${s.version})") }
+        if s.path != "" { out.push(" -> ${s.path}") }
+        if s.detail != "" { out.push(" : ${s.detail}") }
+        out.push("\n")
+        if s.install_hint != "" { out.push("      hint: ${s.install_hint}\n") }
+    }
+    out
+}

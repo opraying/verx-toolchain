@@ -1,0 +1,9 @@
+/// `bundles`: the files of an app, laid out for each system, and the packages they are given out in.
+Package {
+    name: "bundles"
+    version: "0.13.0"
+    caps: []
+    test_caps: [.Fs, .Process]
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "tar", source: .Blood }, Dep { name: "xml", source: .Blood }]
+}

@@ -1,0 +1,126 @@
+/// Updates of a guest or of an app: the key that signs them, and the files for a server. See `docs/UPDATES.md`.
+namespace verx
+
+@derive(cli.Command)
+struct KeyArgs {
+    place: Place
+    common: Common
+    @cli.Command(positional: true, value_name: "FILE", help: "Where the new key goes: a file that is not there yet, outside of every repository")
+    file: str
+    @cli.Command(value_name: "FILE", help: "The key there is now, which announces the new one")
+    key_file: Option<str>
+    @cli.Command(value_name: "NAME", help: "The same, in the environment variable with this name")
+    key_env: Option<str>
+}
+
+@derive(cli.Command)
+struct ReleaseArgs {
+    place: Place
+    common: Common
+    @cli.Command(help: "The whole app instead of its guest, for apps that renew themselves")
+    app: bool
+    @cli.Command(short: "t", value_name: "TARGET", help: "With --app: the systems, with commas between them (default: this one)")
+    target: Option<str>
+    @cli.Command(short: "n", value_name: "NUMBER", help: "Higher than that of every version before, also of the guest in the app itself")
+    number: u64
+    @cli.Command(value_name: "FILE", help: "The key that signs")
+    key_file: Option<str>
+    @cli.Command(value_name: "NAME", help: "The same, in the environment variable with this name")
+    key_env: Option<str>
+    @cli.Command(value_name: "VERSION", help: "The oldest version of the app that may take it (default: any)")
+    least: Option<str>
+    @cli.Command(value_name: "TEXT", help: "What is new, for the users")
+    notes: Option<str>
+    @cli.Command(short: "o", value_name: "DIR", help: "Where the files go (default: dist/updates in the folder of the app)")
+    out: Option<str>
+    @cli.Command(help: "With --app: do not ask Apple for time stamps, as with verx pack")
+    no_timestamp: bool
+}
+
+/// The public keys of the app, beside verx.jsonc. It belongs into the repository, and the private ones never do.
+const KEYS: str = "updates.keys"
+
+/// Whether a file lies in one, where it really is: the file itself need not be there yet.
+fn in_repository(path: str) -> bool needs { std.sys.Fs } {
+    let folder = std.path.parent(verx_config.slashed(path)) ?? "."
+    let start = std.path.join(std.sys.Fs.resolve(if folder.is_empty() { "." } else { folder.clone() }) ?? folder.clone(), "x")
+    let at = verx_config.slashed(std.sys.Fs.resolve(path) ?? start)
+    loop {
+        at = std.path.parent(at) ?? return false
+        if there(std.path.join(at, ".git")) { return true }
+        if (std.path.parent(at) ?? at.clone()) == at { return false }
+    }
+}
+
+/// 32 bytes, or the same as 64 digits. What they are is said nowhere, also not in an error.
+fn seed_in(bytes: [u8], by: str) -> [u8; 32] fails { Failed } {
+    let out = [0u8; 32]
+    if bytes.len() == 32 { for i in 0..32 { out[i] = bytes[i] }; return out }
+    let text = std.text.from_utf8_lossy(bytes).trim().clone()
+    let strange = Failed { text: "what $by names is no key", hint: "verx key makes one: 32 bytes, or the same as 64 digits" }
+    if text.len() != 64 { fail strange }
+    let n = std.enc.hex_decode(text, mut out) catch { _ => fail strange }
+    if n != 32 { fail strange }
+    out
+}
+
+/// The private key, from where the user says it is.
+fn seed_of(file: Option<str>, env: Option<str>) -> Option<[u8; 32]> needs { std.sys.Env, std.sys.Fs } fails { Failed } {
+    if file is .Some(_) && env is .Some(_) { fail Failed { text: "--key-file and --key-env both name the key", usage: true } }
+    if env is .Some(name) { return .Some(seed_in(std.bytes.of_str(std.sys.Env.var(name) ?? fail Failed { text: "the environment has no $name", usage: true }), "--key-env")?) }
+    let path = file ?? return .None
+    if in_repository(path) { fail Failed { text: "the key that --key-file names lies in a repository", hint: "move it out, and if it was ever committed, make another one" } }
+    let s = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => fail Failed { text: "the file that --key-file names cannot be read: ${kind.message()}", usage: true } }
+    if !std.os.windows() && s.kind is .File && (s.mode & 0o077) != 0 { fail Failed { text: "others on this machine can read the key that --key-file names", hint: "chmod 600 for that file" } }
+    .Some(seed_in(read_named(path, "--key-file")?, "--key-file")?)
+}
+
+fn keys_text(p: Project) -> str needs { std.sys.Fs } fails { Failed } {
+    let at = beside(p.folder, KEYS)
+    if !there(at) { return "" }
+    std.sys.Fs.read_text(at) catch { _ => fail Failed { text: "$at cannot be read" } }
+}
+
+fn new_key(m: Manner, o: KeyArgs) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    let p = Project.open(o.place)?
+    if there(o.file) { fail Failed { text: "${o.file} is there already", hint: "a key is never overwritten", usage: true } }
+    if in_repository(o.file) { fail Failed { text: "${o.file} would lie in a repository", hint: "keep it elsewhere: whoever has it can give out updates of this app", usage: true } }
+    let now = seed_of(o.key_file, o.key_env)?
+    let text = keys_text(p)?
+    // Whether it can be announced is known before there is a new one.
+    let _ = try { verx_guest.with_key(text, p.config.app.id, now, [0u8; 32])? } catch { verx_guest.Troubles { all } => fail troubled("the key", all) }
+    let next = std.crypto.ed25519_create_key_file(o.file) catch { e => fail Failed { text: "${o.file} cannot be written: $e" } }
+    let all = try { verx_guest.with_key(text, p.config.app.id, now, next)? } catch { verx_guest.Troubles { all } => fail troubled("the key", all) }
+    let at = beside(p.folder, KEYS)
+    try { std.sys.Fs.write(at, std.bytes.of_str(all))? } catch { e => fail unwritten(e) }
+    let public = std.enc.hex_32(next)
+    m.step("the private key is in ${o.file}; keep a copy where no machine reads it")
+    m.step("$at names all public keys: commit it")
+    if text.is_empty() { m.step("this one goes into \"app.updates.key\" or \"guest.updates.key\", and with a guest into the app") } else { m.step("from now on this one signs; apps built from now on have it as their \"updates.key\"") }
+    if m.json { report("{\n  \"ok\": true,\n  \"public_key\": ${quoted(public)}\n}")? } else { report(public)? }
+    0u8
+}
+
+fn troubled(what: str, all: Vec<verx_guest.Trouble>) -> Failed { Failed { text: "$what: ${std.text.join([t.what.clone() for t in all], "; ")}", hint: std.text.join([t.fix.clone() for t in all if !t.fix.is_empty()], "\n       ") } }
+
+fn release(m: Manner, o: ReleaseArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, std.sys.Clock, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
+    let p = Project.open(o.place)?
+    if o.app { return release_app(m, move p, o)? }
+    if o.target is .Some(_) { fail Failed { text: "a guest is the same for every system", hint: "-t goes with --app", usage: true } }
+    let g = p.config.guest ?? fail Failed { text: "this app has no guest", hint: "--app gives out the app itself", usage: true }
+    let to = g.updates ?? fail Failed { text: "\"guest.updates\" is missing", hint: "it says where updates are and which key signs them: { \"key\": \"…\", \"url\": \"https://…/notes.release\" }", usage: true }
+    if !has_one_guest(p) { fail Failed { text: "the app has several guests, and an update is one file", usage: true } }
+    if o.least is .Some(v) && updates.Version.of(v) is .None { fail Failed { text: "--least is \"$v\"; it has to be like 1.4.0", usage: true } }
+    // All that can be wrong is looked at before the guest is built.
+    let seed = seed_of(o.key_file, o.key_env)? ?? fail Failed { text: "nothing names the key that signs", hint: "--key-file FILE, or --key-env NAME", usage: true }
+    let keys = updates.keys_of(keys_text(p)?) ?? fail Failed { text: "$KEYS cannot be read", hint: "verx key writes it" }
+    let _ = p.renew(m)?
+    let _ = p.serves(m)?
+    let made = make_guests(m, p, false, .None, true)? ?? fail Failed { text: "\"entry.model\" is not \"guest\"", usage: true }
+    let u = verx_guest.Update { id: p.config.app.id.clone(), version: p.config.app.version.clone(), number: o.number, least: or(o.least, ""), notes: or(o.notes, ""), url: to.url.clone(), keys, known: to.key.clone() }
+    let out = or(o.out, beside(whole(p.folder)?, "dist/updates"))
+    let paths = try { verx_guest.give_out(u, seed, made.modules[0].path, out)? } catch { verx_guest.Troubles { all } => fail troubled("nothing is given out", all) }
+    m.step("number ${o.number} is signed; put the files on the server in this order")
+    if m.json { report("{\n  \"ok\": true,\n  \"artifacts\": [${std.text.join([quoted(x) for x in paths], ", ")}]\n}")? } else { for x in paths { report(x)? } }
+    0u8
+}

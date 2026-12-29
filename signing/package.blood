@@ -1,0 +1,9 @@
+/// `signing`: puts Apple's code signatures into programs and whole apps, and checks them, without a Mac.
+/// Ad hoc, or with a certificate and its key from PEM files.
+Package {
+    name: "signing"
+    version: "0.13.0"
+    caps: [.Fs]
+    test_caps: [.Fs, .Process]
+    deps: [Dep { name: "binfmt", source: .Blood }, Dep { name: "plist" }]
+}

@@ -1,0 +1,109 @@
+namespace verx
+
+fn wide(s: str) -> Vec<u8> { joined([high(c.to_u64(), 2) for c in std.bytes.of_str(s)]) }
+
+/// A font with no letters: its names, as (system, language, which, text), how heavy it is and whether it leans, and from which weight to which with an axis.
+fn font(names: Vec<(u64, u64, u64, str)>, weight: u64 = 400, leans: bool = false, axis: Option<(u64, u64)> = .None, more: Vec<(Vec<u8>, Vec<u8>)> = []) -> Vec<u8> {
+    let (rows, texts): (Vec<Vec<u8>>, Vec<u8>) = ([], [])
+    for (system, language, what, text) in names {
+        let said = if system == 1 { std.bytes.of_str(text) } else { wide(text) }
+        rows.push(joined([high(system, 2), high(1, 2), high(language, 2), high(what, 2), high(said.len(), 2), high(texts.len(), 2)]))
+        for c in said { texts.push(c) }
+    }
+    let tables: Vec<(Vec<u8>, Vec<u8>)> = [
+        (b"OS/2".to_vec(), joined([high(4, 2), high(0, 2), high(weight, 2), [0u8 for _ in 0..56], high(if leans { 1 } else { 64 }, 2), [0, 0]]))
+        (b"name".to_vec(), joined([high(0, 2), high(rows.len(), 2), high(6 + 12 * rows.len(), 2), joined(rows), texts]))
+    ]
+    if axis is .Some((from, to)) { tables.push((b"fvar".to_vec(), joined([high(1, 2), high(0, 2), high(16, 2), high(2, 2), high(2, 2), high(20, 2), high(0, 4), b"opsz".to_vec(), high(0, 16), b"wght".to_vec(), high(from, 2), high(0, 2), high(400, 2), high(0, 2), high(to, 2), high(0, 6)]))) }
+    for t in more { tables.push(t.clone()) }
+    let (heads, bodies, at): (Vec<Vec<u8>>, Vec<Vec<u8>>, u64) = ([[0, 1, 0, 0], high(tables.len(), 2), high(0, 6)], [], 12 + 16 * tables.len())
+    for (tag, body) in tables {
+        heads.push(joined([tag.clone(), high(0, 4), high(at, 4), high(body.len(), 4)]))
+        at += body.len()
+        bodies.push(body.clone())
+    }
+    joined([joined(heads), joined(bodies)])
+}
+
+fn plain_font(family: str, weight: u64 = 400, leans: bool = false) -> Vec<u8> { font([(3, 1033, 1, family.clone())], weight, leans) }
+
+/// The tables that say how much room letters take: 2048 to the size, all signs from the space to z as wide as `wide`, in either kind of list.
+fn room(wide: u64, long: bool = false) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let short = joined([high(4, 2), high(32, 2), high(0, 2), high(4, 2), high(4, 2), high(1, 2), high(0, 2), high(122, 2), high(65535, 2), high(0, 2), high(32, 2), high(65535, 2), high(65505, 2), high(1, 2), high(0, 4)])
+    let list = if long { joined([high(12, 2), high(0, 2), high(28, 4), high(0, 4), high(1, 4), high(32, 4), high(122, 4), high(1, 4)]) } else { short }
+    [
+        (b"head".to_vec(), joined([high(0, 16), high(0, 2), high(2048, 2), high(0, 34)]))
+        (b"hhea".to_vec(), joined([high(65536, 4), high(1900, 2), high(65536 - 500, 2), high(67, 2), high(0, 24), high(2, 2)]))
+        (b"hmtx".to_vec(), joined([high(0, 4), high(wide, 2), high(0, 2)]))
+        (b"cmap".to_vec(), joined([high(0, 2), high(1, 2), high(3, 2), high(if long { 10 } else { 1 }, 2), high(12, 4), list]))
+    ]
+}
+
+fn font_told(name: str, b: [u8]) -> str {
+    try { let f = font_of(name, name, name.split(".")[1], b, false)?; "${f.family} ${f.weight}-${f.heaviest}${if f.italic { " italic" } else { "" }}" } catch { f => "${f.text}; ${f.hint}" }
+}
+
+test "the family, the weights and the slant, from a font" {
+    assert font_told("a.ttf", plain_font("Open Sans", 700, true)) == "Open Sans 700-700 italic"
+    // The name for all weights goes before that of a few of them, and English before others.
+    assert font_told("a.ttf", font([(1, 0, 1, "Mac Name"), (3, 1031, 16, "Anders"), (3, 1033, 1, "Open Sans Light"), (3, 1033, 16, "Open Sans")], 300)) == "Open Sans 300-300"
+    assert font_told("a.ttf", font([(1, 0, 1, "Mac Name"), (3, 1031, 1, "Anders")])) == "Mac Name 400-400"
+    assert font_told("a.otf", font([(3, 1033, 1, "Inter")], 400, false, .Some((100, 900)))) == "Inter 100-900"
+}
+
+test "a font that is cut off, or has other bytes in it, is refused and nothing worse" {
+    for long in [false, true] {
+        let whole = font([(1, 0, 1, "Mac Name"), (3, 1033, 16, "Inter")], 400, false, .Some((100, 900)), room(1024, long))
+        for n in 0..whole.len() { assert font_told("a.ttf", whole[0..n]).contains("damaged") }
+        let dice = std.rand.seeded(20261228)
+        for _ in 0..3000 {
+            let other = whole.clone()
+            for _ in 0..1 + dice.below(4) { other[dice.below(other.len())] = dice.below(256).to_u8() }
+            let _ = font_told("a.ttf", other)
+        }
+    }
+}
+
+fn roomy(more: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<u8> { font([(3, 1033, 1, "Inter")], 400, false, .None, more) }
+
+test "how much room letters take, and a font that does not say it is taken all the same" {
+    for long in [false, true] { assert measure_in(roomy(room(1024, long))) == .Some(Measure { ascent: 927, descent: -244, gap: 32, width: .Some(500) }) }
+    assert measure_in(plain_font("Inter")) is .None
+    // Without letters, as one of icons, or without their widths.
+    for left_out in [b"cmap".to_vec(), b"hmtx".to_vec()] { assert measure_in(roomy([t.clone() for t in room(1024) if t.0 != left_out])) is .Some(m) && m.width is .None && m.ascent == 927 }
+    for left_out in [b"head".to_vec(), b"hhea".to_vec()] {
+        let b = roomy([t.clone() for t in room(1024) if t.0 != left_out])
+        assert measure_in(b) is .None && font_told("a.ttf", b) == "Inter 400-400"
+    }
+    let .Some(said) = font_of("a.ttf", "a.ttf", "ttf", roomy(room(1024)), false)?.measure else { assert false; return }
+    assert said.in_list() == ",\"ascent\":927,\"descent\":-244,\"gap\":32,\"width\":500"
+}
+
+test "fonts that systems do not all read, and names that no class can say" {
+    assert says_all(font_told("a.woff2", plain_font("Inter")), ["only TTF and OTF"]) && says_all(font_told("a.ttc", plain_font("Inter")), ["taken apart"])
+    assert says_all(font_told("a.ttf", png(2, 2)), ["is no font"])
+    for bad in ["A, B", "It's", "A_B", "A\\B", "A[B"] { assert says_all(font_told("a.ttf", plain_font(bad)), ["a class cannot say that"]) }
+    assert says_all(font_told("a.ttf", plain_font("")), ["what its family is called"]) && says_all(font_told("a.ttf", plain_font("Inter", 0)), ["how heavy it is"])
+}
+
+test "the files of a family are one name in the code, one row in the list, and known to the system" {
+    provide { std.sys.MemFs } {
+        let p = drawn_app([("logo.png", png(24, 24)), ("text/b.ttf", plain_font("Open Sans", 700)), ("text/a.ttf", plain_font("Open Sans")), ("i.otf", plain_font("Open Sans", 400, true))])?
+        let r = p.resources(true)? ?? fail Failed { text: "no resources" }
+        assert r.sources[1].1.contains("pub const open_sans: ui_host.Typeface = ui_host.Typeface { family: \"Open Sans\" }\n") && r.sources[1].1.contains("pub const logo: ui_host.Asset")
+        assert r.counted() == "1 pictures and the fonts Open Sans" && [f.path.clone() for f in r.families[0].files] == ["text/a.ttf", "i.otf", "text/b.ttf"]
+        let l = r.list()
+        assert l.contains("\"kind\":\"font\",\"faces\":[{\"path\":\"text/a.ttf\",\"weight\":400,\"heaviest\":400,\"italic\":false,")
+        let (mac, phone) = (std.json.encode(r.fonts_said(false)), std.json.encode(r.fonts_said(true)))
+        assert mac == "{\"ATSApplicationFontsPath\":\"assets\"}" && phone == "{\"UIAppFonts\":[\"assets/text/a.ttf\",\"assets/i.otf\",\"assets/text/b.ttf\"]}"
+        let tree = bundles.Tree.new()
+        p.add_pictures(mut tree)?
+        assert says_all(std.text.join([i.path.clone() for i in tree.items()], " "), ["assets/text/b.ttf", "assets/i.otf", "assets/logo.png", "assets/assets.json"])
+    }
+}
+
+test "two fonts for one weight, and a name that a picture has" {
+    assert says_all(against([("a.ttf", plain_font("Inter")), ("b.ttf", plain_font("Inter"))]), ["art/a.ttf", "art/b.ttf", "both Inter with the weight 400"])
+    assert says_all(against([("all.ttf", font([(3, 1033, 1, "Inter")], 400, false, .Some((100, 900)))), ("b.ttf", plain_font("Inter", 700))]), ["both Inter"])
+    assert says_all(against([("inter.png", png(2, 2)), ("b.ttf", plain_font("Inter"))]), ["both be \"inter\" in the code"])
+}

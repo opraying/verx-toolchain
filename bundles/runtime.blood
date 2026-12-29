@@ -1,0 +1,96 @@
+/// The Windows App Runtime, which has WinUI, for an app that brings it along: which of its files, and which classes are in them.
+///
+/// It comes as a package of Windows (MSIX). Unpacked beside a program it works as well, if the manifest of the program says of each
+/// class which library it is in, as `AppxManifest.xml` does for the package.
+namespace bundles
+
+pub struct WindowsRuntime { pub files: Tree, pub served: Vec<Served> }
+
+/// The library that finds an installed runtime. Beside the runtime itself it has nothing to do.
+pub const BOOTSTRAP: str = "Microsoft.WindowsAppRuntime.Bootstrap.dll"
+
+/// What only a package needs, and what an installer left beside it. All of these are names at the top of the folder, in small letters.
+const FOR_PACKAGES: [str; 7] = [".sdk-stamp", "appxmanifest.xml", "appxsignature.p7x", "appxblockmap.xml", "[content_types].xml", "appxmetadata", "winappsdk-meta.json"]
+/// What an app with models, widgets or an installer of its own needs; and the same by the beginning of the name.
+const FOR_OTHERS: [str; 7] = ["msix", "npudetect", "directml.dll", "eventlog-instrumentation.man", "sessionhandleipcproxystub.dll", "windowsappruntime.png", "microsoft.windowsappruntime.insights.resource.dll"]
+const FOR_OTHERS_ALL: [str; 12] = [
+    "onnxruntime", "workloads.", "microsoft.windows.workloads.", "microsoft.windows.ai.", "microsoft.windows.vision", "microsoft.windows.internal.vision"
+    "microsoft.graphics.imaging", "microsoft.graphics.internal.imaging", "microsoft.windows.widgets.", "microsoft.windowsappruntime.release"
+    "windowsappsdk.appxdeploymentextensions.", "windowsappruntime.deploymentextensions."
+]
+
+/// Whether an app goes without this file. `full` leaves out only what no app can use.
+fn is_left_out(path: str, full: bool) -> bool {
+    let low = path.lower()
+    let top = low.split("/")[0].clone()
+    if top == BOOTSTRAP.lower() { return true }
+    for n in FOR_PACKAGES { if top == n { return true } }
+    if full { return false }
+    for n in FOR_OTHERS { if top == n { return true } }
+    for n in FOR_OTHERS_ALL { if top.starts_with(n) { return true } }
+    low.ends_with(".winmd")
+}
+
+/// What an app takes out of a folder with the unpacked runtime.
+pub fn read_windows_runtime(folder: str, full: bool) -> WindowsRuntime needs { std.sys.Fs } fails { Wrong } {
+    let whole = Tree.new()
+    whole.collect("", folder)?
+    // The second only shows on the way out: without it WinUI ends with a crash.
+    for name in ["Microsoft.WindowsAppRuntime.dll", "resources.pri", "AppxManifest.xml"] { if whole.named(name) is .None { fail wrong("the Windows App Runtime in $folder is not whole: there is no $name") } }
+    let files = Tree.new()
+    for item in whole.items() {
+        let .File { path } = item.source else { continue }
+        if !is_left_out(item.path, full) { files.file(item.path, path, if item.path.lower().ends_with(".dll") { PROGRAM } else { PLAIN })? }
+    }
+    let list = whole.named("AppxManifest.xml") ?? (fail damaged("folder"))
+    let served: Vec<Served> = []
+    for s in served_in(whole.all[list].load()?)? {
+        // The package names a library that is in another one, and the app may go without some: a class that leads nowhere keeps
+        // Windows from starting the program.
+        if files.named(s.file) is .Some(i) { served.push(Served { file: files.all[i].path.replace("/", "\\"), classes: s.classes.clone() }) }
+    }
+    WindowsRuntime { files, served }
+}
+
+/// The item with this name, whatever is large or small in it: Windows does not tell them apart, and the package has both.
+fn Tree.named(t: Tree, path: str) -> Option<u64> {
+    let had = t.taken.lookup_str(path.replace("\\", "/").lower()) ?? return .None
+    had.item
+}
+
+/// The libraries with classes that the manifest of a package names, each once.
+fn served_in(text: [u8]) -> Vec<Served> fails { Wrong } {
+    let no = damaged("AppxManifest.xml of the Windows App Runtime")
+    let s = xml.Scanner.new()
+    s.push(text)
+    s.finish()
+    let out: Vec<Served> = []
+    let (server, path) = (false, false)
+    let one = Served { file: "", classes: [] }
+    loop {
+        let t = match s.next() catch { _ => fail no } { .Token { token } => token, .NeedMore => fail no, .Eof => return out }
+        let b = s.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                if t.named(b, "InProcessServer") { server = true; one = Served { file: "", classes: [] } }
+                path = server && t.kind is .StartTag && t.named(b, "Path")
+                if server && t.named(b, "ActivatableClass") {
+                    let threads = match t.attr(b, "ThreadingModel") { .Some(a) => a.value(b).lower(), .None => "both" }
+                    if t.attr(b, "ActivatableClassId") is .Some(a) { one.classes.push((a.value(b), threads)) }
+                }
+            }
+            .Text => if path { one.file.push(xml.decode(t.content(b)).trim()) }
+            .EndTag => {
+                path = false
+                if t.named(b, "InProcessServer") {
+                    server = false
+                    if one.file.is_empty() || one.classes.is_empty() { continue }
+                    let at = out.len()
+                    for i in 0..out.len() { if out[i].file.lower() == one.file.lower() { at = i } }
+                    if at == out.len() { out.push(one.clone()) } else { out[at].classes.append_cloned(one.classes) }
+                }
+            }
+            .Cdata | .Comment | .Pi | .Declaration => {}
+        }
+    }
+}

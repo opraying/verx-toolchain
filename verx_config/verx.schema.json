@@ -1,0 +1,823 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "verx.schema.json",
+  "title": "verx.jsonc",
+  "description": "An app that verx builds: its name, where each system starts it, what it may do and what is made of it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "app"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "JSON Schema URI for IDE autocomplete and validation."
+    },
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "default": 1,
+      "description": "Manifest schema version (must be 1)."
+    },
+    "app": {
+      "type": "object",
+      "description": "Core application identity and metadata.",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "id"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Human-readable display name of the application."
+        },
+        "slug": {
+          "type": "string",
+          "description": "URL-safe/binary slug identifier (derived from app.name if omitted)."
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Reverse-DNS bundle/application identifier (e.g. com.example.myapp)."
+        },
+        "version": {
+          "type": "string",
+          "default": "0.1.0",
+          "minLength": 1,
+          "description": "Semantic version string (e.g. 0.1.0)."
+        },
+        "build_number": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Monotonically increasing integer build number (>= 1)."
+        },
+        "publisher": {
+          "type": "string",
+          "default": "",
+          "description": "Publisher / organization display name."
+        },
+        "copyright": {
+          "type": "string",
+          "default": "",
+          "description": "Copyright notice string."
+        },
+        "icon": {
+          "type": "string",
+          "default": "",
+          "description": "Relative path to the source app icon PNG (e.g. assets/icon.png)."
+        },
+        "assets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Relative paths to asset files or directories bundled with the app."
+        },
+        "resources": {
+          "type": "string",
+          "description": "Folder of the pictures (PNG, JPEG, WebP, GIF; with @2x and @3x beside them) and fonts (TTF, OTF) that the code has names for, e.g. assets. It is a package that verx writes and a member of workspace.blood; none of it may be in 'assets'."
+        },
+        "channel": {
+          "type": "string",
+          "enum": [
+            "direct",
+            "store"
+          ],
+          "default": "direct",
+          "description": "Distribution channel ('direct' or 'store')."
+        },
+        "description": {
+          "type": "string",
+          "description": "One sentence on what the app does, for the packages that show one."
+        },
+        "updates": {
+          "type": "object",
+          "description": "The app takes newer versions of itself, made by 'verx release --app' (macOS and Windows, channel 'direct').",
+          "additionalProperties": false,
+          "required": [
+            "key",
+            "url"
+          ],
+          "properties": {
+            "key": {
+              "type": "string",
+              "description": "The public key that updates are signed for: the last one in updates.keys."
+            },
+            "url": {
+              "type": "string",
+              "description": "Where the signed text about the newest version is, with https://."
+            }
+          }
+        }
+      }
+    },
+    "entry": {
+      "type": "object",
+      "description": "Target entry MoonBit packages and execution model.",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string",
+          "enum": [
+            "native",
+            "guest"
+          ],
+          "default": "native",
+          "description": "Native code throughout, or a native host that loads the modules of \"guest\"."
+        },
+        "default": {
+          "type": "string",
+          "description": "The folder of the package that starts the app, from this file."
+        },
+        "macos": {
+          "type": "string",
+          "description": "The folder of the package that starts the app on macos, from this file."
+        },
+        "ios": {
+          "type": "string",
+          "description": "The folder of the package that starts the app on ios, from this file."
+        },
+        "android": {
+          "type": "string",
+          "description": "The folder of the package that starts the app on android, from this file."
+        },
+        "linux": {
+          "type": "string",
+          "description": "The folder of the package that starts the app on linux, from this file."
+        },
+        "windows": {
+          "type": "string",
+          "description": "The folder of the package that starts the app on windows, from this file."
+        },
+        "web": {
+          "type": "string",
+          "description": "For later: the folder of the package that runs in a browser."
+        },
+        "ssg": {
+          "type": "string",
+          "description": "For later: the folder of the package that runs when pages are made while building."
+        },
+        "worker": {
+          "type": "string",
+          "description": "For later: the folder of the package that runs on a server."
+        },
+        "server": {
+          "type": "string",
+          "description": "The folder of the package that starts the server of the app, from this file."
+        }
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "description": "Cross-platform OS permissions and capability usage reasons.",
+      "additionalProperties": false,
+      "properties": {
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "network.client",
+              "network.server",
+              "network.local",
+              "fs.user_selected",
+              "camera",
+              "microphone",
+              "recorder",
+              "screen_recording",
+              "photos",
+              "bluetooth",
+              "location",
+              "nfc",
+              "notifications",
+              "secrets",
+              "clipboard",
+              "speech",
+              "face_id"
+            ]
+          },
+          "default": [],
+          "description": "What the app may do."
+        },
+        "reasons": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "User-facing permission prompt reason strings keyed by capability token.",
+          "propertyNames": {
+            "enum": [
+              "network.client",
+              "network.server",
+              "network.local",
+              "fs.user_selected",
+              "camera",
+              "microphone",
+              "recorder",
+              "screen_recording",
+              "photos",
+              "bluetooth",
+              "location",
+              "nfc",
+              "notifications",
+              "secrets",
+              "clipboard",
+              "speech",
+              "face_id"
+            ]
+          }
+        }
+      }
+    },
+    "apple": {
+      "type": "object",
+      "description": "Apple platform (macOS and iOS) configuration.",
+      "additionalProperties": false,
+      "properties": {
+        "team_id": {
+          "type": "string",
+          "default": "",
+          "description": "Apple Developer Team ID."
+        },
+        "signing": {
+          "type": "string",
+          "default": "adhoc",
+          "description": "'adhoc'; 'auto' for the certificate that VERX_APPLE_CERT_PEM and VERX_APPLE_KEY_PEM name; or how the name of that certificate has to begin, such as 'Developer ID Application'."
+        },
+        "prebuilt_assets_car": {
+          "type": "string",
+          "default": "",
+          "description": "Optional relative path to a precompiled Assets.car."
+        },
+        "privacy": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Keys laid over the privacy manifest that verx makes of the packages the app uses, such as NSPrivacyCollectedDataTypes: what is sent away only the app knows."
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^group\\."
+          },
+          "default": [],
+          "description": "Folders that the app and its extensions share, such as group.org.example.notes. For an iPhone the provisioning profiles have to allow them."
+        },
+        "extensions": {
+          "type": "object",
+          "description": "Second programs in the package of the app, each under its name: the id is that of the app with this name behind it.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "accepts"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "share"
+                ],
+                "default": "share",
+                "description": "'share' is in the sheet for sharing."
+              },
+              "name": {
+                "type": "string",
+                "default": "",
+                "description": "What people see (default: the name of the app)."
+              },
+              "class": {
+                "type": "string",
+                "default": "BloodExtension",
+                "description": "The class that the program makes for the system."
+              },
+              "accepts": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "text",
+                    "url",
+                    "image",
+                    "movie",
+                    "file"
+                  ]
+                },
+                "minItems": 1,
+                "description": "What can be shared with it."
+              },
+              "macos": {
+                "type": "string",
+                "default": "",
+                "description": "The folder that starts it on a Mac."
+              },
+              "ios": {
+                "type": "string",
+                "default": "",
+                "description": "The folder that starts it on an iPhone or iPad."
+              },
+              "entitlements": {
+                "type": "object",
+                "additionalProperties": true
+              },
+              "info_plist": {
+                "type": "object",
+                "additionalProperties": true
+              },
+              "mobileprovision": {
+                "type": "string",
+                "default": "",
+                "description": "Relative path to its own .mobileprovision profile: that of the app does not fit."
+              }
+            }
+          }
+        },
+        "macos": {
+          "type": "object",
+          "description": "macOS bundle, format, signing, and notarization options.",
+          "additionalProperties": false,
+          "properties": {
+            "min_os": {
+              "type": "string",
+              "default": "15.0"
+            },
+            "category": {
+              "type": "string",
+              "default": ""
+            },
+            "formats": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "app",
+                  "dmg",
+                  "pkg"
+                ]
+              },
+              "default": [
+                "app"
+              ]
+            },
+            "hardened_runtime": {
+              "type": "boolean",
+              "default": true
+            },
+            "notarize": {
+              "type": "boolean",
+              "default": false
+            },
+            "entitlements": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "Custom macOS entitlements dictionary."
+            },
+            "info_plist": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "Custom Info.plist keys merged for macOS."
+            },
+            "info_plist_merge": {
+              "type": "string",
+              "default": "",
+              "description": "Relative path to an extra XML Info.plist file to merge."
+            }
+          }
+        },
+        "ios": {
+          "type": "object",
+          "description": "iOS bundle, UIKit SceneDelegate, and provisioning options.",
+          "additionalProperties": false,
+          "properties": {
+            "min_os": {
+              "type": "string",
+              "default": "18.0"
+            },
+            "devices": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "iphone",
+                  "ipad"
+                ]
+              },
+              "default": [
+                "iphone",
+                "ipad"
+              ]
+            },
+            "orientations": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "portrait",
+                  "portrait-upside-down",
+                  "landscape-left",
+                  "landscape-right"
+                ]
+              },
+              "default": [
+                "portrait"
+              ]
+            },
+            "multiple_scenes": {
+              "type": "boolean",
+              "default": false
+            },
+            "entitlements": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "Custom iOS entitlements dictionary."
+            },
+            "info_plist": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "Custom Info.plist keys merged for iOS."
+            },
+            "info_plist_merge": {
+              "type": "string",
+              "default": "",
+              "description": "Relative path to an extra XML Info.plist file to merge."
+            },
+            "mobileprovision": {
+              "type": "string",
+              "default": "",
+              "description": "Relative path to .mobileprovision profile."
+            },
+            "formats": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "app",
+                  "ipa"
+                ]
+              },
+              "default": [
+                "app"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "android": {
+      "type": "object",
+      "description": "Android APK/AAB packaging and ABI options.",
+      "additionalProperties": false,
+      "properties": {
+        "application_id": {
+          "type": "string",
+          "default": ""
+        },
+        "min_sdk": {
+          "type": "integer",
+          "minimum": 28,
+          "default": 28
+        },
+        "target_sdk": {
+          "type": "integer",
+          "minimum": 28,
+          "default": 35
+        },
+        "abis": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "arm64-v8a",
+              "x86_64"
+            ]
+          },
+          "default": [
+            "arm64-v8a"
+          ]
+        },
+        "formats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "apk",
+              "aab"
+            ]
+          },
+          "default": [
+            "apk"
+          ]
+        }
+      }
+    },
+    "linux": {
+      "type": "object",
+      "description": "Linux packaging (.tar.gz, .deb, .rpm, .AppImage) and desktop entry options.",
+      "additionalProperties": false,
+      "properties": {
+        "min_glibc": {
+          "type": "string",
+          "default": "2.28"
+        },
+        "formats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "tar.gz",
+              "deb",
+              "rpm",
+              "appimage"
+            ]
+          },
+          "default": [
+            "tar.gz",
+            "deb"
+          ]
+        },
+        "categories": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "Utility"
+          ]
+        },
+        "startup_wm_class": {
+          "type": "string",
+          "default": ""
+        },
+        "depends": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "maintainer": {
+          "type": "string",
+          "description": "Name <address> of whoever maintains the package; deb and rpm need it."
+        }
+      }
+    },
+    "windows": {
+      "type": "object",
+      "description": "Windows Win32 / WinUI 3 packaging and WinAppSDK options.",
+      "additionalProperties": false,
+      "properties": {
+        "ui_backend": {
+          "type": "string",
+          "enum": [
+            "win32",
+            "winui3",
+            "none"
+          ],
+          "default": "win32"
+        },
+        "arch": {
+          "type": "string",
+          "enum": [
+            "x86_64",
+            "arm64",
+            "x64",
+            "aarch64"
+          ],
+          "default": "x86_64"
+        },
+        "min_os": {
+          "type": "string",
+          "default": "10.0.19041"
+        },
+        "dpi_awareness": {
+          "type": "string",
+          "enum": [
+            "per-monitor-v2",
+            "per-monitor",
+            "system",
+            "unaware"
+          ],
+          "default": "per-monitor-v2"
+        },
+        "utf8_codepage": {
+          "type": "boolean",
+          "default": true
+        },
+        "formats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "exe",
+              "zip",
+              "msix"
+            ]
+          },
+          "default": [
+            "exe",
+            "zip"
+          ]
+        },
+        "subsystem": {
+          "type": "string",
+          "enum": [
+            "windows",
+            "console"
+          ],
+          "default": "windows"
+        },
+        "winappsdk": {
+          "type": "string",
+          "default": ""
+        },
+        "winappsdk_mode": {
+          "type": "string",
+          "enum": [
+            "self-contained",
+            "framework",
+            "framework-bootstrap",
+            "framework-unpackaged"
+          ],
+          "default": "self-contained"
+        },
+        "winappsdk_profile": {
+          "type": "string",
+          "enum": [
+            "ui",
+            "full"
+          ],
+          "default": "ui"
+        }
+      }
+    },
+    "server": {
+      "type": "object",
+      "description": "The server of the app, a program without a window. It needs \"entry.server\".",
+      "additionalProperties": false,
+      "properties": {
+        "env": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Variables for `verx run` and `verx dev`, where the environment does not have them. They are not packed."
+        },
+        "secrets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "default": [],
+          "description": "Names of variables that the server cannot do without and that no file may have. Never a value."
+        },
+        "formats": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "program",
+              "tar.gz"
+            ]
+          },
+          "default": [
+            "tar.gz"
+          ]
+        },
+        "assets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Files and folders that the server reads, by the same paths from the folder that it is started in."
+        },
+        "private": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Folders of packages that only the server may be made of. `verx check` refuses an app that leads to one. What is in server/ need not be named."
+        },
+        "hosts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["guest"],
+          "description": "The same server as Wasm, for the targets server-node, server-bun and server-cloudflare.",
+          "properties": {
+            "guest": { "type": "string", "description": "The folder of the package with guest_call." },
+            "node": { "type": "string", "description": "The file in TypeScript that begins in Node. It finds the Wasm beside it as app.wasm." },
+            "bun": { "type": "string", "description": "The same for Bun." },
+            "cloudflare": { "type": "string", "description": "The same for a Worker. A wrangler.jsonc beside it goes along; its main is worker.js." }
+          }
+        }
+      }
+    },
+    "variant": {
+      "type": "object",
+      "description": "Named build variant overlays selectable with `--variant <name>`.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id_suffix": {
+            "type": "string",
+            "default": ""
+          },
+          "name_suffix": {
+            "type": "string",
+            "default": ""
+          },
+          "version_suffix": {
+            "type": "string",
+            "default": ""
+          },
+          "channel": {
+            "type": "string",
+            "enum": [
+              "",
+              "direct",
+              "store"
+            ],
+            "default": ""
+          }
+        }
+      }
+    },
+    "guest": {
+      "type": "object",
+      "description": "The modules that the host loads.",
+      "additionalProperties": false,
+      "required": [
+        "modules"
+      ],
+      "properties": {
+        "modules": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "minProperties": 1,
+          "description": "A file and the package it is built of, such as \"notes.wasm\": \"notes_guest\"."
+        },
+        "services": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*\\.[A-Z][A-Za-z0-9_]*$" },
+          "uniqueItems": true,
+          "default": [],
+          "description": "The services that the app has for its modules on any thread, such as \"database.Database\". verx writes both ends from this and \"window\"."
+        },
+        "window": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*\\.[A-Z][A-Za-z0-9_]*$" },
+          "uniqueItems": true,
+          "default": [],
+          "description": "The same for services that only work on the thread of the windows, such as \"device.Device\"."
+        },
+        "check": {
+          "type": "string",
+          "description": "The program that compares what the host has with what the modules use."
+        },
+        "needs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Operations that a module cannot do without though it asks whether they are there."
+        },
+        "releases": {
+          "type": "string",
+          "description": "The folder with what earlier versions of the host had."
+        },
+        "updates": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "key",
+            "url"
+          ],
+          "properties": {
+            "key": {
+              "type": "string",
+              "description": "The public key that updates are signed for."
+            },
+            "url": {
+              "type": "string",
+              "description": "Where the list of updates is, with https://."
+            }
+          }
+        }
+      }
+    }
+  }
+}

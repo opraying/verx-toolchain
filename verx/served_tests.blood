@@ -1,0 +1,45 @@
+namespace verx
+
+/// Packages as Blood tells of them: the module, the host and two with services.
+fn with_services() -> verx_guest.Known {
+    verx_guest.Known { packages: [
+        verx_guest.Package { name: "notes_guest", folder: "/w/apps/notes/cmd/guest", shown: "apps/notes/cmd/guest" }
+        verx_guest.Package { name: "notes_host", folder: "/w/apps/notes/host", shown: "apps/notes/host" }
+        verx_guest.Package { name: "database", folder: "/w/data/database", sources: [verx_guest.Source { path: "database.blood", text: "@derive(crossing.Crosses)\npub service Database {\n}\n" }] }
+        verx_guest.Package { name: "device", folder: "/w/caps/device", sources: [verx_guest.Source { path: "device.blood", text: "@derive(crossing.Crosses)\npub service Device {\n}\n" }] }
+    ] }
+}
+
+const LISTS: str = "{\n  \"guest\": {\n    \"services\": [\"database.Databse\"],\n    \"window\": [\"device.Device\"]\n  }\n}\n"
+
+fn guest_with(services: Vec<str>, window: Vec<str>) -> verx_config.Guest {
+    verx_config.Guest { modules: [verx_config.Module { file: "notes.wasm", package: "notes_guest" }, verx_config.Module { file: "more.wasm", package: "notes_guest" }], check: .None, services: services.clone(), window: window.clone(), needs: [], releases: .None, updates: .None }
+}
+
+fn served_or(g: verx_config.Guest, host: str) -> str {
+    try { std.text.join([s.path.clone() for s in served_in(with_services(), host, g, LISTS)?], " ") } catch { f => "${f.text}; ${f.hint}" }
+}
+
+test "the services in verx.jsonc are written once for each package, and a wrong one is told with its place" {
+    assert served_or(guest_with(["database.Database"], ["device.Device"]), "notes_host") == "/w/apps/notes/cmd/guest/served.blood /w/apps/notes/host/served.blood"
+    let said = served_or(guest_with(["database.Databse"], ["device.Device"]), "notes_host")
+    assert said.contains("line 3") && said.contains("database.Database")
+    assert served_or(guest_with(["database.Database"], []), "notes_hots").contains("does not know the package notes_hots")
+}
+
+test "both ends of the services are written only where they are others, and never over a file of the app" {
+    provide { std.sys.MemFs } {
+        let all = served_in(with_services(), "notes_host", guest_with(["database.Database"], []), LISTS)?
+        assert outdated(all)?.len() == 2
+        for s in all { lay_file(s.path, std.bytes.of_str(s.text)) }
+        assert outdated(all)?.is_empty()
+        // As Git has it on Windows.
+        lay_file(all[0].path, std.bytes.of_str(all[0].text.replace("\n", "\r\n")))
+        assert outdated(all)?.is_empty()
+        let other = served_in(with_services(), "notes_host", guest_with(["database.Database"], ["device.Device"]), LISTS)?
+        assert outdated(other)?.len() == 2
+        lay_file(all[1].path, std.bytes.of_str("namespace notes_host\n"))
+        let refused = try { let _ = outdated(all)?; "" } catch { f => f.text.clone() }
+        assert refused == "apps/notes/host/served.blood is there, and verx did not write it"
+    }
+}

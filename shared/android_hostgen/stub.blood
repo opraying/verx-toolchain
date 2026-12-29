@@ -1,0 +1,115 @@
+/// A class that extends one of Java's, or stands for an interface, and has Blood answer for some of its methods.
+///
+/// It is described by a text, which is that of MBT's `JniHostGen`:
+///
+///     class blood/sub/android/view/View
+///     super android/view/View
+///     iface java/lang/Runnable
+///     ctor (Landroid/content/Context;)V
+///     method onDraw (Landroid/graphics/Canvas;)V on_draw super
+///
+/// The last word of a method says what becomes of the parent's: `super` is called first, `own` only if Blood does not
+/// answer, and with `abstract` there is none. `waited` is `abstract` for what Android asks from
+/// other threads: they wait for the answer. Annotations may follow.
+namespace android_hostgen
+
+struct Method { name: str, signature: str, above: str, annotations: Vec<str> }
+struct Stub { name: str, parent: str, interfaces: Vec<str>, constructors: Vec<str>, methods: Vec<Method> }
+
+/// The class with what all others need, see `runtime.c`.
+const BLOOD: str = "blood/runtime/Blood"
+
+fn read_stub(text: str) -> Option<Stub> {
+    let out = Stub { name: "", parent: "", interfaces: [], constructors: [], methods: [] }
+    for line in text.lines() {
+        let w = line.trim().split(" ")
+        match w[0] {
+            "class" if w.len() == 2 => out.name = w[1].clone()
+            "super" if w.len() == 2 => out.parent = w[1].clone()
+            "iface" if w.len() == 2 => out.interfaces.push(w[1].clone())
+            "ctor" if w.len() == 2 => out.constructors.push(w[1].clone())
+            "method" if w.len() >= 5 => out.methods.push(Method { name: w[1].clone(), signature: w[2].clone(), above: w[4].clone(), annotations: w.slice(5, w.len()) })
+            "" => {}
+            _ => return .None
+        }
+    }
+    if out.name.is_empty() || out.parent.is_empty() || out.constructors.is_empty() { .None } else { .Some(out) }
+}
+
+/// What `Blood.bind` reads: a line for each method.
+fn Stub.table(s: Stub) -> str {
+    let out = ""
+    for m in s.methods { out.push("${m.name} ${m.signature} ${m.above[0..1]}\n") }
+    out
+}
+
+fn load(mut b: std.bytes.Bytes, type_: str, slot: u64) -> u64 {
+    let (op, size): (u8, u64) = match type_ { "J" => (0x16, 2), "D" => (0x18, 2), "F" => (0x17, 1), "Z" | "B" | "C" | "S" | "I" => (0x15, 1), _ => (0x19, 1) }
+    b.push_byte(op)
+    b.push_byte(slot.to_u8())
+    size
+}
+
+/// Calls the parent's, with what is in the places from `first`. How many places that is.
+fn call_parent(mut c: ClassFile, mut b: std.bytes.Bytes, signature: str, first: u64) -> u64 {
+    b.push_byte(0x2a)
+    let used = 0u64
+    for t in takes(signature) { used += load(mut b, t, first + used) }
+    b.push_byte(0xb7)
+    put16(mut b, c.pool.method(c.parent, "<init>", signature))
+    used
+}
+
+/// The class. It loads the library itself, for Android may make it before anything else of the app: a service, for one.
+fn Stub.class_file(s: Stub, library: str) -> Vec<u8> {
+    let c = ClassFile.new(s.name, s.parent, s.interfaces)
+    // Which numbers its methods come with, and a number for the program to keep.
+    c.field("heard", "J")
+    c.field("state", "J")
+
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x13)
+    put16(mut b, c.pool.string(library))
+    b.push_byte(0xb8)
+    put16(mut b, c.pool.method("java/lang/System", "loadLibrary", "(Ljava/lang/String;)V"))
+    b.push_byte(0x13)
+    put16(mut b, c.pool.class(s.name))
+    b.push_byte(0x13)
+    put16(mut b, c.pool.string(s.table()))
+    b.push_byte(0xb8)
+    put16(mut b, c.pool.method(BLOOD, "bind", "(Ljava/lang/Class;Ljava/lang/String;)V"))
+    b.push_byte(0xb1)
+    c.code(STATIC, "<clinit>", "()V", b, 2, 0)
+
+    for signature in s.constructors {
+        // For the program: it says first what is heard. That is there before the parent calls anything.
+        let b = std.bytes.Bytes.new()
+        b.push_byte(0x2a)
+        b.push_byte(0x1f)
+        b.push_byte(0xb5)
+        put16(mut b, c.pool.field(s.name, "heard", "J"))
+        let used = call_parent(mut c, mut b, signature, 3)
+        b.push_byte(0xb1)
+        c.code(PUBLIC, "<init>", "(J${signature[1..]}", b, std.num.max(used + 1, 3), used + 3)
+        // For Android.
+        let b = std.bytes.Bytes.new()
+        let used = call_parent(mut c, mut b, signature, 1)
+        b.push_byte(0xb1)
+        c.code(PUBLIC, "<init>", signature, b, used + 1, used + 1)
+    }
+    for m in s.methods { c.native(PUBLIC, m.name, m.signature, m.annotations) }
+    c.bytes()
+}
+
+/// `Blood`: `bind` gives a class its methods, and an object of it is for a `Handler` to run, with a number.
+fn blood_class() -> Vec<u8> {
+    let c = ClassFile.new(BLOOD, "java/lang/Object", ["java/lang/Runnable"])
+    c.field("token", "J")
+    let b = std.bytes.Bytes.new()
+    let used = call_parent(mut c, mut b, "()V", 1)
+    b.push_byte(0xb1)
+    c.code(PUBLIC, "<init>", "()V", b, used + 1, used + 1)
+    c.native(PUBLIC, "run", "()V", [])
+    c.native(PUBLIC + STATIC, "bind", "(Ljava/lang/Class;Ljava/lang/String;)V", [])
+    c.bytes()
+}

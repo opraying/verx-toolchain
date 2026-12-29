@@ -1,0 +1,13 @@
+/// What packing for Android takes from the net.
+namespace verx
+
+/// Has files here that were named with their sums.
+service Shelf { fn bring(files: [verx_toolchain.Kept], folder: str) fails { verx_toolchain.Trouble } }
+
+/// Asked only when an app has libraries or goes to the store, so the way to the net is not made before.
+layer NetShelf: Shelf needs { std.sys.Fs, Web } {
+    fn bring(files: [verx_toolchain.Kept], folder: str) fails { verx_toolchain.Trouble } {
+        // GitHub sends on to another address.
+        provide { http.DnsLookup } { provide { http.Client.Reactor(http.ClientReactorConfig {}) } { provide { http.Client.Redirects(http.RedirectConfig {}) } { verx_toolchain.bring(files, folder)? } } }
+    }
+}

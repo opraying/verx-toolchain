@@ -1,0 +1,57 @@
+/// Whether the packages of an app keep apart what `apps/README.md` keeps apart: an app is its own, and only its beginnings know a system.
+namespace verx
+
+/// The folders with a package at this place of the app and right below it, as seen from the app.
+fn packages_below(folder: str, at: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if there(beside(folder, "$at/package.blood")) { out.push(at.clone()) }
+    let inside = [e.name.clone() for e in std.sys.Fs.list(beside(folder, at)) catch { _ => return out } if e.kind is .Dir]
+    inside.sort()
+    for name in inside { if there(beside(folder, "$at/$name/package.blood")) { out.push("$at/$name") } }
+    out
+}
+
+/// The folder of the app that something belongs to: the nearest one with a description, below the workspace.
+fn app_around(folder: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    let at = folder.clone()
+    while at.len() > home.len() && at.starts_with("$home/") {
+        if there("$at/verx.jsonc") { return .Some(at) }
+        at = std.path.parent(at) ?? return .None
+    }
+    .None
+}
+
+/// Of a package that is the same on every system, the shortest way to the binding of one.
+fn way_to_binding(known: verx_guest.Known, start: str) -> Option<str> {
+    for way in known.ways(start) { if known.find(way[way.len() - 1]) is .Some(p) && is_binding(p.shown) { return .Some(std.text.join(way, " -> ")) } }
+    .None
+}
+
+fn Findings.layout(mut f: Findings, p: Project) needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } {
+    let same: Vec<str> = []
+    for at in ["app", "api", "server"] { same.append_move(packages_below(p.folder, at)) }
+    let begins = packages_below(p.folder, "host")
+    begins.append_move(packages_below(p.folder, "cmd"))
+    if same.is_empty() { return }
+    try {
+        let folder = whole(p.folder)?
+        let (home, _) = workspace_of(folder)?
+        let blood = verx_toolchain.find_blood() catch { e => fail trouble(e) }
+        let all = same.clone()
+        all.append_cloned(begins)
+        let names: Vec<str> = [package_in(beside(p.folder, at)) for at in all]
+        let known = verx_guest.Known.load(home, blood, names.clone(), false) catch { e => fail Failed { text: e.what, hint: e.fix } }
+        let well = true
+        for i in 0..all.len() {
+            // An entry for another system need not be in this workspace.
+            let one = known.find(names[i]) ?? continue
+            for d in one.deps {
+                let other = known.find(d) ?? continue
+                if other.folder.is_empty() || other.folder.starts_with("$folder/") { continue }
+                if app_around(other.folder, home) is .Some(of) { well = false; f.warn("layout", "${all[i]} needs $d, which belongs to ${of[home.len() + 1..of.len()]}", "an app is to stand alone: what two of them use goes into a package outside of both") }
+            }
+        }
+        for at in same { if way_to_binding(known, package_in(beside(p.folder, at))) is .Some(way) { well = false; f.warn("layout", "$at is there for every system and leads to the binding of one: $way", "what is for one system goes to cmd/") } }
+        if well { f.ok("layout", "the app needs no other app, and only its beginnings know a system") }
+    } catch { e => f.warn("layout", "what the packages of the app need cannot be told: ${e.text}", e.hint) }
+}

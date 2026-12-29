@@ -1,0 +1,26 @@
+/// Asks Apple for the time stamps of signatures. Its server speaks only plain http: what is sent is a hash, and what comes back is signed.
+namespace verx
+
+const STAMP_SERVER: str = "http://timestamp.apple.com/ts01"
+
+bundle Web = { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+
+/// Asked only when a signature gets a stamp, so the way to the net is not made before.
+layer AppleStamps: signing.Stamps needs { Web } {
+    fn answer(query: [u8]) -> Option<Vec<u8>> fails { signing.SignError } {
+        provide { http.DnsLookup } { provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true }) } { .Some(stamp_from(query)?) } }
+    }
+}
+
+fn stamp_from(query: [u8]) -> Vec<u8> needs { http.Client } fails { signing.SignError } {
+    let ask = http.ClientRequest.post(STAMP_SERVER).with_bytes_body(query.to_vec()).with_max_response_bytes(65_536).with_timeout(http.ClientTimeout { total_ms: 30_000 })
+    let typed = (move ask).with_header("Content-Type", "application/timestamp-query") catch { _ => fail no_stamp("the question cannot be sent") }
+    let r = http.Client.execute(typed) catch { _ => fail no_stamp("timestamp.apple.com cannot be reached") }
+    if r.status != 200 { fail no_stamp("timestamp.apple.com answered ${r.status}") }
+    r.body
+}
+
+fn no_stamp(why: str) -> signing.SignError { signing.SignError { path: "", why: "it gets no time stamp: $why; try again, or give --no-timestamp, and Apple will not notarize it" } }
+
+/// Whether signatures of this one get a time stamp: only an app that is given out outside of the store needs one.
+fn wants_stamp(who: Option<signing.Identity>) -> bool { match who { .Some(i) => i.kind() == .DeveloperId, .None => false } }

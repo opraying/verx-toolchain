@@ -1,0 +1,246 @@
+namespace verx_guest
+
+fn section_of(kind: u8, body: Vec<u8>) -> Vec<u8> { let out: Vec<u8> = [kind]; put_number(body.len(), mut out); out.push_bytes(body.view_of()); out }
+fn counted(items: Vec<Vec<u8>>) -> Vec<u8> { let out: Vec<u8> = []; put_number(items.len(), mut out); for i in items { out.push_bytes(i.view_of()) }; out }
+fn long(b: Vec<u8>) -> Vec<u8> { let out: Vec<u8> = []; put_number(b.len(), mut out); out.push_bytes(b.view_of()); out }
+fn texted(s: str) -> Vec<u8> { long(std.bytes.of_str(s)) }
+fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> { let out: Vec<u8> = []; for p in parts { out.push_bytes(p.view_of()) }; out }
+
+fn one_byte(b: u8) -> Vec<u8> { [b] }
+
+/// The constant of an instruction, as compilers write it.
+fn constant(id: u64) -> Vec<u8> {
+    let (out, n) = (one_byte(0x42u8), id.to_i64())
+    loop {
+        let b = (n.to_u64() & 127).to_u8()
+        n = n >> 7
+        if n == 0 && b & 64u8 == 0u8 || n == -1 && b & 64u8 != 0u8 { out.push(b); return out }
+        out.push(b | 128u8)
+    }
+}
+
+fn numbered(n: u64, name: str) -> Vec<u8> { let out: Vec<u8> = []; put_number(n, mut out); out.push_bytes(texted(name).view_of()); out }
+
+/// A guest with one function of the host, and these: name, code, and all of the first type.
+fn drawn(functions: Vec<(str, Vec<u8>)>, data: Vec<u8> = []) -> Vec<u8> {
+    let kinds: Vec<Vec<u8>> = [[0x60u8, 3, I32, I32, I32, 1, I32]]
+    let host = joined([texted("env"), texted("host_ask"), [0u8, 0u8]])
+    let names: Vec<Vec<u8>> = []
+    let codes: Vec<Vec<u8>> = []
+    let of: Vec<Vec<u8>> = []
+    for i in 0..functions.len() {
+        names.push(numbered(i + 1, functions[i].0))
+        let code: Vec<u8> = [0u8]
+        code.push_bytes(functions[i].1.view_of())
+        code.push(0x0bu8)
+        codes.push(long(code))
+        let zero: Vec<u8> = [0u8]
+        of.push(zero)
+    }
+    let head: Vec<u8> = [0u8, 'a', 's', 'm', 1, 0, 0, 0]
+    let called = section_of(1u8, counted(names))
+    let all: Vec<Vec<u8>> = []
+    all.push(head)
+    all.push(section_of(1u8, counted(kinds)))
+    all.push(section_of(2u8, counted([host])))
+    all.push(section_of(3u8, counted(of)))
+    all.push(section_of(10u8, counted(codes)))
+    all.push(section_of(11u8, data))
+    let last = texted("name")
+    last.push_bytes(called.view_of())
+    all.push(section_of(0u8, last))
+    joined(all)
+}
+
+fn op(id: u64, name: str) -> crossing.Op { crossing.Op { id, name: name.clone() } }
+fn names_of(ops: Vec<crossing.Op>) -> Vec<str> { [o.name.clone() for o in ops] }
+
+const TAKE: u64 = 0x91a2_b3c4_d5e6_f708
+const PUT: u64 = 0x1234
+const COUNT: u64 = 0x7fff_0000_ffff_0001
+
+test "numbers come out as they went in" {
+    for id in [0u64, 63, 64, 127, 128, PUT, TAKE, COUNT, 0xffff_ffff_ffff_ffff, 0x8000_0000_0000_0000] {
+        let c = constant(id)
+        let at: u64 = 1
+        assert signed(c.view_of(), mut at)?.to_u64() == id && at == c.len()
+        let out: Vec<u8> = []
+        put_number(id, mut out)
+        at = 0
+        assert number(out.view_of(), mut at)? == id && at == out.len()
+    }
+}
+
+test "what a guest asks for: what is called, what is only tried, and not what only its list names" {
+    let ops: Vec<crossing.Op> = [op(TAKE, "shelf.Shelf.take"), op(PUT, "shelf.Shelf.put"), op(COUNT, "shelf.Shelf.count"), op(77, "crossing.Offers.has")]
+    let list = joined([constant(TAKE), constant(PUT), constant(COUNT)])
+    let whole = drawn([("guest_needs", list.clone()), ("blood$$shelf.Shelf.ops_0a1f$$x", list), ("blood$$app.run$$y", joined([constant(TAKE), constant(COUNT ^ ASKED)]))])
+    let a = asked(whole.view_of(), Parts.read(whole.view_of())?, ops.view_of())
+    assert names_of(a.needs) == ["crossing.Offers.has", "shelf.Shelf.take"] || names_of(a.needs) == ["shelf.Shelf.take", "crossing.Offers.has"]
+    assert names_of(a.may) == ["shelf.Shelf.count"]
+    assert a.both.is_empty()
+
+    // As bytes that are copied, in the code or beside it, a number counts too.
+    let data: Vec<u8> = [9u8]
+    for i in 0..8 { data.push((PUT >> (i * 8).to_u32() & 255).to_u8()) }
+    let copied = drawn([("blood$$app.run$$y", joined([constant(TAKE), constant(TAKE ^ ASKED)]))], data)
+    let b = asked(copied.view_of(), Parts.read(copied.view_of())?, ops.view_of())
+    assert names_of(b.needs).contains("shelf.Shelf.put") && b.both == ["shelf.Shelf.take"]
+}
+
+test "what a guest asks for without saying so" {
+    let whole = drawn([("blood$$app.run$$y", constant(TAKE))])
+    let p = Parts.read(whole.view_of())?
+    let has: Vec<crossing.Op> = [op(TAKE, "shelf.Shelf.take"), op(PUT, "shelf.Shelf.put")]
+    let text: Vec<Source> = [Source { path: "guest.blood", text: "provide { shelf.Shelf.Far, a.B.Far } { } // c.D.Far\n" }]
+    assert forgotten(whole.view_of(), p, text.view_of(), [], has.view_of()) == ["a.B", "shelf.Shelf.take"]
+    // The app does not have it either.
+    assert forgotten(whole.view_of(), p, text.view_of(), [], []) == ["a.B", "shelf.Shelf"]
+    assert forgotten(whole.view_of(), p, [], has.view_of(), has.view_of()).is_empty()
+}
+
+const I32: u8 = 0x7f
+
+/// Not that of `guest_vm`, which lies elsewhere and changes with it.
+const DRAWN: str = "# places\nformat\t1\nnative\t1\tmemcmp\ttype\ti32 i32 i32\ti32\t\nnative\t2\t__multi3\ttype\ti32 i64 i64 i64 i64\t\t\nnative\t3\t__blood_wasm_alloc\theap\ti32 i32\ti32\taa bb\n"
+fn drawn_table() -> Natives fails { Trouble } { Natives.read(DRAWN)? }
+fn untold(text: str) -> str { try { let _ = Natives.read(text)?; "" } catch { t => "$t" } }
+
+test "the table of an interpreter that this verx does not know is refused, and a new function in one that it knows is not" {
+    assert untold(DRAWN) == "" && untold(NO_TABLE) == "" && untold(DRAWN.replace("\n", "\r\n")) == ""
+    assert untold(DRAWN.replace("format\t1", "format\t2")).contains("Install the verx that goes with this version")
+    for bad in ["", "# only words\n", "native\t1\tmemcmp\ttype\t\t\t\n", "format\t1\nnative\tx\tmemcmp\ttype\t\t\t\n", "format\t1\nnative\t1\tmemcmp\tsome\t\t\t\n", "format\t1\nnative\t1\tmemcmp\ttype\ti31\t\t\n", "format\t1\nother\n"] { assert untold(bad).contains("natives.tsv of guest_vm") }
+    // The number is that of the table, wherever the row stands.
+    let whole = drawn([("late", [0x41u8, 1])])
+    let got = pack(whole.view_of(), Parts.read(whole.view_of())?, Natives.read("${DRAWN}native\t9\tlate\ttype\ti32 i32 i32\ti32\t\n")?)?
+    assert got.native == ["late"] && got.bytes.view_of()[got.bytes.len() - 4..got.bytes.len()].to_vec() == [1u8, 1u8, 9u8, 0u8]
+}
+
+test "a guest is packed without names, and says what the interpreter knows" {
+    let whole = drawn([("other", [0x41u8, 0]), ("memcmp", [0x41u8, 1]), ("__blood_wasm_alloc.llvm.123", [0x41u8, 2])])
+    let p = Parts.read(whole.view_of())?
+    let got = pack(whole.view_of(), p, drawn_table()?)?
+    assert got.native == ["memcmp"] && got.notes.len() == 1 && got.notes[0].contains("__blood_wasm_alloc")
+    let end = got.bytes.view_of()[got.bytes.len() - 5..got.bytes.len()].to_vec()
+    // One function, the second after that of the host, the first of ours; and no list of free blocks.
+    assert end == ['e', 1u8, 2u8, 1u8, 0u8]
+    let again = Parts.read(got.bytes.view_of())?
+    assert again.names.is_empty() && again.codes.len() == 3
+    let full = with_needs(got.bytes.view_of(), [op(TAKE, "shelf.Shelf.take")], [])
+    assert sections(full.view_of())?.len() == again.all.len() + 2
+    // Which one it is, for the names that are kept of it.
+    let id = id_of(full)
+    assert id == .Some(std.enc.hex_str(std.crypto.sha256(full.view_of()[0..full.len() - 19])[0..8])) && id_of(got.bytes) is .None
+    assert id_of(with_needs(got.bytes.view_of(), [], [])) != id
+    // The same name for something else.
+    let odd = drawn([("__multi3", [0x41u8, 1])])
+    let parts = Parts.read(odd.view_of())?
+    let said = try { let _ = pack(odd.view_of(), parts, drawn_table()?)?; "" } catch { Trouble { what, .. } => what.clone(), Damaged {} => "damaged" }
+    assert said.contains("__multi3 has another type")
+}
+
+test "a file that is cut off is refused at every length" {
+    let whole = drawn([("memcmp", constant(TAKE))], [1u8, 2, 3])
+    for n in 0..whole.len() {
+        match try Parts.read(whole.view_of()[0..n]) { .Ok(p) => { assert p.codes.len() <= 1 }, .Err(_) => () }
+    }
+}
+
+test "sizes by package: the longest name wins, and the rest is the standard library's" {
+    let whole = drawn([("blood$$ui.a", [1u8, 1]), ("blood$$guest_ui.b", [1u8]), ("blood$$guest_ui_c", [1u8]), ("dlmalloc", [])])
+    let got = shares(Parts.read(whole.view_of())?, ["ui", "guest_ui"])
+    assert got[0] == ("guest_ui", 6) && got.contains(("ui", 4)) && got.contains(("std", 2))
+}
+
+test "a file of operations" {
+    let has: Vec<crossing.Op> = [op(TAKE, "shelf.Shelf.take"), op(PUT, "shelf.Shelf.put")]
+    let text = write_ops(has.view_of())
+    assert text == "10494147739710322440 shelf.Shelf.take\n4660 shelf.Shelf.put\n"
+    assert names_of(read_ops("a.ops", "# old\n$text")?) == ["shelf.Shelf.take", "shelf.Shelf.put"]
+    for bad in ["", "shelf.Shelf.take\n", "x y\n"] { assert (try read_ops("a.ops", bad)) is .Err(Trouble { what, .. }) && what.contains("a.ops does not say what an app has") }
+    assert lacks(has.view_of(), [op(1, "shelf.Shelf.put")]) == ["shelf.Shelf.take", "shelf.Shelf.put (there is one, but with other types)"]
+}
+
+// The packages of pack_test.py.
+fn keeper() -> Known {
+    Known { packages: [
+        Package { name: "keeper_guest", folder: "/w/apps/keeper_guest", shown: "apps/keeper_guest", deps: ["guest_side", "stock", "shelf_c"], sources: [Source { path: "guest.blood", text: "provide { shelf.Shelf.Far } {}" }] },
+        Package { name: "guest_side", sources: [Source { path: "a.blood", text: "fn ask() -> u32 = \"host_ask\"\nfn give() = \"host_give\"" }] },
+        Package { name: "stock", shown: "apps/stock", deps: ["shelf"], sources: [Source { path: "stock.blood", text: "namespace stock\n// shelf.Shelf.take(n)\nlet a = shelf.Shelf.take(n + shelf.Shelf.Try.count())\nmyshelf.Shelf.take(1)\n" }] },
+        Package { name: "shelf", shown: "apps/shelf", sources: [Source { path: "shelf.blood", text: "@derive(crossing.Crosses)\npub shareable service Shelf { fn take(n: u32) -> str }\n@derive(Eq)\npub service Other {}\nfn a() { Shelf.take (2) }\n" }] },
+        Package { name: "shelf_c", folder: "/w/apps/shelf_c", deps: ["shelf"], allow_ffi: true, sources: [Source { path: "shelf.blood", text: "pub shareable extern service Wood { fn twice(n: u32) -> u32 = \"shelf_twice\" }" }] },
+        Package { name: "keeper_host", deps: ["shelf"], sources: [Source { path: "host.blood", text: "pub fn has() -> Vec<crossing.Op> { shelf.Shelf.ops() }\npub fn answer(id: u64, mut ask: crossing.Reader, beside: [u8]) -> Vec<u8> needs { shelf.Shelf, std.sys.Fs } {}\n" }] },
+    ] }
+}
+
+test "the ways between packages, and where an operation is called" {
+    let k = keeper()
+    assert k.inside("keeper_guest") == ["keeper_guest", "guest_side", "stock", "shelf_c", "shelf"]
+    assert k.services("shelf") == ["shelf.Shelf"]
+    assert line_to_host(k, "keeper_guest")? == ["host_ask", "host_give"]
+    assert (try line_to_host(k, "stock")) is .Err(Trouble { what, .. }) && what == "stock does not use guest_side, so no host can talk to it"
+    assert k.places("keeper_guest", "shelf.Shelf.take") == ["apps/stock/stock.blood:3", "apps/shelf/shelf.blood:5"]
+    assert k.places("keeper_guest", "shelf.Shelf.count").is_empty()
+}
+
+fn told(said: str) -> str { "${refused(keeper(), "keeper_guest", said)}" }
+
+test "why a package does not become Wasm" {
+    let c = told("error: something\n/w/apps/shelf_c/shelf.c: clang exited with 1\n")
+    assert c.contains("keeper_guest cannot become Wasm: shelf_c has C in it that is not for Wasm (shelf.c)") && c.contains("keeper_guest -> shelf_c") && c.contains("provide shelf.Shelf.Far instead")
+    let f = told("wasm-ld: error: a.o: undefined symbol: shelf_twice\n")
+    assert f.contains("shelf_c calls shelf_twice, which no guest has") && f.contains("keeper_guest -> shelf_c")
+    let s = told("wasm-ld: error: a.o: undefined symbol: open\nwasm-ld: error: a.o: undefined symbol: read\n")
+    assert s.contains("it asks the system for open, read") && s.contains("std.sys.Host")
+    let n = told("error: this call needs `shelf.Shelf`, which nobody provides")
+    assert n.contains("The app can answer shelf.Shelf: provide shelf.Shelf.Far in keeper_guest") && n.starts_with("error: this call")
+    assert told("error: no nowhere") == "error: no nowhere"
+}
+
+test "what the program of an app says" {
+    let seen = read_check("a.check", "loop fast\nhas 1 crossing.Offers.has\nhas 2 s.S.a\nlook 2 s.S.a\nsilent 2 s.S.a\nguest /x y.wasm\nneeds 2 s.S.a\nmay 3 s.S.b\nwrong it has no function guest_call\ndone\n", true, 1)?
+    assert names_of(seen.has) == ["crossing.Offers.has", "s.S.a"] && seen.silent == ["s.S.a"] && names_of(seen.guests[0].may) == ["s.S.b"]
+    assert seen.guests[0].wrong == ["it has no function guest_call"]
+    assert misread("loop fast\nhas 2 s.S.a\nlook 2 s.S.a\nearly\n", false).contains("whoever answers s.S.a uses a service before the question is with S.reply")
+    assert misread("", true) == "a.check did not come to its end; is it guest_check.run?"
+    assert misread("loop fast\ndone\n", false).contains("did not come to its end")
+    assert misread("loop slow\ndone\n", true).contains("guests would run slowly")
+}
+
+test "everything that is wrong with a guest is said at once" {
+    let a = Asked { needs: [op(TAKE, "shelf.Shelf.take"), op(COUNT, "shelf.Shelf.count")], may: [], both: ["shelf.Shelf.take"] }
+    let has: Vec<crossing.Op> = [op(TAKE, "shelf.Shelf.take")]
+    let all = judge(keeper(), "keeper.wasm", "keeper_guest", a, Guest {}, has.view_of(), ["x.Y"], earlier(), [], "keeper.check.main")
+    let said = "${Troubles { all }}"
+    for w in ["Use shelf.Shelf.Try.take everywhere", "\n    apps/stock/stock.blood:3", "keeper.wasm needs shelf.Shelf.count, which the app does not have", "what keeper.check.main gives", "keeper.wasm asks for x.Y, but its guest_needs does not say so",
+        "cannot go to the app of releases/1.ops: that has no shelf.Shelf.take (there is one, but with other types)"] { assert said.contains(w) }
+    assert judge(keeper(), "keeper.wasm", "keeper_guest", Asked { needs: [], may: [], both: ["shelf.Shelf.take"] }, Guest {}, has.view_of(), [], [], ["shelf.Shelf.take"], "c").is_empty()
+    let wrong = judge(keeper(), "keeper.wasm", "keeper_guest", Asked { needs: [], may: [], both: [] }, Guest { wrong: ["it has no function guest_call"] }, [], ["x.Y"], [], [], "c")
+    assert wrong.len() == 1 && wrong[0].what == "keeper.wasm: our interpreter cannot run it: it has no function guest_call"
+}
+
+test "the program for an app that has none" {
+    let c = check_program(keeper(), "keeper_host")?
+    assert c.package == "keeper_host_check" && c.manifest.contains("Dep { name: \"guest_check\", caps: [.Env, .Fs, .Stdio] }") && c.manifest.contains("Dep { name: \"shelf\" }")
+    assert c.source.contains("provide { shelf.Shelf.Far } { guest_check.run(keeper_host.has().view_of()) { id, mut ask, beside => keeper_host.answer(id, mut ask, beside) } }")
+    assert unmade("").contains("keeper_host has no function has")
+    assert unmade("pub fn has() {}").contains("keeper_host has no function answer")
+    assert unmade("pub fn has() {} pub fn answer() -> Vec<u8> needs { shelf.Other } {").contains("shelf.Other, which cannot be on the other side of a line")
+    assert unmade("pub fn has() {} pub fn answer() -> Vec<u8> needs { guest_host.Visiting } {").contains("Give keeper_host a function front")
+}
+fn misread(said: str, well: bool) -> str { match try read_check("a.check", said, well, 0) { .Ok(_) => "", .Err(t) => t.what.clone() } }
+fn earlier() -> Vec<Release> { [Release { path: "releases/1.ops", has: [op(PUT, "shelf.Shelf.take")] }] }
+fn unmade(text: str) -> str { let k = keeper(); k.packages[5].sources[0].text = text.clone(); match try check_program(k, "keeper_host") { .Ok(_) => "", .Err(t) => "$t" } }
+
+test "what a packed guest says of itself, and the names that only the file beside it has" {
+    let whole = drawn([("blood$$app.run$$y", constant(TAKE)), ("memcmp", [0x41u8, 1])])
+    let names = names_by_number(whole.view_of())?
+    assert names.lookup(1) == .Some("blood$$app.run$$y") && names.lookup(2) == .Some("memcmp") && names.lookup(0) is .None
+    assert about(whole.view_of())? == About { functions: 2, needs: .None, may: [] }
+    let packed = pack(whole.view_of(), Parts.read(whole.view_of())?, drawn_table()?)?
+    let full = with_needs(packed.bytes.view_of(), [op(TAKE, "shelf.Shelf.take")], [op(PUT, "shelf.Shelf.put"), op(COUNT, "shelf.Shelf.count")])
+    assert about(full.view_of())? == About { functions: 2, needs: .Some(["shelf.Shelf.take"]), may: ["shelf.Shelf.put", "shelf.Shelf.count"] }
+    assert names_by_number(full.view_of())?.is_empty()
+    // The last 19 bytes say which one it is.
+    for n in 0..full.len() - 19 { match try about(full.view_of()[0..n]) { .Ok(s) => { assert s.needs is .None || s.may.is_empty() }, .Err(_) => () } }
+}

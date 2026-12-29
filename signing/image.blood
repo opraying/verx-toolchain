@@ -1,0 +1,320 @@
+/// The signature of one program: a table of blobs at its end, of which the first, the code directory, holds the
+/// hash of every page and of every other blob. The hash of that directory, the cdhash, stands for the whole.
+/// A signature with a certificate is the same table with the last blob filled in, over the same directory.
+namespace signing
+
+const REQUIREMENTS: u32 = 0xFADE_0C01
+const ENTITLEMENTS: u32 = 0xFADE_7171
+const ENTITLEMENTS_DER: u32 = 0xFADE_7172
+const CMS: u32 = 0xFADE_0B01
+const RUNTIME: u32 = 0x1_0000
+
+// The numbers of the blobs. In the directory the hash of blob n lies n places before those of the pages.
+const SLOT_INFO: u32 = 1
+const SLOT_REQUIREMENTS: u32 = 2
+const SLOT_RESOURCES: u32 = 3
+const SLOT_ENTITLEMENTS: u32 = 5
+const SLOT_ENTITLEMENTS_DER: u32 = 7
+const SLOT_CMS: u32 = 0x10000
+
+/// What a signature says besides the pages.
+struct Claims {
+    identifier: str
+    info: Option<[u8; 32]>
+    resources: Option<[u8; 32]>
+    entitlements: Vec<u8>
+    hardened: bool
+}
+
+/// A signed image, and the requirement by which code around it knows it again: its cdhash is the speaker's.
+struct Signed { image: Vec<u8>, seal: Sealed }
+
+/// How the seal of a bundle names code inside it.
+struct Sealed { cdhash: Vec<u8>, requirement: str }
+
+/// Without a certificate only the hashes of all programs in the image tell what it is.
+fn sealed(cdhashes: Vec<Vec<u8>>, claims: Claims, who: Option<Identity>) -> Sealed {
+    let text = match who {
+        .Some(i) => demand_of(i, claims.identifier).text
+        .None => { let each: Vec<str> = ["cdhash H\"${std.enc.hex_str(h)}\"" for h in cdhashes]; std.text.join(each, " or ") }
+    }
+    Sealed { cdhash: cdhashes[0].clone(), requirement: text }
+}
+
+fn blob(magic: u32, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len + 8)
+    out.push_u32_be(magic)
+    out.push_u32_be((body.len + 8).to_u32())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// Signs a program or library that lies in no bundle, for every processor in it. `name` is its file name;
+/// it becomes the identifier, unless the program carries an Info.plist of its own.
+pub fn sign_file(name: str, move image: Vec<u8>, options: Options) -> Vec<u8> fails { SignError } { provide { NoStamps } { file_signed(name, move image, options)? } }
+
+fn file_signed(name: str, move image: Vec<u8>, options: Options) -> Vec<u8> needs { Stamps } fails { SignError } {
+    check_rights(options, [""])?
+    let made = try { sign_loose(name, move image, rights_for(options, ""), options)? } catch {
+        SignError { why, .. } => fail SignError { path: name.clone(), why: why },
+    }
+    let Signed { image: signed, .. } = made
+    signed
+}
+
+/// Rights for code that is not there would be lost without a word.
+fn check_rights(options: Options, known: Vec<str>) fails { SignError } {
+    for r in options.rights {
+        let there = false
+        for k in known { if k == r.path { there = true } }
+        if !there { fail SignError { path: r.path.clone(), why: "entitlements for it, but there is no such code in the app; correct the path" } }
+    }
+}
+
+fn sign_loose(name: str, move image: Vec<u8>, entitlements: Vec<u8>, options: Options) -> Signed needs { Stamps } fails { SignError } {
+    let info: Option<[u8; 32]> = .None
+    let identifier = ""
+    if own_info(image)? is .Some(bytes) {
+        info = .Some(std.crypto.sha256(bytes))
+        let list = plist.read(bytes) ?? (fail bad("the Info.plist inside the program (__TEXT,__info_plist) is no property list"))
+        identifier = list.text_at("CFBundleIdentifier") ?? ""
+    }
+    if identifier == "" { identifier = identifier_of(name, image, options.identity.is_some())? }
+    let claims = Claims { identifier: identifier, info: info, resources: .None, entitlements: entitlements.clone(), hardened: options.hardened }
+    sign_image(move image, claims, options.identity)?
+}
+
+/// The Info.plist that a program without a bundle can carry in a section.
+fn own_info(image: [u8]) -> Option<Vec<u8>> fails { SignError } {
+    let s = first_slice(image)?
+    let part = image[s.offset..s.offset + s.size]
+    let file = binfmt.parse_macho64(part) ?? (fail bad("a damaged Mach-O file; build it again"))
+    if binfmt.section_by_name(file, "__TEXT", "__info_plist") is .Some(found) {
+        let bytes = binfmt.span(part, found.offset.to_u64(), found.size) ?? (fail bad("a damaged Mach-O file; build it again"))
+        return .Some(bytes.to_vec())
+    }
+    .None
+}
+
+/// Which program speaks for all: that for the newest arm64, as with codesign on the newest Mac, or else the first.
+fn speaker(all: Vec<binfmt.FatSlice>) -> u64 {
+    let best = 0
+    for i in 1..all.len() {
+        let (new, old) = (all[i], all[best])
+        if new.cputype != binfmt.CPU_TYPE_ARM64 { continue }
+        if old.cputype != binfmt.CPU_TYPE_ARM64 || kind_of(new) > kind_of(old) { best = i }
+    }
+    best
+}
+
+fn first_slice(image: [u8]) -> binfmt.FatSlice fails { SignError } {
+    let all = slices(image)?
+    all[speaker(all)]
+}
+
+fn begins_with_digit(text: str) -> bool {
+    let b = std.bytes.of_str(text)
+    b.len() > 0 && b[0] >= '0' && b[0] <= '9'
+}
+
+/// The identifier codesign gives code that has none: the file name without its ending, but `foo.1` for
+/// `foo.1.dylib` and `foo.1.2`. Without a certificate a name without a dot gets what tells the program from others
+/// behind it.
+fn identifier_of(name: str, image: [u8], certified: bool) -> str fails { SignError } {
+    let parts = name.split(".")
+    let n = parts.len()
+    if n > 1 && !begins_with_digit(parts[n - 1]) {
+        n -= 1
+    } else {
+        while n > 2 && begins_with_digit(parts[n - 1]) && begins_with_digit(parts[n - 2]) { n -= 1 }
+    }
+    parts.truncate(n)
+    let stem = std.text.join(parts, ".")
+    if n > 1 || certified { return stem }
+    let s = first_slice(image)?
+    let file = binfmt.parse_macho64(image[s.offset..s.offset + s.size]) ?? (fail bad("a damaged Mach-O file; build it again"))
+    match file.uuid {
+        .Some(uuid) => "$stem-55554944${std.enc.hex_str(uuid)}",
+        .None => {
+            // codesign leaves out the last word of the header, which only a program of 64 bits has.
+            let part = image[s.offset..s.offset + s.size]
+            let start = std.bytes.Bytes.new()
+            start.push_bytes(part[0..28])
+            start.push_bytes(part[binfmt.MACH_HEADER_LEN..binfmt.MACH_HEADER_LEN + file.header.sizeofcmds.to_u64()])
+            "$stem-${std.enc.hex_str(std.crypto.sha1(start.into_vec()))}"
+        },
+    }
+}
+
+/// Signs every program in `image`.
+fn sign_image(move image: Vec<u8>, claims: Claims, who: Option<Identity>) -> Signed needs { Stamps } fails { SignError } {
+    let all = slices(image)?
+    if binfmt.mach_magic(image) is .Thin64 {
+        let (made, cdhash) = sign_thin(move image, claims, who)?
+        return Signed { image: made, seal: sealed([cdhash], claims, who) }
+    }
+    let parts: Vec<Vec<u8>> = []
+    let places: Vec<binfmt.FatSlice> = []
+    let hashes: Vec<Vec<u8>> = []
+    let first: Vec<u8> = []
+    for s in all {
+        let (made, cdhash) = sign_thin(image.view_of()[s.offset..s.offset + s.size].to_vec(), claims, who)?
+        parts.push(made)
+        // codesign lays them out again, all at 16 KiB.
+        places.push(binfmt.FatSlice { align: 14, ..s })
+        if hashes.len() == speaker(all) { first = cdhash.clone() }
+        hashes.push(cdhash)
+    }
+    let ordered: Vec<Vec<u8>> = [first.clone()]
+    for h in hashes { if h != first { ordered.push(h.clone()) } }
+    Signed { image: lay_fat(parts, places)?, seal: sealed(ordered, claims, who) }
+}
+
+/// Gives a program that was never signed the command that names its signature, in the room behind the others.
+fn with_command(move image: Vec<u8>) -> Vec<u8> fails { SignError } {
+    let file = binfmt.parse_macho64(image) ?? (fail bad("a damaged Mach-O file; build it again"))
+    if file.code_signature.is_some() { return image }
+    let commands = binfmt.load_commands(file) ?? (fail bad("a damaged Mach-O file; build it again"))
+    let linkedit = binfmt.segment_by_name(file, "__LINKEDIT") ?? (fail bad("no __LINKEDIT in it, where a signature goes; an object file cannot be signed"))
+    let limit = image.len()
+    for s in file.sections { if s.offset != 0 { limit = std.num.min(limit, s.offset.to_u64()) } }
+    if commands.end + 16 > limit { fail bad("no room for a signature in its header; link it with -headerpad 0x100") }
+    if linkedit.fileoff + linkedit.filesize != image.len() { fail bad("something was added behind its end; sign it as the linker made it") }
+    let bytes = std.bytes.Bytes.from_vec(move image)
+    bytes.resize(binfmt.align_up(bytes.len(), 16), 0)
+    let at = bytes.len()
+    bytes.put_u32_le(binfmt.MH_NCMDS_OFF, commands.count + 1)
+    bytes.put_u32_le(binfmt.MH_SIZEOFCMDS_OFF, (commands.end - commands.first + 16).to_u32())
+    bytes.put_u32_le(commands.end, binfmt.LC_CODE_SIGNATURE)
+    bytes.put_u32_le(commands.end + 4, 16)
+    bytes.put_u32_le(commands.end + 8, at.to_u32())
+    bytes.put_u32_le(commands.end + 12, 0)
+    bytes.into_vec()
+}
+
+/// The version of the SDK a program was built with; the hardened runtime behaves by it.
+fn sdk_version(image: [u8], file: binfmt.Mach64File) -> Option<u32> {
+    if file.build is .Some(b) { return .Some(b.sdk) }
+    // Older programs say it in a command for each system: macOS, iOS, tvOS, watchOS.
+    let old: [u32; 4] = [0x24, 0x25, 0x2F, 0x30]
+    for kind in old {
+        if command_at(image, file, kind) is .Some(at) { return binfmt.u32_le(image, at + 12) }
+    }
+    .None
+}
+
+/// Signs one program, and answers it with its cdhash.
+fn sign_thin(move image: Vec<u8>, claims: Claims, who: Option<Identity>) -> (Vec<u8>, Vec<u8>) needs { Stamps } fails { SignError } {
+    if image.len() > 0xF000_0000 { fail bad("a program of more than 3.75 GiB; keep its data in files of their own") }
+    let ready = with_command(move image)?
+    let file = binfmt.parse_macho64(ready) ?? (fail bad("a damaged Mach-O file; build it again"))
+    let parts = binfmt.signature_parts(file) ?? (fail bad("no __LINKEDIT in it, where a signature goes"))
+    let limit = parts.dataoff
+    if limit > ready.len() || limit + parts.datasize != ready.len() || limit < parts.linkedit_fileoff {
+        fail bad("its old signature is not the last thing in it; sign it as the linker made it")
+    }
+    let shift: u64 = if file.header.cputype == binfmt.CPU_TYPE_ARM64 { 14 } else { 12 }
+
+    let blobs: Vec<(u32, Vec<u8>)> = [(SLOT_REQUIREMENTS, match who { .Some(i) => requirements(demand_of(i, claims.identifier)), .None => blob(REQUIREMENTS, b"\x00\x00\x00\x00") })]
+    let team = match who { .Some(i) => i.team() ?? "", .None => "" }
+    let exec_flags: u64 = 0
+    // Only a program has rights; a library has those of the program that loads it.
+    if file.header.filetype == binfmt.MH_EXECUTE { exec_flags = binfmt.CS_EXECSEG_MAIN_BINARY }
+    if claims.entitlements.len() > 0 {
+        let entitled = try { read_entitlements(claims.entitlements)? } catch { plist.BadPlist { why } => fail bad("its entitlements: $why") }
+        if exec_flags != 0 { exec_flags |= entitled.flags }
+        blobs.push((SLOT_ENTITLEMENTS, blob(ENTITLEMENTS, claims.entitlements)))
+        blobs.push((SLOT_ENTITLEMENTS_DER, blob(ENTITLEMENTS_DER, entitled.der)))
+    }
+    let slots: Vec<Vec<u8>> = Vec.filled(7, Vec.filled<u8>(32, 0))
+    let special: u64 = 2
+    if claims.info is .Some(h) { slots[SLOT_INFO.to_u64() - 1] = h.to_vec() }
+    if claims.resources is .Some(h) {
+        slots[SLOT_RESOURCES.to_u64() - 1] = h.to_vec()
+        special = 3
+    }
+    for b in blobs {
+        slots[b.0.to_u64() - 1] = std.crypto.sha256(b.1).to_vec()
+        special = std.num.max(special, b.0.to_u64())
+    }
+
+    let page = 1u64 << shift
+    let pages = (limit + page - 1) / page
+    let head = if claims.hardened { binfmt.CS_CD_HEADER_LEN_RUNTIME } else { binfmt.CS_CD_HEADER_LEN }
+    let team_offset = if team == "" { 0 } else { head + claims.identifier.len() + 1 }
+    let hash_offset = head + claims.identifier.len() + 1 + (if team == "" { 0 } else { team.len() + 1 }) + special * 32
+    let cd_len = hash_offset + pages * 32
+    // The table with one blob more than there are so far, the CMS message, of which only the head counts here.
+    let total = 12 + 8 * (blobs.len() + 2) + cd_len + 8
+    for b in blobs { total += b.1.len() }
+    // codesign counts the head as if it were the short one, and leaves eight bytes more, or enough for the message;
+    // with the same room the files are the same.
+    let counted = if claims.hardened { total - 8 } else { total }
+    let room = binfmt.align_up(counted + match who { .Some(i) => cms_room(i), .None => 8 }, 16)
+
+    let sdk: u32 = if claims.hardened { sdk_version(ready, file) ?? (fail bad("it does not say which SDK it was built with, which the hardened runtime needs; link it with -platform_version")) } else { 0 }
+    let bytes = std.bytes.Bytes.from_vec(move ready)
+    bytes.truncate(limit)
+    let linkedit = limit + room - parts.linkedit_fileoff
+    binfmt.patch_linkedit_data(mut bytes, parts.signature_cmd, limit.to_u32(), room.to_u32())
+    binfmt.patch_segment64_sizes(mut bytes, parts.linkedit_cmd, linkedit, binfmt.align_up(linkedit, 0x4000))
+
+    let (exec_base, exec_limit) = parts.exec_range()
+    let cd = std.bytes.Bytes.with_capacity(cd_len)
+    cd.push_u32_be(binfmt.CS_CODEDIRECTORY_MAGIC)
+    cd.push_u32_be(cd_len.to_u32())
+    cd.push_u32_be(if claims.hardened { binfmt.CS_CD_VERSION_RUNTIME } else { binfmt.CS_CODEDIRECTORY_VERSION })
+    cd.push_u32_be((if who.is_none() { binfmt.CS_ADHOC } else { 0 }) | (if claims.hardened { RUNTIME } else { 0 }))
+    cd.push_u32_be(hash_offset.to_u32())
+    cd.push_u32_be(head.to_u32())
+    cd.push_u32_be(special.to_u32())
+    cd.push_u32_be(pages.to_u32())
+    cd.push_u32_be(limit.to_u32())
+    cd.push_byte(32)
+    cd.push_byte(binfmt.CS_HASHTYPE_SHA256)
+    cd.push_byte(0)
+    cd.push_byte(shift.to_u8())
+    // Spare, scatter, team, spare, and the limit once more for files over 4 GiB.
+    for n in [0u32, 0, team_offset.to_u32(), 0] { cd.push_u32_be(n) }
+    cd.push_u64_be(0)
+    cd.push_u64_be(exec_base)
+    cd.push_u64_be(exec_limit)
+    cd.push_u64_be(exec_flags)
+    if claims.hardened {
+        cd.push_u32_be(sdk)
+        cd.push_u32_be(0)
+    }
+    cd.push_str(claims.identifier)
+    cd.push_byte(0)
+    if team != "" {
+        cd.push_str(team)
+        cd.push_byte(0)
+    }
+    for i in 0..special { cd.push_bytes(slots[special - 1 - i]) }
+    for p in 0..pages {
+        let digest: [u8; 32] = std.crypto.sha256(bytes.view_range(p * page, std.num.min((p + 1) * page, limit)))
+        cd.push_bytes(digest)
+    }
+    let cdhash = std.crypto.sha256(cd.view_of())[0..20].to_vec()
+
+    let message: Vec<u8> = match who { .Some(i) => cms_of(i, cd.view_of())?, .None => [] }
+    total += message.len()
+    if total > room { fail bad("its signature is longer than the room that was left for it") }
+    blobs.push((SLOT_CMS, blob(CMS, message)))
+    let at = 12 + 8 * (blobs.len() + 1)
+    bytes.push_u32_be(binfmt.CS_SUPERBLOB_MAGIC)
+    bytes.push_u32_be(total.to_u32())
+    bytes.push_u32_be((blobs.len() + 1).to_u32())
+    bytes.push_u32_be(binfmt.CS_SLOT_CODEDIRECTORY)
+    bytes.push_u32_be(at.to_u32())
+    at += cd_len
+    for b in blobs {
+        bytes.push_u32_be(b.0)
+        bytes.push_u32_be(at.to_u32())
+        at += b.1.len()
+    }
+    bytes.push_bytes(cd.view_of())
+    for b in blobs { bytes.push_bytes(b.1) }
+    bytes.resize(limit + room, 0)
+    (bytes.into_vec(), cdhash)
+}

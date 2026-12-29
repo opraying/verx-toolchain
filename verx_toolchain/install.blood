@@ -1,0 +1,226 @@
+/// Installs what is missing. Nothing is accepted for anyone: where there is a license, the caller says that it was accepted.
+namespace verx_toolchain
+
+pub struct Installed {
+    pub path: str
+    pub version: str
+    /// It was there before.
+    pub already: bool = false
+}
+
+const WINDOWS_LICENSE: str = "https://go.microsoft.com/fwlink/?LinkId=2086102"
+const ANDROID_LICENSE: str = "https://developer.android.com/studio/terms"
+
+// Windows.
+
+/// Fetches Microsoft's headers and libraries with the program xwin, which must be installed. To do in Blood what it does takes
+/// the databases of MSI and the archives of CAB.
+pub fn install_windows(archs: Vec<Arch>, accepted: bool) -> Installed needs { Machine, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let host = Machine.host()
+    if !accepted { fail Trouble { what: "Microsoft's headers and libraries are under Microsoft's license, and it was not accepted", fix: "Read $WINDOWS_LICENSE and, if you accept it, run it again with --accept-license." } }
+    if archs.is_empty() { fail Trouble { what: "no processor was named for the Windows SDK", fix: "Name x64, arm64 or both." } }
+    let folder = sdk_folder()?
+    let to = host.join(folder, "windows")
+    if lacks_windows(to, archs) is .None { return Installed { path: to, version: "", already: true } }
+    let xwin = find_xwin()?
+    let lock = alone(folder)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let made = "$to.new"
+    fresh(made)?
+    // Its downloads stay beside it, so that a second try does not fetch them again.
+    let _ = run(command_of(xwin_command(xwin, archs, host.join(folder, "xwin-cache"), made)))?
+    if lacks_windows(made, archs) is .Some(f) { fail Trouble { what: "xwin ended well, and there is no $f in $made", fix: "Take a newer xwin; it also has to write the names in small letters." } }
+    put(made, to)?
+    Installed { path: to, version: (Machine.says([xwin, "--version"]) ?? "").trim() }
+}
+
+fn lacks_windows(dir: str, archs: Vec<Arch>) -> Option<str> needs { Machine } {
+    for a in archs { for f in xwin_files(a) { if !is_file(Machine.host().join(dir, f)) { return .Some(f.clone()) } } }
+    .None
+}
+
+fn xwin_command(xwin: str, archs: Vec<Arch>, cache: str, to: str) -> Vec<str> {
+    [xwin.clone(), "--accept-license", "--arch", std.text.join([windows_word(a) for a in archs], ","), "--cache-dir", cache.clone(), "splat", "--output", to.clone()]
+}
+
+fn find_xwin() -> str needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    if first_variable(["VERX_XWIN", "XWIN_BIN"]) is .Some(named) {
+        let (variable, path) = named
+        if is_file(path) { return path }
+        fail Trouble { what: "$variable is $path, and there is no such file", fix: "Correct $variable or unset it." }
+    }
+    for dir in on_path() {
+        let path = host.join(dir, host.program("xwin"))
+        if is_file(path) { return path }
+    }
+    fail Trouble { what: "the program xwin is not on PATH; it fetches and unpacks Microsoft's libraries", fix: "Install it with cargo install xwin or from https://github.com/Jake-Shadle/xwin/releases, or name it with VERX_XWIN." }
+}
+
+// Android.
+
+/// Google's command-line tools 24.0: the file for a system and its SHA-256. Google's list has the SHA-1 only; these are of files
+/// whose SHA-1 was as in that list.
+fn android_tools(host: Host) -> Remote {
+    let (name, sha256) = match host {
+        Host { system: .Linux, .. } => ("linux", "c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3")
+        Host { system: .MacOs, arch: .Arm64 } => ("mac_arm64", "ad8b5eb52d4c3138caa7cc23533d6ac2fb2768276c4c2ccf903965e89a39bb9a")
+        Host { system: .MacOs, arch: .X64 } => ("mac_x86_64", "68fff08b9029a454da85def3ecba2063853e59ec68895734ab64bee222d83bda")
+        Host { system: .Windows, .. } => ("win", "38b020bc7228564ced7ca5657410569f2528e1a64d4987d9a3eb5ca19c2fdf4a")
+    }
+    Remote { url: "https://dl.google.com/android/repository/commandlinetools-$name-17093898_latest.zip", sha256 }
+}
+
+fn android_packages() -> Vec<str> { ["platform-tools", "ndk;$NDK_REVISION", "build-tools;$BUILD_TOOLS", "platforms;$PLATFORM"] }
+
+/// Installs the Android SDK and the NDK with Google's own tools into verx's folder.
+pub fn install_android(accepted: bool) -> Installed needs { Machine, http.Client, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let host = Machine.host()
+    if !accepted { fail Trouble { what: "the Android SDK is under Google's terms, and they were not accepted", fix: "Read $ANDROID_LICENSE and, if you accept them, run it again with --accept-license." } }
+    let _ = find_java()?
+    let folder = sdk_folder()?
+    let to = host.join(folder, "android")
+    let lock = alone(folder)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if lacks_android(to) is .None { return Installed { path: to, version: NDK_REVISION, already: true } }
+    let manager = host.join(to, "cmdline-tools/latest/bin/${if host.system is .Windows { "sdkmanager.bat" } else { "sdkmanager" }}")
+    if !is_file(manager) { install_android_tools(android_tools(host), folder, to)? }
+    let root = "--sdk_root=$to"
+    answer_yes([manager.clone(), root.clone(), "--licenses"])?
+    let install: Vec<str> = [manager, root]
+    add(mut install, android_packages())
+    let _ = run(command_of(install))?
+    if lacks_android(to) is .Some(dir) { fail Trouble { what: "sdkmanager ended well, and there is no $dir", fix: "Run ${std.text.join(install, " ")} yourself and see what it says." } }
+    Installed { path: to, version: NDK_REVISION }
+}
+
+fn lacks_android(root: str) -> Option<str> needs { Machine } {
+    for p in android_packages() {
+        let dir = Machine.host().join(root, p.replace(";", "/"))
+        if !is_folder(dir) { return .Some(dir) }
+    }
+    .None
+}
+
+fn install_android_tools(it: Remote, folder: str, to: str) needs { Machine, http.Client, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let host = Machine.host()
+    let archive = host.join(folder, "downloads/android-tools.zip")
+    fetch(it, archive)?
+    let made = host.join(folder, "android-tools.new")
+    fresh(made)?
+    let _ = run(command_of(unpacking(host, archive, made)))?
+    put(host.join(made, "cmdline-tools"), host.join(to, "cmdline-tools/latest"))?
+    try {
+        std.sys.Fs.remove_tree(made)?
+        std.sys.Fs.remove(archive)?
+    } catch { e => fail unwritable(e) }
+}
+
+/// sdkmanager asks about each license; the terms were accepted before.
+fn answer_yes(argv: Vec<str>) needs { std.sys.Process } fails { Trouble } {
+    try {
+        let child = std.sys.spawn_io(command_of(argv), std.sys.SpawnOptions.piped())?
+        // It may end without having read all of them.
+        let told = try child.write_all(std.text.repeat("y\n", 50))
+        let out = std.sys.IoChild.close(move child)?
+        if told is .Err(e) { if !(e.kind is .BrokenPipe) { fail e.clone() } }
+        if !(out.status is .Code { code: 0 }) { fail Trouble { what: "${argv[0]} --licenses ended with ${out.status}", fix: "${out.stdout}${out.stderr}".trim() } }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Trouble { what: "${argv[0]} did not start: ${kind.message()}", fix: "See that it may be run and that Java is installed." }
+        Trouble { what, fix } => fail Trouble { what, fix }
+    }
+}
+
+// Apple.
+
+/// Where Apple's SDKs were put for this team: a release of a private repository of GitHub. Apple's license keeps them from being public.
+pub struct DarwinSource { pub repository: str, pub tag: str }
+
+@derive(std.Json)
+struct Asset { name: str, url: str }
+
+@derive(std.Json)
+struct Release { assets: Vec<Asset> }
+
+const SUMS: str = "SHA256SUMS.txt"
+
+/// The files of a release to fetch: one for each SDK, or the one that has them all.
+fn darwin_assets(r: Release) -> Vec<Asset> fails { Trouble } {
+    let out: Vec<Asset> = []
+    let missing: Vec<str> = []
+    for s in [AppleSdk.Mac, AppleSdk.Phone, AppleSdk.Simulator] {
+        match first_asset(r, s.prefix(), ".sdk.tar.gz") { .Some(a) => out.push(a), .None => missing.push("${s.prefix()}*.sdk.tar.gz") }
+    }
+    if missing.is_empty() { return out }
+    if first_asset(r, "apple-sdks-", ".tar.gz") is .Some(a) { return [a] }
+    fail Trouble { what: "the release has no ${std.text.join(missing, ", ")} and no apple-sdks-*.tar.gz", fix: "Add them to the release, or name another one." }
+}
+
+fn first_asset(r: Release, starts: str, ends: str) -> Option<Asset> {
+    for a in r.assets { if a.name.starts_with(starts) && a.name.ends_with(ends) { return .Some(Asset { name: a.name.clone(), url: a.url.clone() }) } }
+    .None
+}
+
+/// The checksum of a file in what sha256sum wrote.
+fn sum_of(sums: str, name: str) -> str fails { Trouble } {
+    for line in sums.split("\n") {
+        let words: Vec<str> = [w.clone() for w in line.trim().split(" ") if w != ""]
+        if words.len() == 2 && (words[1] == name || words[1] == "*$name") && words[0].len() == 64 { return std.text.ascii_lower_str(words[0]) }
+    }
+    fail Trouble { what: "$SUMS of the release has no line for $name", fix: "Write it with sha256sum *.tar.gz > $SUMS and add it to the release." }
+}
+
+/// Whether a text is a name of GitHub, so that it cannot lead anywhere else in an address.
+fn is_plain(text: str) -> bool {
+    if text == "" || text == "." || text == ".." { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.') { return false }
+    }
+    true
+}
+
+/// Installs Apple's SDKs for a machine that is no Mac. The token is in VERX_DARWIN_SDK_TOKEN and goes to GitHub only.
+pub fn install_darwin(from: DarwinSource) -> Installed needs { Machine, http.Client, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let host = Machine.host()
+    let parts = from.repository.split("/")
+    if parts.len() != 2 || !is_plain(parts[0]) || !is_plain(parts[1]) { fail Trouble { what: "\"${from.repository}\" is no repository", fix: "Write it as OWNER/NAME." } }
+    if !is_plain(from.tag) { fail Trouble { what: "\"${from.tag}\" is no tag that can stand in an address", fix: "Use letters, digits, dots and hyphens." } }
+    let token = Machine.variable("VERX_DARWIN_SDK_TOKEN") ?? (fail Trouble { what: "VERX_DARWIN_SDK_TOKEN is not set, and Apple's SDKs are in a private repository", fix: "Set it to a token of GitHub that may read the contents of ${from.repository}." })
+    let folder = sdk_folder()?
+    let to = host.join(folder, "darwin")
+    let lock = alone(folder)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let stamp = "${from.repository}@${from.tag}"
+    if Machine.text(host.join(to, ".sdk-stamp")) is .Some(has) {
+        if has == stamp && lacks(to).is_empty() { return Installed { path: to, version: from.tag.clone(), already: true } }
+    }
+    let secret = ("Authorization", "Bearer $token")
+    let (status, text) = ask_for("https://api.github.com/repos/${from.repository}/releases/tags/${from.tag}", [secret.clone(), ("Accept", "application/vnd.github+json"), ("User-Agent", "verx")])?
+    if status != 200 {
+        fail Trouble { what: "GitHub answered $status for the release ${from.tag} of ${from.repository}", fix: "GitHub says 404 also when the token may not read the repository: see that VERX_DARWIN_SDK_TOKEN is still valid and may read its contents, and that the release is there and no draft." }
+    }
+    let release = std.json.decode<Release>(text) catch { e => fail Trouble { what: "GitHub's answer about the release cannot be read: ${e.format()}", fix: "Run it again later." } }
+    let headers: Vec<(str, str)> = [secret, ("Accept", "application/octet-stream"), ("User-Agent", "verx")]
+    let listed = first_asset(release, SUMS, "") ?? (fail Trouble { what: "the release has no $SUMS", fix: "Write it with sha256sum *.tar.gz > $SUMS and add it to the release." })
+    let (got, sums) = ask_for(listed.url, headers)?
+    if got != 200 { fail Trouble { what: "GitHub answered $got for $SUMS of the release", fix: "Run it again later." } }
+    let made = "$to.new"
+    fresh(made)?
+    for a in darwin_assets(release)? {
+        if !is_plain(a.name) || !a.url.starts_with("https://api.github.com/") { fail Trouble { what: "the release has a file with the strange name ${a.name}", fix: "Name it with letters, digits, dots and hyphens." } }
+        let archive = host.join(folder, "downloads/${a.name}")
+        fetch(Remote { url: a.url.clone(), headers: headers.clone(), sha256: sum_of(sums, a.name)? }, archive)?
+        let _ = run(command_of(unpacking(host, archive, made)))?
+        std.sys.Fs.remove(archive) catch { e => fail unwritable(e) }
+    }
+    let missing = lacks(made)
+    if !missing.is_empty() { fail Trouble { what: "the files of the release have no ${std.text.join(missing, ", ")}", fix: "Each must have the folder of an SDK at its top, with SDKSettings.json in it." } }
+    std.sys.Fs.write(host.join(made, ".sdk-stamp"), std.bytes.of_str(stamp)) catch { e => fail unwritable(e) }
+    put(made, to)?
+    Installed { path: to, version: from.tag.clone() }
+}
+
+fn lacks(root: str) -> Vec<str> needs { Machine } {
+    [s.prefix().clone() for s in [AppleSdk.Mac, AppleSdk.Phone, AppleSdk.Simulator] if sdk_below(root, s) is .None]
+}

@@ -1,0 +1,33 @@
+# verx-toolchain
+
+`verx` is the command that makes, runs and packs apps written with [verx](https://github.com/opraying/verx), the framework for apps in [Blood](https://github.com/anomalyco/blood). It is one program. You install it once, and it works with every app you have.
+
+```sh
+curl -fsSL https://verx.app/install.sh | sh
+```
+
+If Blood is not on your machine, the installer offers to install that too. Then:
+
+```sh
+verx new hello          # a repository with a new app and the framework in it
+cd hello
+verx run                # opens it on this Mac
+verx run -t ios-sim-arm64
+verx pack -f app
+```
+
+`verx doctor` says what a system still needs before you can build for it, and `verx --help` lists the rest.
+
+It runs on Macs with Apple Silicon and on Linux x86-64.
+
+## Working on it
+
+```sh
+blood pkg fetch
+blood check && blood test
+blood build verx.main -o out/verx
+```
+
+The packages in `shared/` come from the framework: change them there, then run `scripts/shared.py take ../verx`. A release is a tag, `v` and the version that `scripts/version.sh` prints.
+
+Apache 2.0, see [LICENSE](LICENSE).

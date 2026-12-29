@@ -1,0 +1,100 @@
+/// The whole app as an update of itself: a .tar.gz for each system, and one signed text about them all. See `docs/UPDATES.md`.
+namespace verx
+
+fn no_release(text: str, hint: str = "") -> Failed { Failed { text: text.clone(), hint: hint.clone(), usage: true } }
+
+/// The name of the text at the end of its address.
+fn text_name(url: str) -> str fails { Failed } {
+    let parts = url.split("/")
+    let name = if parts.len() < 4 { "" } else { parts[parts.len() - 1].clone() }
+    if name.is_empty() || name.starts_with(".") || name.contains("?") || name.contains("#") || name.ends_with(".tar.gz") { fail no_release("\"app.updates.url\" is no address of a file: $url", "It is where the text about the newest version will be, like https://example.com/notes/notes.release") }
+    name
+}
+
+/// What was given out before stays the older one, in its number and in its version: no app would take it otherwise.
+fn comes_after(before: str, app: updates.App) fails { Failed } {
+    let was = updates.read(app.id, app.key, before) catch { e => fail no_release("the text that is there already is no release of this app: $e", "Is this the right folder?") }
+    if app.number <= was.release.number { fail no_release("number ${app.number} is not higher than ${was.release.number}, which was given out already", "To take a version back, give out the old one under a higher number and version") }
+    if (updates.Version.of(app.version) ?? return) .is_newer(updates.Version.of(was.release.version) ?? return) {} else { fail no_release("version ${app.version} is not newer than ${was.release.version}, which was given out already", "\"app.version\" is in verx.jsonc") }
+}
+
+/// Reads what was written as an app would.
+fn checked(seed: [u8; 32], keys: [updates.Handed], app: updates.App, r: updates.Release) -> str fails { Failed } {
+    let text = updates.publish(seed, keys, app.id, r)
+    let again = updates.read(app.id, app.key, text) catch { e => fail no_release("no app would take this: $e", "Does $KEYS have \"app.updates.key\" in it, and all keys after it?") }
+    if again.release != r { fail no_release("the release is not read as it was written", "This is a mistake of verx") }
+    text
+}
+
+/// The size and the sum of a file that need not fit into memory.
+fn summed(path: str) -> (u64, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (size, at, hash) = (std.sys.Fs.size(fd)?, 0u64, std.crypto.Sha256.new())
+    while at < size {
+        let piece = std.bytes.Bytes.new()
+        at += std.sys.Fs.read_at(fd, at, std.num.min(1_048_576, size - at), mut piece)?
+        hash.update(piece.view_of())
+    }
+    let sum = hash.finish()
+    (size, std.enc.hex_str(sum))
+}
+
+fn release_app(m: Manner, move p: Project, o: ReleaseArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
+    // All that can be wrong is looked at before the app is built.
+    let to = p.config.app.updates.clone() ?? fail no_release("\"app.updates\" is missing", "it says where updates are and which key signs them: { \"key\": \"…\", \"url\": \"https://…/notes.release\" }")
+    if p.config.app.channel is .Store { fail no_release("\"app.channel\" is \"store\"", "The store gives out newer versions, and allows no other way") }
+    if o.least is .Some(_) { fail no_release("--least is for a guest", "The oldest system is \"apple.macos.min_os\" or \"windows.min_os\" in verx.jsonc") }
+    if o.number == 0 || o.number > 4_294_967_295 { fail no_release("--number has to be 1 or more, and less than 4294967296") }
+    if to.key.len() != 64 || !std.enc.is_lower_hex(to.key) { fail no_release("\"app.updates.key\" is no public key", "It is in $KEYS, 64 digits") }
+    let targets = targets_of(o.target)?
+    for t in targets { if !(t.family() is .MacOs | .Windows) { fail no_release("an app for ${t.name()} does not renew itself yet", "macos-arm64, macos-x64, windows-x64 and windows-arm64 do") } }
+    let name = text_name(to.url)?
+    let seed = seed_of(o.key_file, o.key_env)? ?? fail no_release("nothing names the key that signs", "--key-file FILE, or --key-env NAME")
+    let keys = updates.keys_of(keys_text(p)?) ?? fail Failed { text: "$KEYS cannot be read", hint: "verx key writes it" }
+    if keys.is_empty() || keys[keys.len() - 1].key != updates.first_key(seed).key { fail no_release("this is not the newest key of the app", "The newest is the last one in $KEYS; verx key makes one and writes it there") }
+    let app = updates.App { id: p.config.app.id.clone(), version: p.config.app.version.clone(), number: o.number, key: to.key.clone(), platform: targets[0].name(), system: oldest(p, targets[0]) }
+    let dist = beside(whole(p.folder)?, "dist")
+    let out = or(o.out, "$dist/updates")
+    let text_path = "$out/$name"
+    if there(text_path) { comes_after(std.sys.Fs.read_text(text_path) catch { _ => fail Failed { text: "$text_path cannot be read" } }, app)? }
+    let r = updates.Release { number: o.number, version: app.version.clone(), notes: or(o.notes, ""), files: [] }
+    // That the keys lead from the app to this one is seen without the app too.
+    let _ = checked(seed, keys, app, r)?
+    p.config.app.build = o.number.to_u32()
+    let held = Held {}
+    let made: Vec<(verx_toolchain.Target, str)> = []
+    for t in targets { for (of, path) in packed(m, p, [t], .Some(if t.family() is .Windows { "exe" } else { "app" }), true, dist, mut held)? { made.push((of, path.clone())) } }
+    try { std.sys.Fs.make_dir_all(out)? } catch { e => fail unwritten(e) }
+    let paths: Vec<str> = []
+    for (t, path) in made {
+        let file = "${p.config.app.slug}-${o.number}-${t.name()}.tar.gz"
+        m.step("${t.name()}: packing $file")
+        r.files.push(archived(p, path, "$out/$file", t, "${to.url[0..to.url.len() - name.len()]}$file")?)
+        paths.push("$out/$file")
+    }
+    let text = checked(seed, keys, app, r)?
+    try { std.sys.Fs.write_durable(text_path, std.bytes.of_str(text), .Stable)? } catch { e => fail unwritten(e) }
+    paths.push(text_path)
+    // Web servers often run as someone else, and what is copied keeps its mode.
+    for path in paths { shown_to_all(path) ?? () }
+    m.step("version ${app.version} with number ${o.number} is signed; put the files on the server in this order")
+    if m.json { report("{\n  \"ok\": true,\n  \"artifacts\": [${std.text.join([quoted(x) for x in paths], ", ")}]\n}")? } else { for x in paths { report(x)? } }
+    0u8
+}
+
+fn shown_to_all(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o644)?
+}
+
+fn oldest(p: Project, t: verx_toolchain.Target) -> str { if t.family() is .Windows { p.config.windows.min_os.clone() } else { p.config.apple.macos.min_os.clone() } }
+
+/// One folder with the app in it, for every system. What it is called there matters to nobody.
+fn archived(p: Project, path: str, to: str, t: verx_toolchain.Target, url: str) -> updates.File needs { std.sys.Fs } fails { Failed } {
+    let whole = bundles.Tree.new()
+    try { whole.collect(if t.family() is .Windows { p.config.app.slug.clone() } else { "${p.config.app.name}.app" }, path)?; whole.write_tar_gz(to)? } catch { bundles.Wrong { text } => fail Failed { text } }
+    let (size, sha256) = try { summed(to)? } catch { e => fail unwritten(e) }
+    updates.File { platform: t.name(), oldest: oldest(p, t), url: url.clone(), sha256, size }
+}

@@ -1,0 +1,122 @@
+/// The entry of an app for Android, Linux or Windows needs packages that compile only for that system: `hosts/linux`, `bindings/linux`, wherever the framework lies. They are in no
+/// workspace that a Mac could read as a whole, so such an entry is built in one of its own, below `.verx`, with what it needs and nothing else.
+namespace verx
+
+/// The word for a system in the names of folders.
+fn system_of(t: verx_toolchain.Target) -> str { match t.family() { .MacOs | .Ios => "apple", .Android => "android", .Linux => "linux", .Windows => "windows", .Wasm => "web" } }
+
+/// The `members` of a `workspace.blood`.
+fn members_of(text: str) -> Vec<str> {
+    let parts = text.split("members: [")
+    if parts.len() < 2 { return [] }
+    let out: Vec<str> = []
+    for line in parts[1].split("\n") {
+        let code = line.split("//")[0].clone()
+        let words = code.split("\"")
+        for i in 0..words.len() { if i % 2 == 1 { out.push(words[i].clone()) } }
+        if words.len() % 2 == 1 && words[words.len() - 1].contains("]") { break }
+    }
+    out
+}
+
+/// Whether a pattern of `members` is for this folder: `*` is one name.
+fn is_for(pattern: str, folder: str) -> bool {
+    let (a, b) = (pattern.split("/"), folder.split("/"))
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != "*" && a[i] != b[i] { return false } }
+    true
+}
+
+/// The folders with a package that a pattern is for.
+fn spread(home: str, pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let now: Vec<str> = [""]
+    for word in pattern.split("/") {
+        let next: Vec<str> = []
+        for at in now {
+            if word != "*" { next.push(if at.is_empty() { word.clone() } else { "$at/$word" }); continue }
+            for e in std.sys.Fs.list("$home/$at") ?? [] { if e.kind is .Dir { next.push(if at.is_empty() { e.name.clone() } else { "$at/${e.name}" }) } }
+        }
+        now = next
+    }
+    let out: Vec<str> = [f.clone() for f in now if there("$home/$f/package.blood")]
+    out.sort()
+    out
+}
+
+/// What a package needs, by name, without what only its tests need.
+fn needs_of(text: str) -> Vec<str> {
+    let parts = untested(text).split("Dep { name: \"")
+    [parts[i].split("\"")[0].clone() for i in 1..parts.len()]
+}
+
+/// The names in a package file that it takes from Blood.
+fn from_blood(text: str) -> Vec<str> {
+    let parts = untested(text).split("Dep { name: \"")
+    [parts[i].split("\"")[0].clone() for i in 1..parts.len() if parts[i].split("}")[0].contains("source: .Blood")]
+}
+
+/// These packages and all that they lead to, each with its folder as seen from the workspace, and the names that have to come from elsewhere.
+/// `shelves` has the names in a folder; the first that has a name counts, so a system may have its own instead of one for all.
+fn led_to(home: str, first: Vec<str>, shelves: Vec<Map<str, str>>) -> (Vec<verx_guest.Package>, Vec<str>) needs { std.sys.Fs } fails { Failed } {
+    let ours: Vec<verx_guest.Package> = []
+    let others: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    let waiting = first.clone()
+    while !waiting.is_empty() {
+        let shown = waiting.pop() ?? break
+        if seen.contains(shown) { continue }
+        seen.insert(shown.clone(), true)
+        let file = "$home/$shown/package.blood"
+        let text = std.sys.Fs.read_text(file) catch { _ => fail Failed { text: "there is no $file" } }
+        let elsewhere = from_blood(text)
+        for name in needs_of(text) {
+            if elsewhere.contains(name) { if !others.contains(name) { others.push(name.clone()) }; continue }
+            let found: Option<str> = .None
+            for s in shelves { if found is .None && s.lookup(name) is .Some(at) { found = .Some(at.clone()) } }
+            match found {
+                .Some(at) => waiting.push(at.clone())
+                .None => fail Failed { text: "$file needs $name, and no package has that name", hint: "the workspace is $home" }
+            }
+        }
+        ours.push(verx_guest.Package { name: package_in("$home/$shown"), deps: needs_of(text), folder: "$home/$shown", shown })
+    }
+    (ours, others)
+}
+
+/// The workspace that this entry is built in: its own, if it is a member of that, and else a copy for it alone, made here.
+fn home_of(p: Project, t: verx_toolchain.Target, start: str) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
+    let (home, shown) = workspace_of(start)?
+    if t.family() is .MacOs | .Ios { return (home, shown) }
+    let text = std.sys.Fs.read_text("$home/workspace.blood") catch { _ => fail Failed { text: "$home/workspace.blood cannot be read" } }
+    let members = members_of(text)
+    if members.any({ m => is_for(m, shown) }) { return (home, shown) }
+    let system = system_of(t)
+    let shelves: Vec<Map<str, str>> = []
+    let own: Vec<str> = []
+    let frameworks = frameworks_in(members)
+    for f in frameworks { own.push("${f}hosts/$system/*"); own.push("${f}bindings/$system/*") }
+    let groups: Vec<Vec<str>> = [own, members]
+    for patterns in groups {
+        let shelf: Map<str, str> = Map.new()
+        for m in patterns { for at in spread(home, m) { let name = package_in("$home/$at"); if !shelf.contains(name) { shelf.insert(name, at.clone()) } } }
+        shelves.push(shelf)
+    }
+    let first: Vec<str> = [shown.clone()]
+    // What Java calls is there also when the program does not name it.
+    if system == "android" { for f in frameworks { for name in ["android", "jni"] { let at = "${f}bindings/android/$name"; if there("$home/$at/package.blood") { first.push(at) } } } }
+    let (ours, asked) = led_to(home, first, shelves)?
+    let folder = "${whole(p.folder)?}/.verx/$system"
+    let blood = verx_toolchain.find_blood() catch { e => fail trouble(e) }
+    let others: Vec<verx_guest.Package> = []
+    if !asked.is_empty() {
+        let known = verx_guest.Known.load(home, blood, asked, false) catch { e => fail Failed { text: e.what, hint: e.fix } }
+        for (name, said) in known.strange { fail Failed { text: "Blood does not know the package $name", hint: said.clone() } }
+        others = known.packages.clone()
+    }
+    let all = ours.clone()
+    for o in others { all.push(o.clone()) }
+    let list: Vec<(str, str)> = [(k.folder.clone(), k.shown.clone()) for k in ours]
+    lay_near(home, folder, whole(p.folder)?, list, .None)?
+    write_near(home, folder, ours, others, verx_guest.Known { packages: all })?
+    (folder, shown)
+}

@@ -1,0 +1,22 @@
+namespace verx_config
+
+const CAP: str = "{ \"apple\": { \"usage\": { \"NSA\": \"location\" }, \"privacy\": { \"NSPrivacyAccessedAPICategoryDiskSpace\": [\"E174.1\"] } }, \"macos\": { \"entitlements\": [\"e.mac\"] }, \"ios\": { \"background\": [\"audio\"] }, \"when\": { \"camera\": { \"apple\": { \"usage\": { \"NSC\": \"camera\" } }, \"macos\": { \"entitlements\": [\"e.cam\"] } } } }"
+
+fn refused(text: str) -> str { try { let _ = read_native(text)?; "" } catch { w => w.text.clone() } }
+
+test "a package brings to each system what it says for it, and the rest only to who uses it" {
+    let n = read_native(CAP)?
+    let mac = n.on("macos", [])
+    assert mac.usage == [Usage { key: "NSA", word: "location" }] && mac.entitlements == ["e.mac"] && mac.background.is_empty() && mac.privacy.len() == 1
+    let phone = n.on("ios", ["camera"])
+    assert phone.usage.len() == 2 && phone.entitlements.is_empty() && phone.background == ["audio"]
+    assert n.on("macos", ["camera"]).entitlements == ["e.mac", "e.cam"]
+}
+
+test "what is written wrongly in it does not pass" {
+    assert refused("{ \"aple\": {} }").contains("\"apple\"?")
+    assert refused("{ \"apple\": { \"usage\": { \"NSC\": \"camrea\" } } }").contains("\"camera\"?")
+    assert refused("{ \"when\": { \"camrea\": {} } }").contains("\"camera\"?")
+    assert refused("{ \"apple\": { \"privacy\": { \"NSPrivacyAccessedAPICategoryDiskSpace\": [\"CA92.1\"] } } }").contains("85F4.1")
+    assert refused("{ \"apple\": { \"privacy\": { \"DiskSpace\": [\"E174.1\"] } } }").contains("DiskSpace")
+}

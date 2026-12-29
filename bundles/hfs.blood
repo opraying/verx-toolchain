@@ -1,0 +1,269 @@
+/// A disk with the file system of older Macs, HFS+, which every macOS reads. It is made in one go, so nothing on it is in
+/// pieces and nothing is free. Apple describes it in Technical Note 1150.
+namespace bundles
+
+const BLOCK: u64 = 4096
+const NODE: u64 = 8192
+/// 1980, as in our zips, in seconds since 1904.
+const THEN: u64 = 2398377600
+/// The number of the folder at the top, and the first that is free for files.
+const TOP: u32 = 2
+const FIRST: u32 = 16
+
+fn blocks(size: u64) -> u64 { (size + BLOCK - 1) / BLOCK }
+
+/// One file, link or folder. `from` is where it is in the tree; the link to the programs of the Mac is not in it.
+struct Thing { id: u32, parent: u32, name: str, mode: u32, size: u64, start: u64, inside: u32, from: Option<u64>, to: str }
+
+struct Volume { name: str, things: Vec<Thing>, folders: u64 }
+
+fn plain_ascii(name: str, path: str) fails { Wrong } {
+    // The file system takes letters like é apart. The app is signed with their names as they were, and would be damaged.
+    if !name.is_ascii() { fail wrong("\"$path\" cannot be in a disk image: only names with plain letters (ASCII) stay as they are there. Rename it, or give out a zip") }
+}
+
+/// The disk with what is in the tree, and with a link to the folder of programs to drop the app on.
+fn Tree.volume(t: Tree, name: str) -> Volume needs { std.sys.Fs } fails { Wrong } {
+    one_name("the name of the disk", name)?
+    plain_ascii(name, name)?
+    let v = Volume { name: name.clone(), things: [], folders: 0 }
+    // Which thing a folder is.
+    let at: Map<str, u64> = Map.new()
+    v.things.push(Thing { id: TOP, parent: 1, name: name.clone(), mode: 0o040000 | PROGRAM, size: 0, start: 0, inside: 0, from: .None, to: "" })
+    at.insert("", 0)
+    for path in t.folders() { let n = v.add(mut at, path, 0o040000 | PROGRAM, 0, .None, "")?; at.insert(path.clone(), n); v.folders += 1 }
+    for i in 0..t.all.len() {
+        let item = t.all[i]
+        match item.source {
+            .Folder => {}
+            .Link { to } => { plain_ascii(to, item.path)?; let _ = v.add(mut at, item.path, 0o120000 | PROGRAM, to.len(), .None, to)? }
+            .Bytes { .. } | .File { .. } => { let _ = v.add(mut at, item.path, 0o100000 | item.mode, item.size()?, .Some(i), "")? }
+        }
+    }
+    if t.taken.contains_str("applications") { fail wrong("\"Applications\" cannot be in a disk image: the link to the programs of the Mac has that name there") }
+    let _ = v.add(mut at, "Applications", 0o120000 | PROGRAM, 13, .None, "/Applications")?
+    v
+}
+
+fn Volume.add(mut v: Volume, mut at: Map<str, u64>, path: str, mode: u32, size: u64, from: Option<u64>, to: str) -> u64 fails { Wrong } {
+    plain_ascii(path, path)?
+    let cut = path.rfind("/") ?? 0
+    let up = at.lookup_str(path[0..cut]) ?? 0
+    let n = v.things.len()
+    let name = path[(if cut == 0 { 0 } else { cut + 1 })..path.len()].clone()
+    v.things[up].inside += 1
+    v.things.push(Thing { id: FIRST + (n - 1).to_u32(), parent: v.things[up].id, name, mode, size, start: 0, inside: 0, from, to: to.clone() })
+    n
+}
+
+fn Thing.is_folder(x: Thing) -> bool { x.mode & 0o170000 == 0o040000 }
+
+/// Where the content of a file is: one piece, or none.
+fn fork(mut out: Vec<u8>, size: u64, start: u64) {
+    be(mut out, size, 8)
+    be(mut out, 0, 4)
+    be(mut out, blocks(size), 4)
+    be(mut out, if size == 0 { 0 } else { start }, 4)
+    be(mut out, blocks(size), 4)
+    zeros(mut out, 56)
+}
+
+fn zeros(mut out: Vec<u8>, n: u64) { for _ in 0..n { out.push(0) } }
+
+/// A record of the catalog, by the folder it is in and its name in small letters.
+struct Row { parent: u32, name: str, record: Vec<u8> }
+
+fn key(parent: u32, name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    be(mut out, 6 + 2 * name.len(), 2)
+    be(mut out, parent.to_u64(), 4)
+    be(mut out, name.len(), 2)
+    for b in std.bytes.of_str(name) { be(mut out, b.to_u64(), 2) }
+    out
+}
+
+fn Thing.rows(x: Thing, mut rows: Vec<Row>) {
+    let folder = x.is_folder()
+    let own = key(x.parent, x.name)
+    be(mut own, if folder { 1 } else { 2 }, 2)
+    // A file says that it can be found by its number too; folders always can.
+    be(mut own, if folder { 0 } else { 2 }, 2)
+    be(mut own, x.inside.to_u64(), 4)
+    be(mut own, x.id.to_u64(), 4)
+    for _ in 0..4 { be(mut own, THEN, 4) }
+    be(mut own, 0, 4)
+    // Of nobody: a Mac then takes whoever looks for the owner.
+    be(mut own, 99, 4)
+    be(mut own, 99, 4)
+    be(mut own, 0, 2)
+    be(mut own, x.mode.to_u64(), 2)
+    be(mut own, 1, 4)
+    if x.mode & 0o170000 == 0o120000 { own.push_bytes("slnkrhap") } else { zeros(mut own, 8) }
+    zeros(mut own, 32)
+    if !folder {
+        fork(mut own, x.size, x.start)
+        fork(mut own, 0, 0)
+    }
+    rows.push(Row { parent: x.parent, name: x.name.lower(), record: own })
+    // And by its number, where it is.
+    let back = key(x.id, "")
+    be(mut back, if folder { 3 } else { 4 }, 2)
+    be(mut back, 0, 2)
+    let named = key(x.parent, x.name)
+    back.push_bytes(named.view_of()[2..named.len()])
+    rows.push(Row { parent: x.id, name: "", record: back })
+}
+
+/// How long the key at the start of a record is.
+fn key_len(record: [u8]) -> u64 { 2 + record[0].to_u64() * 256 + record[1].to_u64() }
+
+/// A node of a tree: its records, and at the end where each begins, the first one last.
+fn node(kind: u8, height: u64, next: u64, before: u64, records: [Vec<u8>], size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    be(mut out, next, 4)
+    be(mut out, before, 4)
+    out.push(kind)
+    be(mut out, height, 1)
+    be(mut out, records.len, 2)
+    be(mut out, 0, 2)
+    let starts: Vec<u64> = []
+    for r in records { starts.push(out.len()); out.push_bytes(r) }
+    starts.push(out.len())
+    zeros(mut out, size - out.len() - 2 * starts.len())
+    starts.reverse()
+    for s in starts { be(mut out, s, 2) }
+    out
+}
+
+/// How records are shared out: the first record of each node, and the end.
+fn shared(records: [Vec<u8>]) -> Vec<u64> {
+    let cuts: Vec<u64> = [0]
+    let used = 16u64
+    for i in 0..records.len {
+        let takes = records[i].len() + 2
+        if used + takes > NODE { cuts.push(i); used = 16 }
+        used += takes
+    }
+    cuts.push(records.len)
+    cuts
+}
+
+/// The first node says what the rest is.
+fn first_node(depth: u64, root: u64, records: u64, leaves: u64, nodes: u64, size: u64, longest: u64, attributes: u64) -> Vec<u8> {
+    let head: Vec<u8> = []
+    be(mut head, depth, 2)
+    be(mut head, root, 4)
+    be(mut head, records, 4)
+    be(mut head, if leaves == 0 { 0 } else { 1 }, 4)
+    be(mut head, leaves, 4)
+    be(mut head, size, 2)
+    be(mut head, longest, 2)
+    be(mut head, nodes, 4)
+    be(mut head, 0, 4)
+    be(mut head, 0, 2)
+    be(mut head, size, 4)
+    be(mut head, 0, 1)
+    // Large and small letters are one.
+    be(mut head, if depth == 0 { 0 } else { 0xCF }, 1)
+    be(mut head, attributes, 4)
+    zeros(mut head, 64)
+    let user: Vec<u8> = []
+    zeros(mut user, 128)
+    node(1, 0, 0, 0, [head, user, bits(nodes, size - 256)], size)
+}
+
+/// So many bits that are set, the highest of each byte first.
+fn bits(n: u64, bytes: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..bytes { out.push(if (i + 1) * 8 <= n { 255 } else if i * 8 >= n { 0 } else { ((0xFF00u32 >> (n - i * 8).to_u32()) & 255).to_u8() }) }
+    out
+}
+
+/// The catalog: every file and folder, sorted, with nodes above that say where to look.
+fn Volume.catalog(v: Volume) -> Vec<u8> fails { Wrong } {
+    let rows: Vec<Row> = []
+    for x in v.things { x.rows(mut rows) }
+    rows.sort_by(|a, b| if a.parent == b.parent { a.name.cmp(b.name) } else { a.parent.cmp(b.parent) })
+    let records: Vec<Vec<u8>> = [r.record.clone() for r in rows]
+    let count = records.len()
+    let nodes: Vec<Vec<u8>> = []
+    let (depth, leaves) = (0u64, 0u64)
+    loop {
+        depth += 1
+        let cuts = shared(records)
+        let made = cuts.len() - 1
+        let first = nodes.len() + 1
+        let above: Vec<Vec<u8>> = []
+        for i in 0..made {
+            let part = records.view_of()[cuts[i]..cuts[i + 1]]
+            nodes.push(node(if depth == 1 { 255 } else { 0 }, depth, if i + 1 == made { 0 } else { first + i + 1 }, if i == 0 { 0 } else { first + i - 1 }, part, NODE))
+            let up: Vec<u8> = []
+            up.push_bytes(part[0].view_of()[0..key_len(part[0])])
+            be(mut up, first + i, 4)
+            above.push(up)
+        }
+        if depth == 1 { leaves = made }
+        if made == 1 { break }
+        records = move above
+    }
+    if nodes.len() + 1 > (NODE - 256) * 8 { fail wrong("there are too many files for a disk image: give out a zip") }
+    let out = first_node(depth, nodes.len(), count, leaves, nodes.len() + 1, NODE, 516, 6)
+    for n in nodes { out.push_bytes(n) }
+    out
+}
+
+/// Gives every file its place. All that comes before the files, and how many blocks the disk has.
+fn Volume.placed(mut v: Volume) -> (Vec<u8>, u64) fails { Wrong } {
+    // It is as long now as when the places are known.
+    let catalog = v.catalog()?.len()
+    let content = 0u64
+    for x in v.things { content += blocks(x.size) }
+    // The first block, the tree for files in many pieces, and the last block. The map of what is used has a bit for itself too.
+    let rest = 3 + blocks(catalog) + content
+    let map = 1u64
+    while map * BLOCK * 8 < rest + map { map += 1 }
+    let total = rest + map
+    if total > MOST { fail wrong("the disk image would be too large") }
+    let at = 2 + map + blocks(catalog)
+    for x in mut v.things { if x.size > 0 { x.start = at; at += blocks(x.size) } }
+    let out: Vec<u8> = []
+    zeros(mut out, 1024)
+    out.push_bytes(v.header(map, catalog, total))
+    zeros(mut out, BLOCK - out.len())
+    out.push_bytes(bits(total, map * BLOCK))
+    out.push_bytes(first_node(0, 0, 0, 0, 1, BLOCK, 10, 2))
+    out.push_bytes(v.catalog()?)
+    (out, total)
+}
+
+/// The 512 bytes that say where everything is. They are on the disk twice.
+fn Volume.header(v: Volume, map: u64, catalog: u64, total: u64) -> Vec<u8> {
+    let out = std.bytes.of_str("H+")
+    be(mut out, 4, 2)
+    // It was put away in order.
+    be(mut out, 256, 4)
+    out.push_bytes("10.0")
+    be(mut out, 0, 4)
+    be(mut out, THEN, 4)
+    be(mut out, THEN, 4)
+    be(mut out, 0, 4)
+    be(mut out, THEN, 4)
+    be(mut out, v.things.len() - 1 - v.folders, 4)
+    be(mut out, v.folders, 4)
+    be(mut out, BLOCK, 4)
+    be(mut out, total, 4)
+    be(mut out, 0, 4)
+    be(mut out, 0, 4)
+    be(mut out, BLOCK, 4)
+    be(mut out, BLOCK, 4)
+    be(mut out, FIRST.to_u64() + v.things.len() - 1, 4)
+    be(mut out, 1, 4)
+    be(mut out, 1, 8)
+    zeros(mut out, 32)
+    fork(mut out, map * BLOCK, 1)
+    fork(mut out, BLOCK, 1 + map)
+    fork(mut out, catalog, 2 + map)
+    fork(mut out, 0, 0)
+    fork(mut out, 0, 0)
+    out
+}

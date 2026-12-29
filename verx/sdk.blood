@@ -1,0 +1,68 @@
+/// What building for other systems needs: which of it is there, and fetching what is not.
+namespace verx
+
+@derive(cli.Command)
+struct SdkArgs {
+    common: Common
+    @cli.Command(positional: true, value_name: "WORD", help: "list, or install and one of windows, winappsdk, android, darwin")
+    words: Vec<str>
+    @cli.Command(short: "t", value_name: "TARGET", help: "With list: only what this system needs")
+    target: Option<str>
+    @cli.Command(value_name: "ARCH", help: "For windows and winappsdk: x64, arm64 or both with a comma between them (default: x64)")
+    arch: Option<str>
+    @cli.Command(help: "You have read the license of what is installed, and accept it")
+    accept_license: bool
+    @cli.Command(value_name: "FILE", help: "For winappsdk: the package Microsoft.WindowsAppSDK.Runtime, if it is here already")
+    package: Option<str>
+    @cli.Command(value_name: "OWNER/NAME", help: "For darwin: the private repository of GitHub with Apple's SDKs")
+    repository: Option<str>
+    @cli.Command(value_name: "TAG", help: "For darwin: the release in it")
+    tag: Option<str>
+}
+
+fn archs_of(asked: Option<str>) -> Vec<verx_toolchain.Arch> fails { Failed } {
+    let out: Vec<verx_toolchain.Arch> = []
+    for w in or(asked, "x64").split(",") {
+        let a: verx_toolchain.Arch = match w { "x64" | "x86_64" => .X64, "arm64" | "aarch64" => .Arm64, _ => fail Failed { text: "\"$w\" is no processor that verx makes apps for Windows for", hint: "x64 or arm64", usage: true } }
+        if !out.contains(a) { out.push(a) }
+    }
+    out
+}
+
+fn sdk(m: Manner, o: SdkArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, Web } fails { Failed } {
+    if o.words.len() == 1 && o.words[0] == "list" {
+        let target: Option<verx_toolchain.Target> = if o.target is .Some(_) { .Some(targets_of(o.target)?[0]) } else { .None }
+        let l = verx_toolchain.sdk_list(target)
+        report(if m.json { std.json.encode(l) } else { l.text() })?
+        return 0u8
+    }
+    if o.words.len() != 2 || o.words[0] != "install" { fail Failed { text: "verx sdk takes list, or install and a name", hint: "verx sdk install windows, winappsdk, android or darwin", usage: true } }
+    if o.package is .Some(p) && there(p) {
+        // Whoever wants it known for good writes it into `verx_toolchain`.
+        let sum = verx_toolchain.sha256_of(p) catch { e => fail unwritten(e) }
+        m.step("the SHA-256 of $p is $sum")
+    }
+    let got = provide { http.DnsLookup } { provide { http.Client.Reactor(http.ClientReactorConfig {}) } { provide { http.Client.Redirects(http.RedirectConfig {}) } { installed(o)? } } }
+    if got.already { m.step("it was there already") }
+    report(if m.json { "{\n  \"ok\": true,\n  \"path\": ${quoted(got.path)},\n  \"version\": ${quoted(got.version)},\n  \"already\": ${got.already}\n}" } else { got.path.clone() })?
+    0u8
+}
+
+fn installed(o: SdkArgs) -> verx_toolchain.Installed needs { http.Client, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
+    try {
+        match o.words[1] {
+            "windows" => verx_toolchain.install_windows(archs_of(o.arch)?, o.accept_license)?
+            "winappsdk" => verx_toolchain.install_winappsdk(archs_of(o.arch)?, o.accept_license, o.package)?
+            "android" => verx_toolchain.install_android(o.accept_license)?
+            "darwin" => {
+                let (repository, tag) = (or(o.repository, ""), or(o.tag, ""))
+                if repository.is_empty() || tag.is_empty() { fail Failed { text: "Apple's SDKs come from a release of a private repository of yours", hint: "name it with --repository OWNER/NAME --tag TAG", usage: true } }
+                verx_toolchain.install_darwin(verx_toolchain.DarwinSource { repository, tag })?
+            }
+            _ => fail Failed { text: "verx cannot install \"${o.words[1]}\"", hint: "windows, winappsdk, android or darwin", usage: true }
+        }
+    } catch {
+        verx_toolchain.Trouble { what, fix } => fail Failed { text: what, hint: fix }
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+}

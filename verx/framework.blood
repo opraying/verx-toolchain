@@ -1,0 +1,78 @@
+/// Where the framework lies in the workspace of an app, and whether this verx goes with it. In its own repository it is the root; an app of somebody
+/// else's has it in a folder, such as `framework`, and names its packages from there: "framework/ui/*", "framework/bindings/apple/*".
+namespace verx
+
+/// The same as in `@cli.Command` of `Verx`, which takes no constant.
+pub const VERSION: str = "0.13.0"
+
+/// Says which verx a framework needs.
+const ABOUT: str = "framework.json"
+
+/// The folders that have `hosts` and `bindings` in them, as the members of the workspace have it: "" for the root, or "framework/". The root is always one.
+fn frameworks_in(members: [str]) -> Vec<str> {
+    let out: Vec<str> = [""]
+    for m in members {
+        let words = m.split("/")
+        for i in 0..words.len() {
+            if words[i] != "bindings" && words[i] != "hosts" { continue }
+            let before: Vec<str> = [words[k].clone() for k in 0..i]
+            let at = if before.is_empty() { "" } else { "${std.text.join(before, "/")}/" }
+            if !at.contains("*") && !out.contains(at) { out.push(at) }
+            break
+        }
+    }
+    out
+}
+
+/// The same, of the workspace in a folder.
+fn frameworks_of(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$home/workspace.blood") catch { _ => return [""] }
+    frameworks_in(members_of(text))
+}
+
+/// The packages in a place of the framework, such as `bindings/android/*`.
+fn spread_in_frameworks(home: str, pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for f in frameworks_of(home) { for at in spread(home, "$f$pattern") { if !out.contains(at) { out.push(at.clone()) } } }
+    out
+}
+
+/// Whether a package is a binding to a system, by its folder.
+fn is_binding(shown: str) -> bool { shown.starts_with("bindings/") || shown.contains("/bindings/") }
+
+/// The three numbers of a version. What comes behind a - does not count.
+fn numbers_of(version: str) -> Option<(u64, u64, u64)> {
+    let w = version.split("-")[0].split(".")
+    if w.len() != 3 { return .None }
+    .Some((std.num.parse_u64(w[0]) ?? return .None, std.num.parse_u64(w[1]) ?? return .None, std.num.parse_u64(w[2]) ?? return .None))
+}
+
+/// Why a verx of this version does not go with a framework that says this of itself, or nothing.
+fn too_new(about: str, version: str) -> Option<Failed> {
+    let v = std.json.Value.parse(about) catch { _ => return .Some(Failed { text: "$ABOUT of the framework is no JSON", hint: "is all of the framework there?" }) }
+    let least = text_at(v, "least_verx")
+    let wanted = numbers_of(least) ?? return .Some(Failed { text: "$ABOUT of the framework does not say which verx it needs", hint: "is all of the framework there?" })
+    let ours = numbers_of(version) ?? return .None
+    if ours >= wanted { return .None }
+    .Some(Failed { text: "the framework of this app, ${text_at(v, "version")}, needs verx $least or newer, and this is $version", hint: "install a newer verx, or take an older framework" })
+}
+
+/// What of Apple's an app for iPhone is linked with: the frameworks that there are bindings for, and those that these need.
+fn phone_frameworks(home: str) -> Vec<str> needs { std.sys.Fs } fails { Failed } {
+    for f in frameworks_of(home) {
+        let v = std.json.Value.parse(std.sys.Fs.read_text("$home/$f$ABOUT") catch { _ => continue }) catch { _ => continue }
+        let names = texts_at(v, "ios_frameworks")
+        if !names.is_empty() { return names }
+    }
+    fail Failed { text: "no $ABOUT in $home or its framework says what an app for iPhone is linked with", hint: "is all of the framework there?" }
+}
+
+/// Refuses to build with a framework that needs a newer verx. One that says nothing is taken as it is.
+fn suits(home: str) needs { std.sys.Fs } fails { Failed } {
+    for f in frameworks_of(home) {
+        let path = "$home/$f$ABOUT"
+        if !there(path) { continue }
+        let about = std.sys.Fs.read_text(path) catch { _ => fail Failed { text: "$path cannot be read" } }
+        if too_new(about, VERSION) is .Some(why) { fail why }
+    }
+}

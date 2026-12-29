@@ -1,0 +1,284 @@
+/// Words that are changed without compiling. In the copy that `verx dev` compiles, the functions of a guest look their texts and classes up in a table, one for each file. The table is one long
+/// constant, so it lies in the guest as it is written here. When a file is saved and only such words are others, its code comes out the same, letter for letter, and the table in the guest is replaced.
+///
+/// What is no value in a function stays as it is, and a change of it is compiled: constants, what a `match` or `is` compares with, annotations, what a field is without a value.
+namespace verx
+
+const WORDS_BEGIN: str = "\n// verx-words "
+/// The place and the length of a word, six digits each.
+const ENTRY: u64 = 12
+const MOST_ROOM: u64 = 900_000
+
+/// A file for the copy.
+struct Worded { code: str, words: Vec<str> }
+
+/// `good`: what stands here directly is a value, and no pattern. `body`: inside of a function.
+struct Bracket { good: bool, body: bool }
+struct Reading { d: Vec<u8>, at: u64 = 0, out: Vec<u8> = [], words: Vec<str> = [], tokens: Vec<str> = [], open: Vec<Bracket> = [], in_fn: bool = false, id: u64, lost: bool = false }
+
+fn is_letter(b: u8) -> bool { b >= 97u8 && b <= 122u8 || b >= 65u8 && b <= 90u8 || b == 95u8 || b >= 128u8 }
+fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+fn is_big(word: str) -> bool { !word.is_empty() && word.byte(0) >= 65u8 && word.byte(0) <= 90u8 }
+fn is_name(word: str) -> bool { !word.is_empty() && is_letter(word.byte(0)) }
+
+fn Reading.peek(r: Reading, by: u64) -> u8 { if r.at + by < r.d.len() { r.d[r.at + by] } else { 0u8 } }
+fn Reading.take(mut r: Reading) { if r.at < r.d.len() { r.out.push(r.d[r.at]); r.at += 1 } else { r.lost = true } }
+/// The token so many before the end.
+fn Reading.before(r: Reading, back: u64) -> str { let n = r.tokens.len(); if back < n { r.tokens[n - 1 - back].clone() } else { "" } }
+fn Reading.body(r: Reading) -> bool { r.open.len() > 0 && r.open[r.open.len() - 1].body }
+fn Reading.good(r: Reading) -> bool { r.open.len() > 0 && r.open[r.open.len() - 1].good }
+
+/// Whether a value stands after the token `back` before the end.
+fn Reading.value_after(r: Reading, back: u64) -> bool {
+    let t = r.before(back)
+    if ["=", "=>", "==", "!=", "+=", "??", "&&", "||", "return", "in"].any({ x => x == t }) { return true }
+    if ["(", "[", ",", ":", "$${"].any({ x => x == t }) { return r.good() }
+    false
+}
+/// Where the name that ends with the last token begins: how many tokens before the end stands what is before it.
+fn Reading.name_start(r: Reading) -> u64 {
+    let back: u64 = 0
+    while is_name(r.before(back)) || r.before(back) == "." {
+        if is_name(r.before(back)) && is_name(r.before(back + 1)) { return back + 1 }
+        back += 1
+    }
+    back
+}
+
+/// Before the bracket is among the tokens.
+fn Reading.bracket(r: Reading, b: u8) -> Bracket {
+    let last = r.before(0)
+    let body = r.body()
+    if b == 123u8 {
+        if !body { return Bracket { good: false, body: r.in_fn && !["needs", "fails", "from"].any({ x => x == last }) } }
+        // A struct with its fields; all others are blocks.
+        return Bracket { good: is_big(last) && r.value_after(r.name_start()), body }
+    }
+    if !body { return Bracket { good: false, body } }
+    if ["if", "match", "in", "return", "while", "for", "is", "else", "let"].any({ x => x == last }) { return Bracket { good: r.value_after(0), body } }
+    if is_name(last) { return Bracket { good: !is_big(last) || r.value_after(r.name_start()), body } }
+    Bracket { good: r.value_after(0), body }
+}
+
+/// Until the bracket is closed that was open when it began; at the top until the end.
+fn Reading.code(mut r: Reading) {
+    let depth = r.open.len()
+    while r.at < r.d.len() && !r.lost {
+        let b = r.peek(0)
+        if b == 47u8 && r.peek(1) == 47u8 { while r.at < r.d.len() && r.peek(0) != 10u8 { r.take() }; continue }
+        if b == 47u8 && r.peek(1) == 42u8 { r.lost = true; return }
+        if b == 32u8 || b == 10u8 || b == 9u8 || b == 13u8 { r.take(); continue }
+        if is_letter(b) {
+            let from = r.at
+            while is_letter(r.peek(0)) || is_digit(r.peek(0)) { r.take() }
+            let word = std.text.from_utf8_lossy(r.d[from..r.at])
+            // c"…", b"…" and the like.
+            if r.peek(0) == 34u8 { r.string(false); r.tokens.push("\""); continue }
+            if !r.body() {
+                if word == "fn" { r.in_fn = true }
+                if ["struct", "enum", "const", "service", "bundle", "impl", "layer", "extern", "type", "test", "trait"].any({ x => x == word }) { r.in_fn = false }
+            }
+            r.tokens.push(word)
+            continue
+        }
+        if is_digit(b) { while is_letter(r.peek(0)) || is_digit(r.peek(0)) { r.take() }; r.tokens.push("0"); continue }
+        if b == 39u8 {
+            r.take()
+            while r.at < r.d.len() && r.peek(0) != 39u8 { if r.peek(0) == 92u8 { r.take() }; r.take() }
+            r.take()
+            r.tokens.push("0")
+            continue
+        }
+        if b == 34u8 {
+            if r.peek(1) == 34u8 && r.peek(2) == 34u8 { r.lost = true; return }
+            let good = r.body() && (r.value_after(0) || r.before(0) == "{" && r.is_alone())
+            r.string(good)
+            r.tokens.push("\"")
+            continue
+        }
+        if b == 40u8 || b == 91u8 || b == 123u8 {
+            let k = r.bracket(b)
+            r.open.push(k)
+            r.take()
+            r.tokens.push(if b == 40u8 { "(" } else if b == 91u8 { "[" } else { "{" })
+            continue
+        }
+        if b == 41u8 || b == 93u8 || b == 125u8 {
+            if r.open.is_empty() { r.lost = true; return }
+            if r.open.len() == depth && depth > 0 { return }
+            let was = r.body()
+            let _ = try r.open.pop()
+            if was && !r.body() { r.in_fn = false }
+            r.take()
+            r.tokens.push(")")
+            continue
+        }
+        let two = r.at
+        r.take()
+        let c = r.peek(0)
+        // => == != += ?? && ||
+        if c == 62u8 && b == 61u8 || c == 61u8 && (b == 61u8 || b == 33u8 || b == 43u8 || b == 60u8 || b == 62u8) || c == b && (b == 63u8 || b == 38u8 || b == 124u8) { r.take() }
+        r.tokens.push(std.text.from_utf8_lossy(r.d[two..r.at]))
+    }
+}
+
+/// Whether the string that begins here is all there is in its block: `{ "x" }`.
+fn Reading.is_alone(r: Reading) -> bool {
+    let i = r.at + 1
+    let deep: u64 = 0
+    while i < r.d.len() {
+        let b = r.d[i]
+        if b == 10u8 { return false }
+        if b == 92u8 { i += 2; continue }
+        if b == 123u8 { deep += 1 }
+        if b == 125u8 && deep > 0 { deep -= 1 }
+        if b == 34u8 && deep == 0 { i += 1; break }
+        i += 1
+    }
+    while i < r.d.len() && (r.d[i] == 32u8 || r.d[i] == 10u8) { i += 1 }
+    i < r.d.len() && r.d[i] == 125u8
+}
+
+/// From its first quote to behind its last. What stands between two values in it is a word of its own.
+fn Reading.string(mut r: Reading, good: bool) {
+    r.take()
+    let first = true
+    loop {
+        let from = r.at
+        let said: Vec<u8> = []
+        let plain = good
+        let code = false
+        loop {
+            if r.at >= r.d.len() { r.lost = true; return }
+            let b = r.peek(0)
+            if b == 34u8 { break }
+            if b == 10u8 { plain = false }
+            if b == 92u8 {
+                let c = r.peek(1)
+                if c == 110u8 { said.push(10u8) } else if c == 116u8 { said.push(9u8) } else if c == 34u8 || c == 92u8 { said.push(c) } else { plain = false }
+                r.at += 2
+                continue
+            }
+            if b == 36u8 {
+                let c = r.peek(1)
+                if c == 36u8 { said.push(36u8); r.at += 2; continue }
+                if c == 123u8 || is_letter(c) { code = true; break }
+                plain = false
+            }
+            said.push(b)
+            r.at += 1
+        }
+        if r.at > r.d.len() { r.lost = true; return }
+        let had = r.words.len()
+        let call: Vec<u8> = []
+        // An empty one is a word too, if it is the whole string: a class may come there.
+        if plain && (r.at > from || first && !code) {
+            call = std.bytes.of_str("verx_word_${r.id}(${r.words.len()})")
+            r.words.push(std.text.from_utf8_lossy(said.view_of()))
+        } else { r.out.push_bytes(r.d[from..r.at]) }
+        // All there is: the call alone, for a string that is put together costs the compiler more.
+        if first && !code && r.words.len() > had { let _ = try r.out.pop(); r.out.push_bytes(call.view_of()); r.at += 1; return }
+        if r.words.len() > had { r.out.push_bytes(std.bytes.of_str("$${").view_of()); r.out.push_bytes(call.view_of()); r.out.push(125u8) }
+        first = false
+        if !code { r.take(); return }
+        r.take()
+        if r.peek(0) == 123u8 {
+            r.take()
+            r.tokens.push("$${")
+            r.open.push(Bracket { good, body: r.body() })
+            r.code()
+            let _ = try r.open.pop()
+            if r.peek(0) != 125u8 { r.lost = true; return }
+            r.take()
+        } else { while is_letter(r.peek(0)) || is_digit(r.peek(0)) { r.take() } }
+    }
+}
+
+/// Nothing if there are no words in it, or it has something that is not understood here.
+fn worded(text: str, id: u64) -> Option<Worded> {
+    if text.contains("verx_word") || text.contains("verx-words") { return .None }
+    let r = Reading { d: std.bytes.of_str(text), id }
+    r.code()
+    if r.lost || !r.open.is_empty() || r.words.is_empty() { return .None }
+    .Some(Worded { code: std.text.from_utf8_lossy(r.out.view_of()), words: r.words.clone() })
+}
+
+fn six(n: u64) -> str { let s = "$n"; "${"000000"[0..6 - s.len()]}$s" }
+
+/// The table as it lies in the guest, of `room` bytes; nothing if they do not fit.
+fn table_of(id: u64, words: [str], room: u64) -> Option<str> {
+    let head = "verx-words:${six(id)}:"
+    let from = head.len() + words.len() * ENTRY
+    let (all, texts): (Vec<str>, Vec<str>) = ([], [])
+    let at = from
+    for w in words { all.push("${six(at)}${six(w.len())}"); texts.push(w.clone()); at += w.len(); if at > room { return .None } }
+    .Some("$head${std.text.join(all, "")}${std.text.join(texts, "")}${std.text.repeat(" ", room - at)}")
+}
+
+fn quoted_word(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("$$", "$$$$").replace("\n", "\\n").replace("\t", "\\t")}\"" }
+
+/// The file of the copy. The lines of the code stay where they are.
+fn Worded.file(w: Worded, id: u64, room: u64) -> Option<str> {
+    let table = table_of(id, w.words.view_of(), room)?
+    .Some("${w.code}$WORDS_BEGIN$room
+const VERX_WORDS_$id: str = ${quoted_word(table)}
+@inline(never)
+fn verx_number_$id(at: u64) -> u64 { let n: u64 = 0; for i in at..at + 6 { n = n * 10 + (VERX_WORDS_$id.byte(i) - 48u8).to_u64() }; n }
+@inline(never)
+fn verx_word_$id(n: u64) -> str { let at = 18 + std.u64.black_box(n) * $ENTRY; let from = verx_number_$id(at); VERX_WORDS_$id[from..from + verx_number_$id(at + 6)].clone() }
+")
+}
+
+fn room_for(w: Worded) -> u64 { let n: u64 = 4096 + w.words.len() * ENTRY; for one in w.words { n += 2 * one.len() }; n }
+
+/// What a guest has to have in the place of what, for a file whose words alone are others.
+struct Fresh { was: str, now: str }
+
+/// The file for the copy, and whether only words are others than in `before`, which is there now.
+fn renewed(text: str, before: Option<str>, id: u64) -> (str, Option<Fresh>) {
+    let w = worded(text, id) ?? return (text.clone(), .None)
+    let room = room_for(w)
+    if room > MOST_ROOM { return (text.clone(), .None) }
+    if before is .Some(old) {
+        let parts = old.split(WORDS_BEGIN)
+        if parts.len() == 2 && parts[0] == w.code {
+            let had = (try std.num.parse_u64(parts[1].split("\n")[0])).ok() ?? 0
+            if w.file(id, had) is .Some(file) && table_of(id, w.words.view_of(), had) is .Some(now) && table_in(old) is .Some(was) { return (file, .Some(Fresh { was, now })) }
+        }
+    }
+    (w.file(id, room) ?? text.clone(), .None)
+}
+
+/// The table that a file of the copy has.
+fn table_in(file: str) -> Option<str> {
+    let parts = file.split(WORDS_BEGIN)
+    if parts.len() != 2 { return .None }
+    let line = parts[1].split("\n")[1].clone()
+    let at = (try line.find("= \"")).ok()?
+    let r = Reading { d: std.bytes.of_str(line[at + 2..line.len()]), id: 0, open: [Bracket { good: true, body: true }] }
+    r.string(true)
+    if r.lost || r.words.len() != 1 { .None } else { .Some(r.words[0].clone()) }
+}
+
+/// Puts the new tables into a guest. It has to have the old ones, each once and whole: then it is the guest of the copy as it was.
+fn put_words(mut guest: Vec<u8>, all: [Fresh]) -> bool {
+    let places: Vec<u64> = []
+    for f in all {
+        let was = std.bytes.of_str(f.was)
+        if f.was.len() != f.now.len() { return false }
+        let found: Vec<u64> = []
+        let i: u64 = 0
+        while i + was.len() <= guest.len() { if guest[i] == 118u8 && guest[i + 5] == 119u8 && guest[i..i + was.len()] == was.view_of() { found.push(i) }; i += 1 }
+        if found.len() != 1 { return false }
+        places.push(found[0])
+    }
+    for k in 0..all.len() { let now = std.bytes.of_str(all[k].now); for i in 0..now.len() { guest[places[k] + i] = now[i] } }
+    true
+}
+/// The same for the guest in a file; false if it is another guest than it should be.
+fn let_in(path: str, all: [Fresh]) -> bool needs { std.sys.Fs } fails { Failed } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail unwritten(e) }
+    if !put_words(mut bytes, all) { return false }
+    std.sys.Fs.write_atomic(path, bytes) catch { e => fail unwritten(e) }
+    true
+}

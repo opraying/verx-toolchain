@@ -1,0 +1,10 @@
+/// The one place where something is signed, and where a signature is checked: Ed25519 (RFC 8032). Nobody else in this repository calls the library for it, so another can take its place
+/// without a change to the format, the keys or a caller. The one of Blood calls itself early and unaudited.
+namespace updates
+
+/// The public half of a key.
+pub fn public_key(seed: [u8; 32]) -> [u8; 32] { std.crypto.ed25519_public(seed) }
+
+fn sign(seed: [u8; 32], what: [u8]) -> [u8; 64] { std.crypto.ed25519_sign_bytes(seed, what) }
+
+fn is_signature(key: [u8; 32], what: [u8], signature: [u8]) -> bool { std.crypto.ed25519_verify_bytes(key, what, signature) == .Valid }

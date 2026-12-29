@@ -1,0 +1,36 @@
+namespace verx
+
+const SEED: [u8; 32] = [3u8; 32]
+fn trial_app(number: u64, version: str) -> updates.App { updates.App { id: "org.example.demo", version: version.clone(), number, key: updates.first_key(SEED).key, platform: "macos-arm64", system: "15.0" } }
+fn trial_release(number: u64, version: str) -> updates.Release { updates.Release { number, version: version.clone(), files: [updates.File { platform: "macos-arm64", oldest: "15.0", url: "https://a.b/d-$number.tar.gz", sha256: "0".repeat(64), size: 3 }] } }
+fn no_name(url: str) -> str { match try text_name(url) { .Ok(n) => n.clone(), .Err(f) => f.text.clone() } }
+fn no_next(before: str, number: u64, version: str) -> str { match try comes_after(before, trial_app(number, version)) { .Ok(_) => "", .Err(f) => f.text.clone() } }
+
+test "what no app would take is not given out" {
+    assert no_name("https://a.b/c/notes.release") == "notes.release"
+    for bad in ["https://a.b", "https://a.b/", "https://a.b/x?y", "https://a.b/x.tar.gz"] { assert no_name(bad).contains("no address of a file") }
+    let text = checked(SEED, [updates.first_key(SEED)], trial_app(4, "1.4.0"), trial_release(4, "1.4.0"))?
+    assert no_next(text, 5, "1.4.1") == "" && no_next(text, 4, "1.5.0").contains("not higher than 4") && no_next(text, 5, "1.4.0").contains("not newer than 1.4.0") && no_next("{}", 5, "1.5.0").contains("no release of this app")
+    // Signed with a key that the app does not know.
+    assert (try checked([4u8; 32], [updates.first_key([4u8; 32])], trial_app(4, "1.4.0"), trial_release(4, "1.4.0"))) is .Err(f) && f.text.contains("no app would take this")
+}
+
+test "the size and the sum of a file, read in pieces" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a", [7u8 for _ in 0..2_500_000])?
+        let whole = [0u8; 32]
+        std.crypto.sha256_into(std.sys.Fs.read("/a")?, mut whole)
+        assert summed("/a")? == (2_500_000u64, std.enc.hex_str(whole))
+    }
+}
+
+test "each system has its own oldest version, and one folder in its archive" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert packed_windows("\"min_os\": \"10.0.22000\"", tiny_exe(0x8664, "KERNEL32.dll"), false, ["exe"])? == ""
+        let p = Project { folder: "/app", config: windows_config("\"min_os\": \"10.0.22000\"")? }
+        let f = archived(p, "/out/demo-1.2.0-windows-x64", "/out/a.tar.gz", .WindowsX64, "https://a.b/a.tar.gz")?
+        assert f.platform == "windows-x64" && f.oldest == "10.0.22000" && f.size > 0 && oldest(p, .MacArm64) == p.config.apple.macos.min_os
+        let all = std.compress.gzip.decompress(std.sys.Fs.read("/out/a.tar.gz")?, 1_000_000)?
+        assert std.bytes.find(all, 0, all.len(), std.bytes.of_str("demo/demo.exe")) < all.len()
+    }
+}

@@ -1,0 +1,52 @@
+/// What an iPhone asks for besides the signature: a provisioning profile that names the certificate and the app, and
+/// entitlements that are no more than the profile allows.
+namespace signing
+
+/// The entitlements to sign an app for a device with: who it is, from the profile, and what the app asks for in `own`.
+/// Refuses what the device would refuse at the install, where it says little about why. Whether the device itself is
+/// in the profile is not looked at.
+pub fn device_rights(profile: plist.Profile, who: Identity, bundle_id: str, own: plist.Value, now: i64) -> Vec<u8> fails { SignError } {
+    let all = profile_rights(profile, bundle_id, own, now)?
+    let there = false
+    for c in profile.certificates { if who.is(c) { there = true } }
+    if !there { fail bad("the provisioning profile \"${profile.name}\" is not for the certificate \"${who.name()}\"; choose that certificate in the profile, and download it again") }
+    all
+}
+
+/// The same when another program signs, and only that one knows the certificate.
+pub fn profile_rights(profile: plist.Profile, bundle_id: str, own: plist.Value, now: i64) -> Vec<u8> fails { SignError } {
+    let named = "the provisioning profile \"${profile.name}\""
+    if profile.expires <= now { fail bad("$named is valid only until ${std.time.format_date(day_of(profile.expires))}; get a new one") }
+    if !profile.allows(bundle_id) { fail bad("$named is for ${profile.app_id}, and the app is $bundle_id") }
+    let rows: Vec<(str, plist.Value)> = [("application-identifier", .Text(profile.app_id_for(bundle_id)))]
+    for key in ["com.apple.developer.team-identifier", "get-task-allow", "beta-reports-active"] {
+        if profile.entitlements.at(key) is .Some(v) { rows.push((key.clone(), v.to_owned())) }
+    }
+    let all = plist.dict(rows)
+    if own is .Dict(d) {
+        for key in d.keys() {
+            let .Some(wanted) = d.get_view(key) else { continue }
+            let given = profile.entitlements.at(key) ?? (fail bad("$named does not allow the entitlement \"$key\"; turn it on for the app at developer.apple.com, and download the profile again"))
+            if !covers(given, wanted) { fail bad("$named allows \"$key\", but not with this value") }
+        }
+        plist.merge(mut all, own)
+    }
+    std.bytes.of_str(try { plist.write_xml(all)? } catch { plist.BadPlist { why } => fail bad("its entitlements: $why") })
+}
+
+/// Whether what a profile gives covers what an app wants. `*` at the end of a text stands for anything.
+fn covers(given: plist.Value, wanted: plist.Value) -> bool {
+    if wanted is .List(all) {
+        for w in all { if !covers(given, w) { return false } }
+        return true
+    }
+    if given is .List(some) {
+        for g in some { if covers(g, wanted) { return true } }
+        return false
+    }
+    match (given, wanted) {
+        (.Text(g), .Text(w)) => g == w || g.ends_with("*") && w.starts_with(g[0..g.len() - 1])
+        (.Flag(g), .Flag(w)) => g || !w
+        _ => given == wanted
+    }
+}

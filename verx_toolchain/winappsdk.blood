@@ -1,0 +1,162 @@
+/// The Windows App SDK's runtime, which has WinUI: found, or fetched from nuget.org. An app brings it along, for not every Windows has it.
+namespace verx_toolchain
+
+const NUGET_LICENSE: str = "https://www.nuget.org/packages/Microsoft.WindowsAppSDK.Runtime"
+
+/// The only one that there are bindings for.
+pub const WINAPPSDK: str = "1.8"
+
+/// A package of nuget.org, always the same one: `sha256` is of the whole file.
+struct Nuget { id: str, version: str, sha256: str }
+
+fn Nuget.remote(n: Nuget) -> Remote { Remote { url: "https://api.nuget.org/v3-flatcontainer/${n.id}/${n.version}/${n.id}.${n.version}.nupkg", sha256: n.sha256.clone() } }
+
+/// What the folder is made of.
+struct Nugets {
+    /// The runtime as packages of Windows, one for each processor.
+    runtime: Nuget
+    /// The library that finds a runtime that is installed.
+    foundation: Nuget
+    /// WinUI needs a library of WebView2 for pages of the web, and the runtime names it without having it.
+    webview: Nuget
+}
+
+/// Those that the bindings are made from, see `scripts/windows.py`, and the runtime of the same release.
+fn nugets() -> Nugets {
+    Nugets {
+        runtime: Nuget { id: "microsoft.windowsappsdk.runtime", version: "1.8.260804001", sha256: "a1e1b19767f9afbfb698923b29769d56b2261b6b1b0cbaaafcf7b297be4f0906" }
+        foundation: Nuget { id: "microsoft.windowsappsdk.foundation", version: "1.8.260803002", sha256: "b9232041afd605b606c6f78f442d92ead0076453f1f2a3260d2b7f8089bcab0e" }
+        webview: Nuget { id: "microsoft.web.webview2", version: "1.0.3179.45", sha256: "70bd381c5d67f97a6a80294001cde125ab5b24b6d36098ad901d8e15efd752d0" }
+    }
+}
+
+const BOOTSTRAP: str = "Microsoft.WindowsAppRuntime.Bootstrap.dll"
+const WEB_PAGES: str = "Microsoft.Web.WebView2.Core.dll"
+
+/// What must be in the folder before it counts as whole.
+fn lacks_winappsdk(dir: str) -> Option<str> needs { Machine } {
+    for f in ["AppxManifest.xml", "Microsoft.WindowsAppRuntime.dll", "resources.pri", BOOTSTRAP, WEB_PAGES] { if below_any_case(dir, f) is .None { return .Some(f.clone()) } }
+    .None
+}
+
+/// A path below `dir`, whatever is large or small in its names: the packages do not write them alike.
+fn below_any_case(dir: str, rest: str) -> Option<str> needs { Machine } {
+    let at = dir.clone()
+    for part in rest.split("/") {
+        let found = Machine.names(at).find({ n => n.lower() == part.lower() })?
+        at = Machine.host().join(at, found)
+    }
+    .Some(at)
+}
+
+fn short_word(a: Arch) -> str { match a { .Arm64 => "arm64", .X64 => "x64" } }
+
+/// `1.8.3` as `1.8`: the runtimes of one such number stand in for each other.
+fn major_minor(version: str) -> str { let p = version.split("."); if p.len() < 2 { version.clone() } else { "${p[0]}.${p[1]}" } }
+
+/// The folder with the unpacked runtime for this processor.
+pub fn find_winappsdk(version: str, arch: Arch) -> str needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    let short = short_word(arch)
+    if first_variable(["VERX_WINAPPSDK_DIR", "WINAPPSDK_DIR"]) is .Some(named) {
+        let (variable, root) = named
+        // It may have a folder for each kind of processor.
+        let inner = host.join(root, short)
+        let dir = if is_folder(inner) { inner } else { root }
+        if below_any_case(dir, "AppxManifest.xml") is .None { fail Trouble { what: "$variable is $root, and there is no AppxManifest.xml of the Windows App Runtime in $dir", fix: "Correct $variable or unset it." } }
+        return dir
+    }
+    let dir = host.join(sdk_folder()?, "winappsdk/${major_minor(version)}/$short")
+    if lacks_winappsdk(dir) is .Some(f) { fail Trouble { what: "the Windows App SDK ${major_minor(version)} for $short is not in $dir: there is no $f", fix: "Read $NUGET_LICENSE and, if you accept its license, run verx sdk install winappsdk --arch $short --accept-license, or set WINAPPSDK_DIR to a folder with it." } }
+    dir
+}
+
+/// The version that was installed there, if verx did it.
+fn winappsdk_version(dir: str) -> str needs { Machine } { (Machine.text(Machine.host().join(dir, ".sdk-stamp")) ?? "").trim() }
+
+/// Fetches the runtime for these processors, or takes it out of a package that is here already.
+pub fn install_winappsdk(archs: Vec<Arch>, accepted: bool, package: Option<str>) -> Installed needs { Machine, http.Client, std.sys.Fs, std.sys.Process } fails { Trouble } { install_nugets(nugets(), archs, accepted, package)? }
+
+fn install_nugets(from: Nugets, archs: Vec<Arch>, accepted: bool, package: Option<str>) -> Installed needs { Machine, http.Client, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let host = Machine.host()
+    if !accepted { fail Trouble { what: "the Windows App SDK is under Microsoft's license, and it was not accepted", fix: "Read $NUGET_LICENSE and, if you accept it, run it again with --accept-license." } }
+    if archs.is_empty() { fail Trouble { what: "no processor was named for the Windows App SDK", fix: "Name x64, arm64 or both." } }
+    let folder = sdk_folder()?
+    let to = host.join(folder, "winappsdk/$WINAPPSDK")
+    let missing: Vec<Arch> = [a for a in archs if package is .Some(_) || lacks_winappsdk(host.join(to, short_word(a))) is .Some(_)]
+    if missing.is_empty() { return Installed { path: to, version: winappsdk_version(host.join(to, short_word(archs[0]))), already: true } }
+    if package is .Some(p) { if !is_file(p) { fail Trouble { what: "there is no $p", fix: "Name the file with --package." } } }
+    if package is .None && from.runtime.sha256 == "" {
+        fail Trouble { what: "verx does not know yet which package with the runtime is the right one, and takes none from the net that it cannot check", fix: "Download the newest $WINAPPSDK from $NUGET_LICENSE and run it again with --package FILE.nupkg." }
+    }
+    let lock = alone(folder)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let parts = host.join(folder, "winappsdk.parts")
+    fresh(parts)?
+    let runtime = match package { .Some(p) => unpacked(p, host.join(parts, "runtime"))?, .None => fetched(from.runtime, folder, parts)? }
+    let foundation = fetched(from.foundation, folder, parts)?
+    let webview = fetched(from.webview, folder, parts)?
+    let version = version_in(runtime)?
+    if major_minor(version) != WINAPPSDK { fail Trouble { what: "the package has version $version, and the bindings are for $WINAPPSDK", fix: "Take a $WINAPPSDK without a word such as preview behind it." } }
+    for a in missing {
+        let short = short_word(a)
+        let made = unpacked(needed_in(runtime, "tools/MSIX/win10-$short/Microsoft.WindowsAppRuntime.$WINAPPSDK.msix")?, host.join(parts, "made-$short"))?
+        try {
+            for n in Machine.names(made) { if named_plainly(n) is .Some(plain) { std.sys.Fs.rename(host.join(made, n), host.join(made, plain))? } }
+            std.sys.Fs.rename(needed_in(foundation, "runtimes/win-$short/native/$BOOTSTRAP")?, host.join(made, BOOTSTRAP))?
+            std.sys.Fs.rename(needed_in(webview, "runtimes/win-$short/native_uap/$WEB_PAGES")?, host.join(made, WEB_PAGES))?
+            std.sys.Fs.write(host.join(made, ".sdk-stamp"), std.bytes.of_str(version))?
+        } catch {
+            std.sys.IoError { path, kind } => fail unwritable(std.sys.IoError { path, kind })
+            Trouble { what, fix } => fail Trouble { what, fix }
+        }
+        if lacks_winappsdk(made) is .Some(f) { fail Trouble { what: "the package with the runtime for $short has no $f", fix: "Take another version of it." } }
+        put(made, host.join(to, short))?
+    }
+    std.sys.Fs.remove_tree(parts) catch { e => fail unwritable(e) }
+    Installed { path: to, version }
+}
+
+/// Fetches a package and unpacks it; the file itself is not kept.
+fn fetched(it: Nuget, folder: str, parts: str) -> str needs { Machine, http.Client, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let host = Machine.host()
+    let archive = host.join(folder, "downloads/${it.id}.${it.version}.nupkg")
+    fetch(it.remote(), archive)?
+    let dir = unpacked(archive, host.join(parts, it.id))?
+    std.sys.Fs.remove(archive) catch { e => fail unwritable(e) }
+    dir
+}
+
+fn unpacked(archive: str, dir: str) -> str needs { Machine, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    fresh(dir)?
+    let _ = run(command_of(unpacking(Machine.host(), archive, dir)))?
+    dir.clone()
+}
+
+/// In a package of Windows a name is written as in an address, `Release%211.8` for `Release!1.8`. Only the files at its top have such.
+fn named_plainly(name: str) -> Option<str> {
+    if !name.contains("%") { return .None }
+    let plain = ""
+    std.enc.push_percent_decode_lossy(mut plain, name)
+    if plain == name || plain.contains("/") || plain.contains("\\") || plain.starts_with(".") { .None } else { .Some(plain) }
+}
+
+fn needed_in(dir: str, rest: str) -> str needs { Machine } fails { Trouble } { below_any_case(dir, rest) ?? (fail Trouble { what: "the package has no $rest", fix: "It has to be Microsoft.WindowsAppSDK.Runtime $WINAPPSDK, for both processors." }) }
+
+/// What the description of a package says of its version.
+fn version_in(dir: str) -> str needs { Machine } fails { Trouble } {
+    let name = Machine.names(dir).find({ n => n.lower().ends_with(".nuspec") }) ?? (fail Trouble { what: "the file is no package of nuget.org: it has no .nuspec", fix: "Download it again." })
+    let text = Machine.text(Machine.host().join(dir, name)) ?? ""
+    let parts = text.split("<version>")
+    if parts.len() < 2 { fail Trouble { what: "$name does not say which version it is", fix: "Download the package again." } }
+    parts[1].split("<")[0].trim()
+}
+
+/// A library of Visual C++ that apps may bring along, from the build tools of Visual Studio. They say where they are once `vcvars64.bat` ran.
+pub fn find_redistributable(name: str, arch: Arch) -> Option<str> needs { Machine } {
+    let folder = Machine.host().join(Machine.variable("VCToolsRedistDir")?, short_word(arch))
+    for n in Machine.names(folder) {
+        if n.starts_with("Microsoft.VC") && n.ends_with(".CRT") { if below_any_case(Machine.host().join(folder, n), name) is .Some(p) { return .Some(p) } }
+    }
+    .None
+}

@@ -1,0 +1,35 @@
+/// What a folder says of the app in it, where the system has no way of its own to say it: one small file beside the program, which `verx` writes.
+namespace updates
+
+/// Its name, at the top of the folder.
+pub const LABEL: str = "updates.json"
+
+@derive(Eq, Show)
+pub struct Label {
+    pub id: str
+    pub version: str
+    pub number: u64
+    /// The one platform that it is for, such as `windows-x64`, and the oldest system that it runs on.
+    pub platform: str
+    pub oldest: str
+    /// The file in the folder that is started.
+    pub program: str
+    /// The key that signs its updates, and where they are.
+    pub key: str
+    pub url: str
+}
+
+pub fn Label.text(l: Label) -> str {
+    "{\"format\":1,\"id\":${quoted(l.id)},\"version\":${quoted(l.version)},\"number\":${l.number},\"platform\":${quoted(l.platform)},\"oldest\":${quoted(l.oldest)},\"program\":${quoted(l.program)},\"key\":${quoted(l.key)},\"url\":${quoted(l.url)}}\n"
+}
+
+pub fn Label.of(text: str) -> Option<Label> {
+    let v = std.json.Value.parse(text) catch { _ => return .None }
+    if number_at(v, "format") != .Some(1) { return .None }
+    let l = Label { id: text_at(v, "id")?, version: text_at(v, "version")?, number: number_at(v, "number")?, platform: text_at(v, "platform")?, oldest: text_at(v, "oldest")?, program: text_at(v, "program")?, key: text_at(v, "key")?, url: text_at(v, "url")? }
+    let _ = Version.of(l.version)?
+    let _ = system_parts(l.oldest)?
+    // It is started: a name, and no way to another place.
+    if l.program.is_empty() || l.program == ".." || l.program.contains("/") || l.program.contains("\\") || l.program.contains(":") { return .None }
+    .Some(l)
+}

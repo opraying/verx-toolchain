@@ -1,0 +1,262 @@
+/// Signing a whole app: the code inside first, since the seal of what is around it holds its hash.
+namespace signing
+
+/// Where things lie in a bundle. All paths but `base` and `root` are from `root`.
+struct Layout {
+    /// The bundle, and the folder in it that is sealed: itself, its `Contents` or the current one of its `Versions`.
+    base: str
+    root: str
+    info: str
+    main: str
+    flat: bool
+    identifier: str
+}
+
+/// Code inside a bundle, by its path from the root: a bundle of its own, or a single file.
+struct Inner { path: str, is_bundle: bool }
+
+fn file_at(files: Vec<Entry>, path: str) -> Option<[u8]> {
+    if files[find(files, path)?].content is .File(bytes) { .Some(bytes.view_of()) } else { .None }
+}
+
+fn layout_of(files: Vec<Entry>, base: str, certified: bool) -> Layout fails { SignError } {
+    let root = base.clone()
+    let versions = under(base, "Versions")
+    if has_folder(files, under(base, "Contents")) {
+        root = under(base, "Contents")
+    } else if has_folder(files, versions) {
+        let current = "$versions/Current"
+        let at = find(files, current) ?? (fail SignError { path: current, why: "missing; it has to be a link to the version in use, such as A" })
+        let .Link(target) = files[at].content else { fail SignError { path: current, why: "not a link; it has to be one to the version in use, such as A" } }
+        // Some write ./A.
+        root = "$versions/${if target.starts_with("./") { target[2..].clone() } else { target.clone() }}"
+        if !has_folder(files, root) { fail SignError { path: current, why: "a link to \"$target\", which is not there" } }
+    }
+    let flat = root == base
+    let info: str = if file_at(files, under(root, "Info.plist")).is_some() { "Info.plist" } else { "Resources/Info.plist" }
+    let info_path = under(root, info)
+    let bytes = file_at(files, info_path) ?? (fail SignError { path: under(root, "Info.plist"), why: "missing; every bundle needs one" })
+    let list = try { plist.read(bytes)? } catch { plist.BadPlist { why } => fail SignError { path: info_path, why: why } }
+    let name = list.text_at("CFBundleExecutable") ?? (fail SignError { path: info_path, why: "no CFBundleExecutable; name the program there, or, if the bundle holds only resources, move it to Resources" })
+    let main: str = if !flat && find(files, under(root, "MacOS/$name")).is_some() { "MacOS/$name" } else { name.clone() }
+    let program = file_at(files, under(root, main)) ?? (fail SignError { path: info_path, why: "CFBundleExecutable is \"$name\", but there is no such program in the bundle" })
+    if !is_macho(program) { fail SignError { path: under(root, main), why: "not a Mach-O file; the program of a bundle has to be one, not a script" } }
+    let identifier = match list.text_at("CFBundleIdentifier") {
+        .Some(id) => id,
+        .None => identifier_of(name, program, certified)?,
+    }
+    Layout { base: base.clone(), root: root, info: info, main: main, flat: flat, identifier: identifier }
+}
+
+// Folders that hold code with a signature of its own, though the seal of the app takes it for plain files.
+const ALSO_CODE: [str; 3] = ["Extensions/", "Watch/", "AppClips/"]
+
+/// The code directly inside a bundle, outside in.
+fn inner_code(files: Vec<Entry>, l: Layout) -> Vec<Inner> {
+    let out: Vec<Inner> = []
+    let folders: Vec<str> = []
+    for n in NESTED { folders.push(n.clone()) }
+    for n in ALSO_CODE { folders.push(n.clone()) }
+    let skip = if l.root == "" { 0 } else { l.root.len() + 1 }
+    let (at, to) = below(files, l.root)
+    while at < to {
+        let path = files[at].path[skip..].clone()
+        let looked = !l.flat && !path.contains("/")
+        // A folder at the top of a Mac bundle is code if it has an ending: Sparkle keeps an app there.
+        let from: Option<u64> = if l.flat { .None } else { .Some(0) }
+        for f in folders { if path.starts_with(f) { from = .Some(f.len()); looked = true } }
+        if from is .Some(start) {
+            if bundle_in(path, start) is .Some(end) && !path[0..end].ends_with(".dSYM") {
+                let inner = path[0..end].clone()
+                if start != 0 || !path[0..end].contains("/") {
+                    at = below(files, under(l.root, inner)).1
+                    out.push(Inner { path: inner, is_bundle: true })
+                    continue
+                }
+            }
+        }
+        if looked && path != l.main && !path.contains(".dSYM/") {
+            if files[at].content is .File(bytes) && is_macho(bytes) { out.push(Inner { path: path, is_bundle: false }) }
+        }
+        at += 1
+    }
+    out
+}
+
+/// Where the first folder with an ending ends in `path`, from `start`: `Frameworks/Inner.framework` of a file in it.
+fn bundle_in(path: str, start: u64) -> Option<u64> {
+    let b = std.bytes.of_str(path)
+    let dotted = false
+    for i in start..b.len() {
+        if b[i] == '/' {
+            if dotted { return .Some(i) }
+        } else if b[i] == '.' { dotted = true }
+    }
+    .None
+}
+
+/// Signs an app and all code in it. `files` are all its files; they come back signed and sorted, with the
+/// seals added. Answers the paths of the files that are new or not what they were.
+pub fn sign_bundle(mut files: Vec<Entry>, options: Options) -> Vec<str> fails { SignError } { provide { NoStamps } { bundle_signed(mut files, options)? } }
+
+fn bundle_signed(mut files: Vec<Entry>, options: Options) -> Vec<str> needs { Stamps } fails { SignError } {
+    sort_files(mut files)?
+    let changed: Vec<str> = []
+    let known: Vec<str> = []
+    let _ = sign_at(mut files, "", options, mut changed, mut known)?
+    check_rights(options, known)?
+    changed
+}
+
+fn put(mut files: Vec<Entry>, path: str, move bytes: Vec<u8>, mut changed: Vec<str>) {
+    if find(files, path) is .Some(at) {
+        if files[at].content is .File(old) && std.bytes.eq(old, bytes) { return }
+        files[at].content = .File(bytes)
+    } else {
+        let at = lower(files, path)
+        files.insert(at, Entry { path: path.clone(), content: .File(bytes) }) ?? ()
+    }
+    changed.push(path.clone())
+}
+
+/// Signs the bundle at `base` and answers how the seal around it names it. `known` gets the path of all code there is.
+fn sign_at(mut files: Vec<Entry>, base: str, options: Options, mut changed: Vec<str>, mut known: Vec<str>) -> Sealed needs { Stamps } fails { SignError } {
+    let l = layout_of(files, base, options.identity.is_some())?
+    known.push(base.clone())
+    let inside = inner_code(files, l)
+    let seals: Vec<Sealed> = []
+    for i in inside {
+        let path = under(l.root, i.path)
+        if i.is_bundle {
+            seals.push(sign_at(mut files, path, options, mut changed, mut known)?)
+            continue
+        }
+        known.push(path.clone())
+        let at = find(files, path) ?? (fail SignError { path: path, why: "missing" })
+        let .File(bytes) = files[at].content else { continue }
+        let name = std.path.file_name(path) ?? path.clone()
+        let made = try { sign_loose(name, bytes.clone(), rights_for(options, path), options)? } catch {
+            SignError { why, .. } => fail SignError { path: path, why: why },
+        }
+        let Signed { image, seal } = made
+        put(mut files, path, image, mut changed)
+        seals.push(seal)
+    }
+
+    let seal = seal_of(files, l, inside, seals)?
+    let main = under(l.root, l.main)
+    let claims = Claims {
+        identifier: l.identifier.clone()
+        info: .Some(std.crypto.sha256(file_at(files, under(l.root, l.info)) ?? b""))
+        resources: .Some(std.crypto.sha256(seal))
+        entitlements: rights_for(options, base)
+        hardened: options.hardened
+    }
+    put(mut files, under(l.root, "_CodeSignature/CodeResources"), std.bytes.of_str(seal), mut changed)
+    let program = (file_at(files, main) ?? b"").to_vec()
+    let made = try { sign_image(move program, claims, options.identity)? } catch { SignError { why, .. } => fail SignError { path: main, why: why } }
+    let Signed { image, seal: own } = made
+    put(mut files, main, image, mut changed)
+    own
+}
+
+/// Files that a seal never names: the seal itself, what the seal is in, and the receipt the store adds.
+fn is_outside_seal(path: str, main: str) -> bool {
+    path == main || path == "CodeResources" || path.starts_with("_CodeSignature/") || path.starts_with("_MASReceipt/")
+}
+
+/// Which of the code inside a file belongs to, if the seal names that as a whole.
+fn holder(path: str, inside: Vec<Inner>, flat: bool) -> Option<u64> {
+    if flat { return .None }
+    for i in 0..inside.len() {
+        let p = inside[i].path.clone()
+        if place_of(p, flat) == .Code && (path == p || path.starts_with("$p/")) { return .Some(i) }
+    }
+    .None
+}
+
+/// The text of `_CodeSignature/CodeResources`.
+fn seal_of(files: Vec<Entry>, l: Layout, inside: Vec<Inner>, seals: Vec<Sealed>) -> str fails { SignError } {
+    check_root(files, l)?
+    let old: Vec<(str, plist.Value)> = []
+    let new: Vec<(str, plist.Value)> = []
+    for i in 0..inside.len() {
+        if holder(inside[i].path, inside, l.flat).is_none() { continue }
+        new.push((inside[i].path.clone(), plist.dict([("cdhash", .Data(seals[i].cdhash.clone())), ("requirement", .Text(seals[i].requirement.clone()))])))
+    }
+    let skip = if l.root == "" { 0 } else { l.root.len() + 1 }
+    let (from, to) = below(files, l.root)
+    for at in from..to {
+        let path = files[at].path[skip..].clone()
+        if is_outside_seal(path, l.main) || holder(path, inside, l.flat).is_some() { continue }
+        let place = place_of(path, l.flat)
+        match files[at].content {
+            .Link(target) => {
+                check_link(files, l, files[at].path, target)?
+                if place != .Left { new.push((path, plist.dict([("symlink", .Text(target.clone()))]))) }
+            },
+            .File(bytes) => {
+                if place == .Code { fail SignError { path: files[at].path.clone(), why: "not code, but in a place for code; move it to Resources" } }
+                let old_place = old_place_of(path, l.flat)
+                if old_place != .Left {
+                    let hash = plist.Value.Data(std.crypto.sha1(bytes).to_vec())
+                    old.push((path.clone(), if old_place == .Optional { plist.dict([("hash", hash), ("optional", .Flag(true))]) } else { hash }))
+                }
+                if place != .Left {
+                    let about: Vec<(str, plist.Value)> = [("hash2", .Data(std.crypto.sha256(bytes).to_vec()))]
+                    if place == .Optional { about.push(("optional", .Flag(true))) }
+                    new.push((path, plist.dict(about)))
+                }
+            },
+        }
+    }
+    new.sort_by { (a: (str, plist.Value), b: (str, plist.Value)) -> Ordering => std.bytes.cmp(a.0, b.0) }
+    let (rules, rules2) = rules_of(l.flat)
+    let list = plist.dict([("files", plist.dict(old)), ("files2", plist.dict(new)), ("rules", rules), ("rules2", rules2)])
+    try { plist.write_xml(list)? } catch { plist.BadPlist { why } => fail SignError { path: under(l.root, "_CodeSignature/CodeResources"), why: why } }
+}
+
+/// Beside `Contents` or `Versions` nothing may lie but links into them: no seal would name it.
+fn check_root(files: Vec<Entry>, l: Layout) fails { SignError } {
+    if l.flat { return }
+    let (from, to) = below(files, l.base)
+    let versions = under(l.base, "Versions")
+    for at in from..to {
+        let path = files[at].path.clone()
+        if path.starts_with("${l.root}/") || path.starts_with("$versions/") { continue }
+        match files[at].content {
+            // Many a framework has such a link that leads nowhere, and codesign lets it be.
+            .Link(target) => if !target.starts_with("Versions/Current/") { check_link(files, l, path, target)? },
+            .File(_) => fail SignError { path: path, why: "beside the folder that is signed; move it to Resources" },
+        }
+    }
+}
+
+/// codesign takes no link that leads out of the bundle, but for the system's own folders, nor one that leads nowhere.
+fn check_link(files: Vec<Entry>, l: Layout, path: str, target: str) fails { SignError } {
+    if target.starts_with("/System/") || target.starts_with("/Library/") { return }
+    let here = std.path.parent(path) ?? ""
+    let end = if target.starts_with("/") { Option<str>.None } else { follow(files, here, target, 0) }
+    if end is .Some(e) && (l.base == "" || e == l.base || e.starts_with("${l.base}/")) { return }
+    fail SignError { path: path.clone(), why: "a link to \"$target\", which is not in the bundle; copy what it means, or remove it" }
+}
+
+/// What a path leads to from a folder, through the links on the way, or nothing if it is not there.
+fn follow(files: Vec<Entry>, from: str, path: str, hops: u64) -> Option<str> {
+    if hops > 32 { return .None }
+    let at = from.clone()
+    for part in path.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            if at == "" { return .None }
+            at = std.path.parent(at) ?? ""
+            continue
+        }
+        let next = under(at, part)
+        if find(files, next) is .Some(i) && files[i].content is .Link(target) {
+            next = follow(files, at, target, hops + 1)?
+        }
+        at = next
+    }
+    if at == "" || find(files, at).is_some() || has_folder(files, at) { .Some(at) } else { .None }
+}

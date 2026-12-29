@@ -1,0 +1,50 @@
+/// Gives an app that is open its new guest, without closing it: the other side is `guest_dev`.
+namespace verx
+
+/// The folder in which they meet. The app is told of it by its environment, and only one that verx dev made looks there.
+struct Live { folder: str, last: u64 = 0 }
+
+fn Live.new(app: str) -> Live { Live { folder: "$app/.verx/dev/live" } }
+
+/// Before the app is opened: nothing of an earlier one is there.
+fn Live.clear(mut l: Live) needs { std.sys.Fs } fails { Failed } {
+    try {
+        if there(l.folder) { std.sys.Fs.remove_tree(l.folder)? }
+        std.sys.Fs.make_dir_all(l.folder)?
+    } catch { e => fail unwritten(e) }
+    l.last = 0
+}
+
+/// The number and the words in `said`: "3 ok", "3 ok, but" and what of its data the new one begins without, or "3" and why not.
+fn answer_in(text: str) -> Option<(u64, str)> {
+    let at = (try text.find(" ")).ok()?
+    let n = (try std.num.parse_u64(text[0..at])).ok()?
+    .Some((n, text[at + 1..text.len()].trim().clone()))
+}
+
+fn Live.said(l: Live) -> Option<(u64, str)> needs { std.sys.Fs } { answer_in((try std.sys.Fs.read_text("${l.folder}/said")).ok()?) }
+
+/// Whether the app that is open can take another guest.
+fn Live.hears(l: Live) -> bool needs { std.sys.Fs } { l.said() is .Some(_) }
+
+/// Hands over the guest. The app checks it, and goes on with the one it has if it does not like it. Answers with what the new one begins without, if it is anything.
+fn Live.give(mut l: Live, guest: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { Failed } {
+    l.last += 1
+    let name = "guest-${l.last}.wasm"
+    try {
+        std.sys.Fs.write_atomic("${l.folder}/$name", std.sys.Fs.read(guest)?)?
+        std.sys.Fs.write_atomic("${l.folder}/next", std.bytes.of_str("${l.last} $name"))?
+    } catch { e => fail unwritten(e) }
+    let until = now_ms() + 20000
+    let answer: Option<str> = .None
+    while answer is .None && now_ms() < until {
+        std.sys.Clock.sleep(std.time.millis(10))
+        if l.said() is .Some((n, words)) && n == l.last { answer = .Some(words.clone()) }
+    }
+    std.sys.Fs.remove("${l.folder}/$name") ?? ()
+    match answer {
+        .Some(how) if how == "ok" || how.starts_with("ok, but ") => how["ok".len()..how.len()].clone()
+        .Some(why) => fail Failed { text: "the app did not take the new guest: $why", hint: "it goes on with the one before" }
+        .None => fail Failed { text: "the app does not say whether it took the new guest" }
+    }
+}

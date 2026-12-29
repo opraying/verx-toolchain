@@ -1,0 +1,71 @@
+/// Gives a guest out as an update: the file, and a signed text about it, for a folder that any web server shows.
+namespace verx_guest
+
+pub struct Update {
+    pub id: str
+    /// Of the app that this guest was made with, for people to read.
+    pub version: str
+    pub number: u64
+    /// The oldest version of the app that may take it, or nothing.
+    pub least: str = ""
+    pub notes: str = ""
+    /// Where the text will be; the guest lies beside it.
+    pub url: str
+    /// All public keys of the app; the last one belongs to the seed.
+    pub keys: Vec<updates.Handed>
+    /// The public key that apps have which are out: they have to be able to read this.
+    pub known: str
+}
+
+/// The name of the file at the end of an address.
+fn last_of(url: str) -> str { let parts = url.split("/"); if parts.len() < 4 { "" } else { parts[parts.len() - 1].clone() } }
+
+/// Writes both files into `out` and answers with their paths, the text last: put it on the server last too. What it says is read again as an app would, so what no app takes is not given out.
+pub fn give_out(u: Update, seed: [u8; 32], guest: str, out: str) -> Vec<str> needs { std.sys.Fs } fails { Troubles } {
+    let name = last_of(u.url)
+    if !u.url.starts_with("https://") || name.is_empty() || name.starts_with(".") || name.contains("?") || name.contains("#") || name.ends_with(".wasm") {
+        fail one("\"guest.updates.url\" is no address of a file: ${u.url}", "It is where the text about the newest version will be, like https://example.com/notes/notes.release")
+    }
+    if u.known.len() != 64 || !std.enc.is_lower_hex(u.known) { fail one("\"guest.updates.key\" is no public key", "It is the first line of the file with the keys, 64 digits") }
+    let mine = updates.first_key(seed).key
+    if u.keys.is_empty() || u.keys[u.keys.len() - 1].key != mine { fail one("this is not the newest key of the app", "The newest is the last one in the file with the keys; verx key makes one and writes it there") }
+    let text_path = "$out/$name"
+    if std.sys.Fs.exists(text_path) ?? false {
+        let before = std.sys.Fs.read_text(text_path) catch { _ => fail one("$text_path cannot be read", "") }
+        // Of any version of the app: only the number counts here.
+        let was = guest_release.read(u.id, "999999.0.0", u.known, before) catch { e => fail one("$text_path is there and is no release of this app: $e", "Is this the right folder?") }
+        if u.number <= was.release.number { fail one("number ${u.number} is not higher than ${was.release.number}, which was given out already", "No device would take it. To take a version back, give out the old guest under a higher number") }
+    }
+    let file = std.sys.Fs.read(guest) catch { e => fail disk(guest, e) }
+    let hash = [0u8; 32]
+    std.crypto.sha256_into(file, mut hash)
+    let wasm = "${name.split(".")[0]}-${u.number}.wasm"
+    let r = guest_release.Release { number: u.number, version: u.version.clone(), app: u.least.clone(), notes: u.notes.clone(), url: "${u.url[0..u.url.len() - name.len()]}$wasm", sha256: std.enc.hex_str(hash), size: file.len() }
+    let text = guest_release.publish(seed, u.keys, u.id, r)
+    let again = guest_release.read(u.id, "999999.0.0", u.known, text) catch { e => fail one("no app would take this: $e", "Does the file with the keys have \"guest.updates.key\" in it, and all keys after it?") }
+    if again.release != r { fail one("the release is not read as it was written", "This is a mistake of verx") }
+    folder(out)?
+    put("$out/$wasm", file)?
+    put(text_path, std.bytes.of_str(text))?
+    for path in ["$out/$wasm", text_path.clone()] { shown_to_all(path) ?? () }
+    ["$out/$wasm", text_path]
+}
+
+/// Web servers often run as someone else, and what is copied keeps its mode.
+fn shown_to_all(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o644)?
+}
+
+/// The file with the public keys, with one more: `next`, announced by the seed of the one before, or the first.
+pub fn with_key(text: str, id: str, seed: Option<[u8; 32]>, next: [u8; 32]) -> str fails { Troubles } {
+    let keys = updates.keys_of(text) ?? fail one("the file with the keys cannot be read", "verx key writes it; take it from the last commit")
+    if keys.is_empty() { return updates.text_of([updates.Handed { key: std.enc.hex_32(next) }]) }
+    let old = seed ?? fail one("the app has a key already, and only that one can announce another", "Name it with --key-file or --key-env")
+    if updates.first_key(old).key != keys[keys.len() - 1].key { fail one("this is not the newest key of the app", "The newest is the last one in the file with the keys") }
+    keys.push(updates.hand_over(old, id, next))
+    // From the first on: a key in the middle that was changed is noticed here, and not on the devices.
+    if updates.reached(id, keys[0].key, keys).len() != keys.len() { fail one("the keys in the file do not follow from each other", "Is it of another app, or was \"app.id\" changed?") }
+    updates.text_of(keys)
+}

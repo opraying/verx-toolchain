@@ -1,0 +1,207 @@
+namespace verx_config
+
+const APP: str = "\"schema_version\": 1, \"app\": { \"name\": \"Demo\", \"id\": \"com.demo.app\" }"
+
+fn got(text: str) -> Config fails { Wrong } { read(text)? }
+
+/// What it says of a file that is wrong.
+fn why(text: str) -> str { try { let _ = read(text)?; "" } catch { w => w.text.clone() } }
+
+fn says(text: str, words: Vec<str>) -> bool {
+    let s = why(text)
+    for w in words { assert s.contains(w) }
+    !s.is_empty()
+}
+
+fn with(more: str) -> str { "{ $APP, $more }" }
+
+test "comments, commas after the last item, and what only looks like them in a text" {
+    let c = got("\u{FEFF}// first\n{ /* one // \"two\" */ \"schema_version\": 1, \"$$schema\": \"https://example.org/a.json\",\n \"app\": { \"name\": \"Studio Demo\", \"id\": \"com.example.demo\", \"copyright\": \"2026 // /* us */ ,}\", \"build_number\": 5, }, \"capabilities\": { \"allow\": [\"network.client\", /* last */ ], }, } // end")?
+    assert c.app.name == "Studio Demo" && c.app.slug == "studio-demo" && c.app.build == 5
+    assert c.app.copyright == "2026 // /* us */ ,}"
+    assert c.capabilities.allow == ["network.client"]
+}
+
+test "a file that is no JSON is named with the place" {
+    assert says("/* no end", ["line 1, column 1", "no end"])
+    assert says("{\n  \"schema_version\" 1 }", ["line 2", "not JSON"])
+    assert says("{ $APP, \"linux\": { \"depends\": [], \"depends\": [] } }", ["linux.depends", "twice"])
+    assert says("[]", ["one object"])
+}
+
+test "a key that is not known, and which was probably meant" {
+    assert says("{ \"schema_version\": 1, \"app\": { \"name\": \"D\", \"id\": \"a.b\", \"bulid_number\": 2 } }", ["app.bulid_number", "\"build_number\"?"])
+    assert says(with("\"apple\": { \"macos\": { \"hardend_runtime\": false } }"), ["apple.macos.hardend_runtime", "\"hardened_runtime\"?"])
+    assert says(with("\"capabilites\": {}"), ["\"capabilities\"?"])
+    assert says(with("\"windows\": { \"utf8_codpage\": true }"), ["\"utf8_codepage\"?"])
+    assert says(with("\"linux\": { \"zzzzzzzz\": 1 }"), ["there are: min_glibc"])
+}
+
+test "keys of mx that are gone say why" {
+    assert says(with("\"js\": { \"bundler\": true }"), ["\"js\"", "JavaScript"])
+    assert says(with("\"entry\": { \"workerd\": \"cmd/Workerd\" }"), ["entry.workerd", "worker"])
+    assert says(with("\"android\": { \"page_size_16kb\": true }"), ["android.page_size_16kb"])
+}
+
+test "what is missing or of another kind" {
+    assert says("{ \"app\": {} }", ["schema_version"]) && says("{ \"schema_version\": 2, \"app\": {} }", ["only knows 1"])
+    assert says("{ \"schema_version\": 1 }", ["\"app\" is missing"]) && says("{ \"schema_version\": 1, \"app\": { \"name\": \"D\" } }", ["\"app.id\" is missing"])
+    assert says(with("\"entry\": { \"macos\": 1 }"), ["entry.macos", "text"]) && says(with("\"linux\": { \"depends\": \"a\" }"), ["linux.depends", "list"])
+    assert says(with("\"windows\": { \"utf8_codepage\": \"yes\" }"), ["true or false"]) && says(with("\"android\": { \"min_sdk\": 28.5 }"), ["whole number"])
+}
+
+fn app(name: str, more: str) -> str { "{ \"schema_version\": 1, \"app\": { \"name\": \"$name\", $more } }" }
+
+test "names, ids and versions that no system would take" {
+    for bad in ["a/b", "..", "a:b", "x."] { assert says(app(bad, "\"id\": \"a.b\""), ["app.name"]) }
+    for bad in ["demo", "a..b", "1.b", "a.b c", "a.-b"] { assert says(app("D", "\"id\": \"$bad\""), ["app.id"]) }
+    assert says(app("画廊", "\"id\": \"a.b\""), ["app.slug"])
+    assert got(app("画廊", "\"id\": \"a.b\", \"slug\": \"gallery\""))?.app.name == "画廊"
+    assert says(app("D", "\"id\": \"a.b\", \"version\": \"1.2\""), ["app.version"]) && says(app("D", "\"id\": \"a.b\", \"build_number\": 0"), ["1 or more"])
+}
+
+test "a path stays in the folder of the app" {
+    for bad in ["../secrets", "a/../../b", "/etc", "-x", "C:/a", "a\\\\b"] {
+        assert says(app("D", "\"id\": \"a.b\", \"assets\": [\"$bad\"]"), ["app.assets"])
+        assert says(with("\"entry\": { \"macos\": \"$bad\" }"), ["entry.macos"])
+    }
+    assert got(app("D", "\"id\": \"a.b\", \"assets\": [\"pictures/a..b.png\"]"))?.app.assets == ["pictures/a..b.png"]
+}
+
+fn resources(more: str) -> str { app("D", "\"id\": \"a.b\", $more") }
+
+test "the folder of the pictures is one inside, and not copied too" {
+    assert got(resources("\"version\": \"1.0.0\""))?.app.resources is .None
+    assert got(resources("\"resources\": \"./art//pictures/\", \"assets\": [\"art/pages\", \"art/pictures.txt\"]"))?.app.resources == .Some("art/pictures")
+    for bad in ["../secrets", "/etc", ".", "./", ".hidden", "a/b:c", "a?"] { assert says(resources("\"resources\": \"$bad\""), ["app.resources"]) }
+    for other in ["art", "art/pictures", "./art/pictures/", "art/pictures/a.ttf", "."] { assert says(resources("\"resources\": \"art/pictures\", \"assets\": [\"$other\"]"), ["app.resources", "app.assets", "apart"]) }
+    assert says(resources("\"resource\": \"a\""), ["\"resources\"?"])
+}
+
+test "words are taken however they are written, and wrong ones are not" {
+    let c = got(with("\"apple\": { \"ios\": { \"orientations\": [\"Landscape_Left\", \"portrait\"] } }, \"windows\": { \"ui_backend\": \"winui3\", \"arch\": \"aarch64\", \"dpi_awareness\": \"PER_MONITOR\" }, \"linux\": { \"formats\": [\"AppImage\"] }"))?
+    assert c.apple.ios.orientations == ["landscape-left", "portrait"] && c.linux.formats == ["appimage"]
+    assert c.windows.arch == "arm64" && c.windows.dpi_awareness == "per-monitor" && c.windows.winappsdk == "1.8" && c.windows.subsystem == "windows"
+    assert says(with("\"windows\": { \"ui_backend\": \"winui\" }"), ["windows.ui_backend", "\"winui3\"?"])
+    assert says(with("\"apple\": { \"macos\": { \"formats\": [\"dgm\"] } }"), ["apple.macos.formats", "\"dmg\"?"])
+    assert says(with("\"linux\": { \"formats\": [] }"), ["names none"])
+}
+
+test "systems that are too old for the bindings" {
+    assert says(with("\"apple\": { \"macos\": { \"min_os\": \"14.0\" } }"), ["15.0"]) && says(with("\"android\": { \"min_sdk\": 26 }"), ["28"])
+    assert got(with("\"apple\": { \"macos\": { \"min_os\": \"15\" } }"))?.apple.macos.min_os == "15"
+    assert says(with("\"android\": { \"min_sdk\": 34, \"target_sdk\": 30 }"), ["less than"])
+}
+
+fn with_updates(u: str) -> str { "{ \"schema_version\": 1, \"app\": { \"name\": \"D\", \"id\": \"a.b\", \"updates\": $u } }" }
+
+test "an app says where its updates are and who signs them" {
+    assert got(with_updates("{ \"key\": \"k\", \"url\": \"https://a.b/d.release\" }"))?.app.updates == .Some(Updates { key: "k", url: "https://a.b/d.release" })
+    assert says(with_updates("{ \"key\": \"k\", \"url\": \"http://a.b\" }"), ["app.updates.url", "https://"]) && says(with_updates("{ \"url\": \"https://a.b\" }"), ["app.updates.key", "nobody signed"])
+}
+
+test "an app with a guest says which modules it has" {
+    assert says(with("\"entry\": { \"model\": \"guest\" }"), ["there is no \"guest\""])
+    assert says(with("\"guest\": { \"modules\": { \"reader\": \"reader_guest\" } }"), ["reader_guest"])
+    assert says(with("\"guest\": { \"modules\": { \"r.wasm\": \"r\" }, \"updates\": { \"url\": \"http://a.b\", \"key\": \"k\" } }"), ["https://"])
+    assert says(with("\"guest\": { \"modules\": { \"r.wasm\": \"r\" }, \"updates\": { \"url\": \"https://a.b\" } }"), ["nobody signed"])
+    let c = got(with("\"entry\": { \"model\": \"guest\" }, \"guest\": { \"modules\": { \"reader.wasm\": \"reader_guest\" }, \"releases\": \"releases\" }"))?
+    let g = c.guest ?? fail Wrong { text: "no guest" }
+    assert c.entry.model == .Guest && g.modules == [Module { file: "reader.wasm", package: "reader_guest" }] && g.releases == .Some("releases") && g.updates is .None
+}
+
+fn Allowed.sentence(a: Allowed, key: str) -> str { for p in a.apple_info { if p.key == key { return p.value.clone() } }; "" }
+
+test "what an app may do, in the words of each system" {
+    let a = allowed(needs(), [Pair { key: "camera", value: "Take profile photos" }, Pair { key: "location", value: "Show local weather" }])
+    assert a.sentence("NSCameraUsageDescription") == "Take profile photos" && a.sentence("NSLocationWhenInUseUsageDescription") == "Show local weather"
+    assert a.sentence("NSPhotoLibraryAddUsageDescription") == "This app accesses your photo library."
+    // Only written when the file has a sentence.
+    assert a.sentence("NSPasteboardUsageDescription").is_empty() && a.sentence("NSDocumentsFolderUsageDescription").is_empty()
+    for s in ["com.apple.security.network.client", "com.apple.security.files.user-selected.read-write", "com.apple.security.device.camera"] { assert a.apple_entitlements.contains(s) }
+    assert a.nfc
+    for s in ["INTERNET", "CAMERA", "RECORD_AUDIO", "BLUETOOTH_CONNECT", "ACCESS_FINE_LOCATION", "NFC", "POST_NOTIFICATIONS", "FOREGROUND_SERVICE"] { assert a.android_permissions.contains("android.permission.$s") }
+    assert a.android_features.contains("android.hardware.camera") && a.android_features.contains("android.hardware.location.gps")
+    for s in ["internetClient", "uap:documentsLibrary", "device:webcam", "device:microphone", "device:bluetooth", "device:location", "device:proximity"] { assert a.windows.contains(s) }
+    assert !a.without_reason.contains("camera") && a.without_reason.contains("microphone") && !a.without_reason.contains("clipboard")
+    assert allowed([], []) == Allowed {}
+}
+
+test "needs that there are not" {
+    assert says(with("\"capabilities\": { \"allow\": [\"camrea\"] }"), ["camrea", "\"camera\"?"])
+    assert says(with("\"capabilities\": { \"reasons\": { \"locaton\": \"x\" } }"), ["locaton", "\"location\"?"])
+}
+
+test "keys for Apple's files stay what they are" {
+    let c = got(with("\"apple\": { \"macos\": { \"info_plist\": { \"Ratio\": 1.5, \"Big\": 5000000000, \"In\": { \"Yes\": true } } } }"))?
+    assert std.json.encode(c.apple.macos.info_plist) == "{\"Ratio\":1.5,\"Big\":5000000000,\"In\":{\"Yes\":true}}"
+    assert says(with("\"apple\": { \"ios\": { \"entitlements\": { \"a\": [null] } } }"), ["apple.ios.entitlements.a[0]", "null"])
+}
+
+const NIGHTLY: str = "\"variant\": { \"nightly\": { \"id_suffix\": \".nightly-1\", \"name_suffix\": \" Nightly\", \"version_suffix\": \"-nightly.1\", \"channel\": \"store\" }, \"bad\": { \"version_suffix\": \"beta\" } }"
+
+fn varied(name: str) -> Config fails { Wrong } { read(with(NIGHTLY))?.variant(name)? }
+
+fn unvaried(name: str) -> str { try { let _ = varied(name)?; "" } catch { Wrong { text } => text.clone() } }
+
+test "a variant changes the id, the name and the version" {
+    let c = varied("nightly")?
+    assert c.app.id == "com.demo.app.nightly-1" && c.app.name == "Demo Nightly" && c.app.version == "0.1.0-nightly.1" && c.app.channel == .Store
+    assert c.android.id == "com.demo.app.nightly_1" && c.linux.startup_wm_class == "com.demo.app.nightly-1"
+    assert unvaried("nope").contains("nightly, bad") && unvaried("bad").contains("0.1.0beta")
+}
+
+test "a server says what it needs, and never a secret" {
+    let c = got(with("\"entry\": { \"server\": \"cmd/server\" }, \"server\": { \"env\": { \"NOTES_PORT\": \"8080\" }, \"secrets\": [\"NOTES_KEY\"], \"formats\": [\"program\", \"tar.gz\"], \"assets\": [\"pages\"], \"private\": [\"server\"] }"))?
+    let s = c.server
+    assert c.entry.server == .Some("cmd/server") && s.env == [Pair { key: "NOTES_PORT", value: "8080" }] && s.secrets == ["NOTES_KEY"] && s.formats == ["program", "tar.gz"] && s.assets == ["pages"] && s.private == ["server"]
+    let plain = got(with("\"entry\": { \"server\": \"cmd/server\" }"))?.server
+    assert plain.env.is_empty() && plain.secrets.is_empty() && plain.formats == ["tar.gz"]
+    assert says(with("\"server\": {}"), ["entry.server"])
+}
+
+fn serving(more: str) -> str { with("\"entry\": { \"server\": \"s\" }, \"server\": { $more }") }
+
+test "what is wrong of a server, without the value" {
+    assert says(serving("\"env\": { \"A-B\": \"1\" }"), ["server.env", "A-B"]) && says(serving("\"env\": { \"PORT\": 1 }"), ["server.env.PORT", "text"])
+    for bad in ["\"secrets\": [\"KEY=hunter2\"]", "\"secrets\": { \"KEY\": \"hunter2\" }", "\"secrets\": [\"KEY\"], \"env\": { \"KEY\": \"hunter2\" }"] { assert says(serving(bad), ["server.secrets"]) && !why(serving(bad)).contains("hunter2") }
+    assert says(serving("\"formats\": [\"deb\"]"), ["server.formats", "program"]) && says(serving("\"assets\": [\"../a\"]"), ["server.assets"]) && says(serving("\"private\": [\"/a\"]"), ["server.private"])
+}
+
+test "a new file can be read again" {
+    let c = got(fresh("My \"App\"", "my-app", "com.example.my-app", false).replace("My \\\"App\\\"", "My App"))?
+    assert c.app.name == "My App" && c.entry.model == .Native && c.entry.macos == .Some("cmd/macos") && c.guest is .None
+    let g = got(fresh("Notes", "notes", "com.example.notes", true))?
+    assert g.entry.model == .Guest && (g.guest ?? fail Wrong { text: "none" }).modules == [Module { file: "notes.wasm", package: "notes_guest" }]
+}
+
+fn in_apple(inner: str) -> str { with("\"apple\": { $inner }") }
+
+test "extensions and the folders that they share" {
+    let c = got("{ $APP, \"apple\": { \"groups\": [\"group.com.demo\"], \"extensions\": { \"share-it\": { \"ios\": \"cmd/share\", \"accepts\": [\"text\"] } } } }")?
+    let e = c.apple.extensions[0].clone()
+    assert c.apple.groups == ["group.com.demo"] && e.key == "share-it" && e.kind == "share" && e.class == "BloodExtension" && e.ios == .Some("cmd/share") && e.macos is .None
+    assert says(in_apple("\"groups\": [\"com.demo\"]"), ["apple.groups", "group.org.example.notes"])
+    assert says(in_apple("\"extensions\": { \"Share\": { \"ios\": \"a\", \"accepts\": [\"text\"] } }"), ["apple.extensions.Share", "small letters"])
+    assert says(in_apple("\"extensions\": { \"share\": { \"accepts\": [\"text\"] } }"), ["for no system"])
+    assert says(in_apple("\"extensions\": { \"share\": { \"ios\": \"a\" } }"), ["accepts", "is missing"])
+    assert says(in_apple("\"extensions\": { \"share\": { \"ios\": \"a\", \"accepts\": [\"txt\"] } }"), ["did you mean \"text\""])
+}
+
+fn guests(more: str) -> str { with("\"guest\": { \"modules\": { \"a.wasm\": \"a_guest\" }, $more }") }
+
+test "the services for guests, each once and with its package" {
+    let text = guests("\"services\": [\"database.Database\"], \"window\": [\"device.Device\"]")
+    let .Some(g) = got(text)?.guest else { assert false; return }
+    assert g.services == ["database.Database"] && g.window == ["device.Device"]
+    let .Some(none) = got(guests("\"needs\": []"))?.guest else { assert false; return }
+    assert none.services.is_empty() && none.window.is_empty()
+    for bad in ["Database", "database.", "database.database", "a.b.C", "a b.C"] { assert says(guests("\"services\": [\"$bad\"]"), ["guest.services", "\"database.Database\""]) }
+    assert says(guests("\"window\": [\"a.B\", \"a.B\"]"), ["guest.window", "twice"]) && says(guests("\"services\": [\"a.B\"], \"window\": [\"a.B\"]"), ["a.B", "any thread"])
+    assert says(guests("\"window\": [\"guest_ui.Pages\"]"), ["every app"])
+}
+
+test "the place of a text, for what is found wrong later" {
+    let text = "{\n  \"a\": \"x.Y\", // \"guest\": \"x.Y\"\n  \"guest\": {\n    \"services\": [\"x.Y\"] }\n}"
+    assert place_of(text, "guest", "x.Y") == .Some("line 4, column 18") && place_of(text, "guest", "x.Z") is .None
+}

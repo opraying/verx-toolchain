@@ -1,0 +1,228 @@
+/// Apps of macOS and iOS: which file lies where, and what their Info.plist says.
+namespace bundles
+
+/// What the Info.plist of an app is made of.
+pub struct AppleInfo {
+    pub name: str
+    pub id: str
+    pub version: str
+    pub build: u32
+    /// The file name of the program.
+    pub slug: str
+    pub min_os: str
+    pub copyright: str
+    /// The keys with which a system asks people for something, each with the reason.
+    pub reasons: Vec<(str, str)>
+    pub has_icon: bool
+}
+
+fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+fn yes(b: bool) -> std.json.Value { .Bool { value: b } }
+
+fn object(move rows: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for (key, value) in rows { o.push(key, value) }
+    (move o).finish()
+}
+
+fn list(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
+
+/// `over` on top of `base`: an object in both is merged, anything else is replaced.
+pub fn merged(base: std.json.Value, over: std.json.Value) -> std.json.Value {
+    match (base, over) {
+        (.Object { keys, values }, .Object { keys: more, values: others }) => {
+            let rows: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() {
+                rows.push((keys[i].clone(), match over.get_view(keys[i]) { .Some(v) => merged(values[i], v), .None => values[i].clone() }))
+            }
+            for i in 0..more.len() { if base.get_view(more[i]) is .None { rows.push((more[i].clone(), others[i].clone())) } }
+            object(move rows)
+        }
+        _ => over.clone()
+    }
+}
+
+fn AppleInfo.common(a: AppleInfo, kind: str = "APPL") -> Vec<(str, std.json.Value)> {
+    let rows: Vec<(str, std.json.Value)> = [
+        ("CFBundleDevelopmentRegion", text("en")), ("CFBundleDisplayName", text(a.name)), ("CFBundleExecutable", text(a.slug)), ("CFBundleIdentifier", text(a.id)),
+        ("CFBundleInfoDictionaryVersion", text("6.0")), ("CFBundleName", text(a.name)), ("CFBundlePackageType", text(kind)), ("CFBundleShortVersionString", text(a.version)),
+        ("CFBundleVersion", text("${a.build}")),
+    ]
+    if !a.copyright.is_empty() { rows.push(("NSHumanReadableCopyright", text(a.copyright))) }
+    for (key, why) in a.reasons { rows.push((key.clone(), text(why))) }
+    rows
+}
+
+/// What the Info.plist of an app for macOS says. `category` is one of `public.app-category.…`, or empty.
+pub fn AppleInfo.mac(a: AppleInfo, category: str) -> std.json.Value {
+    let rows = a.common()
+    rows.push(("LSMinimumSystemVersion", text(a.min_os)))
+    rows.push(("NSHighResolutionCapable", yes(true)))
+    rows.push(("NSPrincipalClass", text("NSApplication")))
+    rows.push(("NSSupportsAutomaticGraphicsSwitching", yes(true)))
+    // Without it malloc keeps what was freed: a gigabyte after a few hundred photos, for the 100 MB that are used.
+    rows.push(("LSEnvironment", object([("MallocSpaceEfficient", text("1"))])))
+    if a.has_icon { rows.push(("CFBundleIconFile", text("${a.slug}.icns"))) }
+    if !category.is_empty() { rows.push(("LSApplicationCategoryType", text(category))) }
+    object(move rows)
+}
+
+pub struct PhoneInfo {
+    pub simulator: bool
+    /// `iphone`, `ipad`.
+    pub devices: Vec<str>
+    /// `portrait`, `portrait-upside-down`, `landscape-left`, `landscape-right`.
+    pub orientations: Vec<str>
+    pub multiple_scenes: bool
+}
+
+/// A program in the package of an app that the system starts, and what it is there for.
+pub struct ExtensionInfo { pub kind: str, pub class: str, pub accepts: Vec<str> }
+
+/// So many things can be shared at once.
+const AT_ONCE: u64 = 100
+
+/// What the Info.plist of an extension says. For an iPhone `phone` is that of the app.
+pub fn AppleInfo.extension(a: AppleInfo, e: ExtensionInfo, phone: Option<PhoneInfo>) -> std.json.Value fails { Wrong } {
+    if e.kind != "share" { fail wrong("\"${e.kind}\" is no kind of extension that is known: share") }
+    let rows = a.common("XPC!")
+    if phone is .Some(p) {
+        rows.push(("MinimumOSVersion", text(a.min_os)))
+        rows.push(("CFBundleSupportedPlatforms", platforms(p)))
+        rows.push(("UIDeviceFamily", families(p)?))
+        rows.push(("UIRequiredDeviceCapabilities", list([text("arm64")])))
+    } else { rows.push(("LSMinimumSystemVersion", text(a.min_os))) }
+    let takes: Vec<(str, std.json.Value)> = []
+    for w in e.accepts {
+        match w {
+            "text" => takes.push(("NSExtensionActivationSupportsText", yes(true)))
+            "url" => takes.push(("NSExtensionActivationSupportsWebURLWithMaxCount", std.json.Value.from_u64(AT_ONCE)))
+            "image" => takes.push(("NSExtensionActivationSupportsImageWithMaxCount", std.json.Value.from_u64(AT_ONCE)))
+            "movie" => takes.push(("NSExtensionActivationSupportsMovieWithMaxCount", std.json.Value.from_u64(AT_ONCE)))
+            "file" => takes.push(("NSExtensionActivationSupportsFileWithMaxCount", std.json.Value.from_u64(AT_ONCE)))
+            _ => fail wrong("\"$w\" is nothing that can be shared: text, url, image, movie or file")
+        }
+    }
+    rows.push(("NSExtension", object([
+        ("NSExtensionPointIdentifier", text("com.apple.share-services")), ("NSExtensionPrincipalClass", text(e.class))
+        ("NSExtensionAttributes", object([("NSExtensionActivationRule", object(move takes))]))
+    ])))
+    object(move rows)
+}
+
+fn orientation(word: str) -> std.json.Value fails { Wrong } {
+    text("UIInterfaceOrientation${match word {
+        "portrait" => "Portrait"
+        "portrait-upside-down" => "PortraitUpsideDown"
+        "landscape-left" => "LandscapeLeft"
+        "landscape-right" => "LandscapeRight"
+        _ => fail wrong("\"$word\" in \"apple.ios.orientations\" is not known: portrait, portrait-upside-down, landscape-left or landscape-right")
+    }}")
+}
+
+fn orientations(words: Vec<str>) -> std.json.Value fails { Wrong } {
+    let out: Vec<std.json.Value> = []
+    for w in words { out.push(orientation(w)?) }
+    list(move out)
+}
+
+fn icon_files(names: Vec<str>) -> std.json.Value {
+    let files: Vec<std.json.Value> = [text(n) for n in names]
+    object([("CFBundlePrimaryIcon", object([("CFBundleIconFiles", list(move files))]))])
+}
+
+fn platforms(p: PhoneInfo) -> std.json.Value { list([text(if p.simulator { "iPhoneSimulator" } else { "iPhoneOS" })]) }
+
+fn families(p: PhoneInfo) -> std.json.Value fails { Wrong } {
+    let out: Vec<std.json.Value> = []
+    for d in p.devices {
+        match d {
+            "iphone" => out.push(std.json.Value.from_u64(1))
+            "ipad" => out.push(std.json.Value.from_u64(2))
+            _ => fail wrong("\"$d\" in \"apple.ios.devices\" is not known: iphone or ipad")
+        }
+    }
+    list(move out)
+}
+
+/// What the Info.plist of an app for iPhone and iPad says. It does not say whether the app encrypts anything
+/// (`ITSAppUsesNonExemptEncryption`): that is a declaration that only its maker can make, in `apple.ios.info_plist`.
+pub fn AppleInfo.phone(a: AppleInfo, p: PhoneInfo) -> std.json.Value fails { Wrong } {
+    let rows = a.common()
+    let devices = families(p)?
+    if p.devices.is_empty() || p.orientations.is_empty() { fail wrong("an app for iOS needs a device in \"apple.ios.devices\" and a way to hold it in \"apple.ios.orientations\"") }
+    rows.push(("CFBundleSupportedPlatforms", platforms(p)))
+    rows.push(("MinimumOSVersion", text(a.min_os)))
+    rows.push(("LSRequiresIPhoneOS", yes(true)))
+    rows.push(("UIDeviceFamily", devices))
+    rows.push(("UIRequiredDeviceCapabilities", list([text("arm64")])))
+    // Without this the app gets a small screen with black bars.
+    rows.push(("UILaunchScreen", object([])))
+    // An iPhone shows no more than 60 frames in a second without it.
+    rows.push(("CADisableMinimumFrameDurationOnPhone", yes(true)))
+    // Which class answers for a scene, the program says when it is asked.
+    rows.push(("UIApplicationSceneManifest", object([("UIApplicationSupportsMultipleScenes", yes(p.multiple_scenes)), ("UISceneConfigurations", object([]))])))
+    rows.push(("UISupportedInterfaceOrientations", orientations(p.orientations)?))
+    let ipad = p.devices.contains("ipad")
+    // An iPad shows only an app that turns every way beside another one.
+    if ipad { rows.push(("UISupportedInterfaceOrientations~ipad", orientations(["portrait", "portrait-upside-down", "landscape-left", "landscape-right"])?)) }
+    if a.has_icon {
+        rows.push(("CFBundleIcons", icon_files(["AppIcon60x60"])))
+        if ipad { rows.push(("CFBundleIcons~ipad", icon_files(["AppIcon60x60", "AppIcon76x76", "AppIcon83.5x83.5"]))) }
+    }
+    object(move rows)
+}
+
+/// The parts of an app for a system of Apple.
+pub struct AppleApp {
+    /// What people see: the folder is `NAME.app`.
+    pub name: str
+    pub slug: str
+    pub program: Source
+    /// The finished Info.plist.
+    pub info: Vec<u8>
+    pub icon: Option<Icon>
+    /// Pictures, guests and whatever else the app reads.
+    pub files: Tree
+    /// `NAME.framework` and libraries.
+    pub frameworks: Tree
+    /// What the name of the folder ends with: `.appex` is a program inside another app, for its `PlugIns`.
+    pub ending: str = ".app"
+}
+
+/// An app for macOS, with `NAME.app` at the top, or an extension.
+pub fn AppleApp.mac(move a: AppleApp) -> Tree fails { Wrong } {
+    one_name("the name of the app", a.name)?
+    one_name("the name of the program", a.slug)?
+    let AppleApp { name, slug, program, info, icon, files, frameworks, ending } = move a
+    let t = Tree.new()
+    t.add("Contents/MacOS/$slug", move program, PROGRAM)?
+    if icon is .Some(i) { t.bytes("Contents/Resources/$slug.icns", i.icns()?)? }
+    t.take(move files, "Contents/Resources")?
+    t.take(move frameworks, "Contents/Frameworks")?
+    t.bytes("Contents/Info.plist", move info)?
+    if ending == ".app" { t.text("Contents/PkgInfo", "APPL????")? }
+    (move t).within("$name$ending")?
+}
+
+/// What only a device has: who may run the app there, and pictures that Xcode has compiled.
+pub struct PhoneParts { pub profile: Option<Source> = .None, pub assets_car: Option<Source> = .None }
+
+/// An app for iOS, with `NAME.app` at the top, or an extension.
+pub fn AppleApp.phone(move a: AppleApp, move more: PhoneParts) -> Tree fails { Wrong } {
+    one_name("the name of the app", a.name)?
+    one_name("the name of the program", a.slug)?
+    let AppleApp { name, slug, program, info, icon, files, frameworks, ending } = move a
+    let PhoneParts { profile, assets_car } = move more
+    let t = Tree.new()
+    t.add(slug, move program, PROGRAM)?
+    if icon is .Some(i) { t.take(i.phone()?, "")? }
+    if move profile is .Some(p) { t.add("embedded.mobileprovision", move p, PLAIN)? }
+    if move assets_car is .Some(c) { t.add("Assets.car", move c, PLAIN)? }
+    t.take(move files, "")?
+    t.take(move frameworks, "Frameworks")?
+    t.bytes("Info.plist", move info)?
+    if ending == ".app" { t.text("PkgInfo", "APPL????")? }
+    (move t).within("$name$ending")?
+}

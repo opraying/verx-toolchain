@@ -1,0 +1,80 @@
+/// The guests of an app: made once, for all systems, and then a file of the app like any other.
+namespace verx
+
+fn guest_tools() -> verx_guest.Tools needs { verx_toolchain.Machine } fails { Failed } {
+    try {
+        // On a Mac Blood finds a clang that can do it by itself.
+        let clang: Option<str> = if verx_toolchain.Machine.host().system is .MacOs { .None } else { .Some(verx_toolchain.find_clang()?) }
+        verx_guest.Tools { blood: verx_toolchain.find_blood()?, wasm_ld: verx_toolchain.find_wasm_linker()?, clang }
+    } catch { t => fail trouble(t) }
+}
+
+/// The name that a package gives itself; empty if there is none in that folder.
+fn package_in(folder: str) -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("$folder/package.blood")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    name_in(text)
+}
+
+/// The name that a `package.blood` says, which may be in the first line of it.
+fn name_in(text: str) -> str {
+    for line in text.split("\n") {
+        let said = line.trim()
+        if said.starts_with("Package {") { said = said[9..said.len()].trim() }
+        if said.starts_with("name:") { let parts = said.split("\""); if parts.len() > 1 { return parts[1].clone() } }
+    }
+    ""
+}
+
+/// Several mistakes are one failure, with all of them in it.
+fn troubles(all: Vec<verx_guest.Trouble>) -> Failed {
+    let lines: Vec<str> = ["${t.what}${if t.fix.is_empty() { "" } else { "\n         ${t.fix}" }}" for t in all]
+    Failed { text: "the guests are not well", hint: std.text.join(lines, "\n       ") }
+}
+
+fn plan_of(p: Project, g: verx_config.Guest, quick: bool, near: Option<Near>) -> verx_guest.Plan needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
+    let folder = whole(p.folder)?
+    let (own, _) = workspace_of(folder)?
+    // The program that checks the guests is written into the workspace if the app has none.
+    let workspace = if near is .Some(n) && g.check is .Some(_) { n.folder.clone() } else { own }
+    let host = package_in("$folder/host")
+    if g.check is .None && host.is_empty() { fail Failed { text: "nothing says what the app has for its guests", hint: "it needs a package in host/, or \"guest.check\"" } }
+    verx_guest.Plan { guest: g.clone(), name: p.config.app.slug.clone(), workspace, out: "$folder/.verx/guest", app: folder.clone(), host, check_folder: "$folder/cmd/check", quick }
+}
+
+/// The guest of an app that is open, as fast as can be: see `verx_guest.remake`.
+fn remake_guest(p: Project, near: Near) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
+    let .Some(g) = p.config.guest else { return .None }
+    try { verx_guest.remake(plan_of(p, g, true, .Some(near.clone()))?, guest_tools()?)? } catch {
+        verx_guest.Troubles { all } => fail troubles(all)
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+}
+
+fn keep_guest_names(folder: str, guest: str, symbols: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let id = verx_guest.id_of(read_all(guest)?) ?? fail Failed { text: "$guest does not say which one it is", hint: "this is a mistake of verx" }
+    let at = "$folder/$SYMBOLS/$id.wasm"
+    try {
+        std.sys.Fs.make_dir_all("$folder/$SYMBOLS")?
+        if !there(at) { std.sys.Fs.write_atomic(at, std.sys.Fs.read(symbols)?)? }
+    } catch { e => fail unwritten(e) }
+    at
+}
+
+/// Makes what `guest.modules` names, if this app has guests, and looks for all that can be said against them.
+/// `keep`: their names stay in `.verx/symbols`, for reports of what is given out.
+fn make_guests(m: Manner, p: Project, quick: bool, near: Option<Near> = .None, keep: bool = false) -> Option<verx_guest.Made> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    if p.config.entry.model is .Native { return .None }
+    if p.config.guest is .Some(g) {
+        for one in g.modules { m.step("guest: making ${one.file} of ${one.package}") }
+        let plan = plan_of(p, g, quick, near)?
+        let made = try { verx_guest.make(plan, guest_tools()?)? } catch {
+            verx_guest.Troubles { all } => fail troubles(all)
+            Failed { text, hint, usage } => fail Failed { text, hint, usage }
+        }
+        for one in made.modules { m.step("guest: ${one.file}, ${one.size} bytes, asks for ${one.needs.len()} of ${one.all} operations") }
+        for n in made.notes { m.step("guest: $n") }
+        if keep { for one in made.modules { m.step("guest: the names for `verx symbolize` are in ${keep_guest_names(whole(p.folder)?, one.path, one.symbols)?}") } }
+        return .Some(made)
+    }
+    fail Failed { text: "\"entry.model\" is \"guest\", but there are no guests", hint: "name them in \"guest.modules\"", usage: true }
+}

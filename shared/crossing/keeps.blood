@@ -1,0 +1,148 @@
+/// What an app knows, handed over to a newer version of itself while it runs: field by field, by name and type, so that a form that is half filled in stays when the code around it changes.
+///
+/// ```blood
+/// @derive(crossing.Keeps)
+/// pub struct Model {
+///     pub form: Form                                       // looked into, if it has `Keeps` too; else it is kept whole, or not at all
+///     @crossing.Keeps(anew: true) pub lists: Book          // begins as `start()` says
+/// }
+/// ```
+///
+/// Every field that is kept has to be `bind.Pack`. What is new in the newer version stays as that made it, and what does not fit is left out and named.
+namespace crossing
+
+/// `name`: the way to the field, `form.age`. `kind`: its type in full, as a sum.
+pub struct Part { pub name: str, pub kind: u64, pub bytes: Vec<u8> }
+
+/// What is taken back, and what became of it.
+pub struct Fitting {
+    parts: Vec<Part>
+    /// Why a part could not be taken, in words.
+    pub lost: Vec<str> = []
+    /// Something was taken as far as it goes: it is good, but not exactly what it was.
+    pub nearly: bool = false
+}
+pub fn Fitting.of(move parts: Vec<Part>) -> Fitting { Fitting { parts } }
+/// Nothing was lost, and nothing is only nearly the same.
+pub fn Fitting.is_whole(f: Fitting) -> bool { f.lost.is_empty() && !f.nearly }
+
+pub struct KeepsAttrs {
+    /// It is not kept: what can be had again, or is of no use to a newer version.
+    pub anew: bool = false
+}
+@deriver(derive_keeps, attrs: KeepsAttrs, uses: [keep_part, take_part, keep_inside, take_inside])
+pub trait Keeps {
+    fn keep(v: Self, at: str, mut to: Vec<Part>)
+    /// `v` is as the newer version begins.
+    fn take_back(mut v: Self, at: str, mut from: Fitting)
+}
+
+pub fn kept<T: Keeps>(v: T) -> Vec<Part> { let out: Vec<Part> = []; Keeps.keep(v, "", mut out); out }
+/// Puts what fits into `v`. The rest of `parts` is lost, and the answer says so.
+pub fn taken<T: Keeps>(mut v: T, move parts: Vec<Part>) -> Fitting {
+    let f = Fitting.of(move parts)
+    Keeps.take_back(mut v, "", mut f)
+    for p in std.mem.take(mut f.parts) { f.lost.push("${p.name} is no longer there") }
+    f
+}
+
+fn inside(at: str, name: str) -> str { if at.is_empty() { name.clone() } else { "$at.$name" } }
+
+pub fn Fitting.rest(mut f: Fitting) -> Vec<Part> { std.mem.take(mut f.parts) }
+/// The part of this name, which is then no longer among them. For a `Keeps` that is written by hand.
+pub fn Fitting.part(mut f: Fitting, name: str) -> Option<Part> {
+    for i in 0..f.parts.len() { if f.parts[i].name == name { return (try f.parts.remove(i)).ok() } }
+    .None
+}
+
+@inline(never) pub fn keep_part<T: bind.Pack>(v: T, at: str, name: str, kind: u64, mut to: Vec<Part>) { let out: Vec<u8> = []; bind.Pack.pack(v, mut out.items); to.push(Part { name: inside(at, name), kind, bytes: move out }) }
+@inline(never) pub fn take_part<T: bind.Pack>(mut v: T, at: str, name: str, kind: u64, mut from: Fitting) {
+    let name = inside(at, name)
+    let .Some(p) = from.part(name) else {
+        // It was a value of one piece before, or looked into: neither fits the other.
+        return
+    }
+    if p.kind != kind { from.lost.push("$name has another type now"); return }
+    match unpacked<T>(p.bytes.view_of()) { .Some(x) => v = move x, .None => from.lost.push("$name cannot be read") }
+}
+/// The same for a `Keeps` that is written by hand: nothing if it is not there or cannot be read, and nobody is told.
+pub fn Fitting.value<T: bind.Pack>(mut f: Fitting, name: str) -> Option<T> from {} { let p = f.part(name)?; unpacked<T>(p.bytes.view_of()) }
+fn unpacked<T: bind.Pack>(bytes: [u8]) -> Option<T> from {} {
+    let r = (try bind.reader(bytes)).ok()?
+    let v: T = bind.Pack.unpack(bytes, mut r) catch { _ => return .None }
+    if (try bind.finished(bytes, r)) is .Err(_) { return .None }
+    .Some(move v)
+}
+pub fn keep_inside<T: Keeps>(v: T, at: str, name: str, mut to: Vec<Part>) { Keeps.keep(v, inside(at, name), mut to) }
+pub fn take_inside<T: Keeps>(mut v: T, at: str, name: str, mut from: Fitting) { Keeps.take_back(mut v, inside(at, name), mut from) }
+
+@budget(max_steps: 20000000)
+pub fn derive_keeps(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields = match info.shape { .Struct { linear: false, fields } => fields, _ => fail std.meta.Refused { field: "", reason: "only a struct is kept field by field: a field of this type is kept whole with `bind.Pack`" } }
+    let keep_part_ = std.meta.declared_use(s, "crossing.keep_part")?
+    let take_part_ = std.meta.declared_use(s, "crossing.take_part")?
+    let keep_inside_ = std.meta.declared_use(s, "crossing.keep_inside")?
+    let take_inside_ = std.meta.declared_use(s, "crossing.take_inside")?
+    let k = Describe.new(s)
+    let (keeps, takes): (Vec<std.meta.Expr>, Vec<std.meta.Expr>) = ([], [])
+    for f in fields {
+        if std.meta.attr_bool(f.attrs, "anew")? { continue }
+        let (v, at_, name, to) = (std.meta.param(mut k.b, 0u32), std.meta.param(mut k.b, 1u32), std.meta.str_lit(mut k.b, f.name), std.meta.param(mut k.b, 2u32))
+        let (v2, at2, name2, from) = (std.meta.param(mut k.b, 0u32), std.meta.param(mut k.b, 1u32), std.meta.str_lit(mut k.b, f.name), std.meta.param(mut k.b, 2u32))
+        let (x, x2) = (std.meta.field_expr(mut k.b, v, f.name), std.meta.field_expr(mut k.b, v2, f.name))
+        if std.meta.has_impl(s, f.ty) {
+            keeps.push(std.meta.push_expr(mut k.b, .Call { callee: keep_inside_, type_args: [f.ty], has_member: false, member: "", args: [read(x), read(at_), read(name), change(to)] }))
+            takes.push(std.meta.push_expr(mut k.b, .Call { callee: take_inside_, type_args: [f.ty], has_member: false, member: "", args: [change(x2), read(at2), read(name2), change(from)] }))
+        } else {
+            let kind = NO_WORDS
+            k.says(f.ty, mut kind, 0)
+            let (n, n2) = (std.meta.u64_lit(mut k.b, kind), std.meta.u64_lit(mut k.b, kind))
+            keeps.push(std.meta.push_expr(mut k.b, .Call { callee: keep_part_, type_args: [f.ty], has_member: false, member: "", args: [read(x), read(at_), read(name), read(n), change(to)] }))
+            takes.push(std.meta.push_expr(mut k.b, .Call { callee: take_part_, type_args: [f.ty], has_member: false, member: "", args: [change(x2), read(at2), read(name2), read(n2), change(from)] }))
+        }
+    }
+    let (body, body2) = (std.meta.block_stmts(mut k.b, keeps), std.meta.block_stmts(mut k.b, takes))
+    std.meta.emit(k.b, [
+        std.meta.ImplFn { name: "keep", overflow: .Default, body },
+        std.meta.ImplFn { name: "take_back", overflow: .Default, body: body2 },
+    ])
+}
+
+/// A type in words, private fields and all: for `Pack` writes those too, in this order and without their names. Another word is another type. Nothing is refused here, for whether it can be
+/// kept says `bind.Pack`.
+struct Describe { s: std.meta.Schema, b: std.meta.Builder, path: Vec<str> = [] }
+fn Describe.new(s: std.meta.Schema) -> Describe { Describe { s: s.clone(), b: std.meta.builder(s) } }
+priv fn Describe.node(k: Describe, ty: std.meta.Ty) -> std.meta.TyNode { if ty.id < k.b.types.len() { k.b.types[ty.id].clone() } else { std.meta.ty_node(k.s, ty) } }
+priv fn Describe.fields(mut k: Describe, fields: [std.meta.Field], mut out: u64, deep: u64) {
+    for f in fields { say(mut out, "${f.name}:"); if f.refined is .Some(r) { say(mut out, "${r.name} ${r.rule} ") }; k.says(f.ty, mut out, deep); say(mut out, ",") }
+}
+fn Describe.says(mut k: Describe, ty: std.meta.Ty, mut out: u64, deep: u64) {
+    match k.node(ty) {
+        .Unit => say(mut out, "()")
+        .Bool => say(mut out, "bool")
+        .Str => say(mut out, "str")
+        .Scalar { kind } => say(mut out, match kind { .U8 => "u8", .U16 => "u16", .U32 => "u32", .U64 => "u64", .I8 => "i8", .I16 => "i16", .I32 => "i32", .I64 => "i64", .F16 => "f16", .F32 => "f32", .F64 => "f64", .Bool => "bool" })
+        .Tuple { items } => { say(mut out, "("); for t in items { k.says(t, mut out, deep + 1); say(mut out, ",") }; say(mut out, ")") }
+        .SelfType => say(mut out, "Self")
+        .Named { def, args } => {
+            let info = std.meta.def_info(k.s, def)
+            let name = info.path.clone()
+            let generic = info.generic_path.clone()
+            say(mut out, name)
+            say(mut out, "<")
+            for a in (if args.is_empty() { info.type_args } else { args }) { k.says(a, mut out, deep + 1); say(mut out, ",") }
+            say(mut out, ">")
+            // It is described where we are inside of it. Those of the standard library are what they are called.
+            if deep > 40 || k.path.contains(name) || name.starts_with("std.") || generic.starts_with("std.") { return }
+            k.path.push(name)
+            match std.meta.instantiated_shape(mut k.b, k.s, def, args) {
+                .Struct { fields, .. } => { say(mut out, "{"); k.fields(fields, mut out, deep + 1); say(mut out, "}") }
+                .Enum { variants, .. } => for v in variants { say(mut out, "|${v.name}("); k.fields(v.fields, mut out, deep + 1); say(mut out, ")") }
+                _ => {}
+            }
+            let _ = k.path.pop() ?? ""
+        }
+        _ => say(mut out, "?")
+    }
+}

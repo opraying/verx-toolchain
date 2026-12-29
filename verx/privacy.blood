@@ -1,0 +1,77 @@
+/// The privacy manifest of an app for Apple's systems, `PrivacyInfo.xcprivacy`.
+///
+/// Why it calls functions that Apple wants explained, its packages say. That it tracks nobody and sends nothing of people away is
+/// written unless `apple.privacy` says otherwise: only the app knows. The program is looked through for calls that nobody explained.
+namespace verx
+
+const FILE_TIMES: str = "NSPrivacyAccessedAPICategoryFileTimestamp"
+
+/// Words that stand in a program that calls such a function: symbols of C and of constants, and the names of methods. The size of a
+/// file counts as its time, for `stat` answers both.
+const EXPLAINED: [(str, str); 27] = [
+    (FILE_TIMES, "_stat"), (FILE_TIMES, "_fstat"), (FILE_TIMES, "_lstat"), (FILE_TIMES, "_fstatat")
+    (FILE_TIMES, "_getattrlist"), (FILE_TIMES, "_fgetattrlist"), (FILE_TIMES, "_getattrlistat"), (FILE_TIMES, "_getattrlistbulk")
+    (FILE_TIMES, "_NSFileModificationDate"), (FILE_TIMES, "_NSFileCreationDate"), (FILE_TIMES, "_NSURLContentModificationDateKey"), (FILE_TIMES, "_NSURLCreationDateKey")
+    ("NSPrivacyAccessedAPICategorySystemBootTime", "_mach_absolute_time"), ("NSPrivacyAccessedAPICategorySystemBootTime", "mach_absolute_time"), ("NSPrivacyAccessedAPICategorySystemBootTime", "systemUptime")
+    ("NSPrivacyAccessedAPICategoryDiskSpace", "_statfs"), ("NSPrivacyAccessedAPICategoryDiskSpace", "_fstatfs"), ("NSPrivacyAccessedAPICategoryDiskSpace", "_statvfs"), ("NSPrivacyAccessedAPICategoryDiskSpace", "_fstatvfs")
+    ("NSPrivacyAccessedAPICategoryDiskSpace", "_NSFileSystemFreeSize"), ("NSPrivacyAccessedAPICategoryDiskSpace", "_NSFileSystemSize"), ("NSPrivacyAccessedAPICategoryDiskSpace", "_NSURLVolumeTotalCapacityKey")
+    ("NSPrivacyAccessedAPICategoryDiskSpace", "_NSURLVolumeAvailableCapacityKey"), ("NSPrivacyAccessedAPICategoryDiskSpace", "_NSURLVolumeAvailableCapacityForImportantUsageKey")
+    ("NSPrivacyAccessedAPICategoryActiveKeyboards", "activeInputModes")
+    ("NSPrivacyAccessedAPICategoryUserDefaults", "NSUserDefaults"), ("NSPrivacyAccessedAPICategoryUserDefaults", "_OBJC_CLASS_$$_NSUserDefaults")
+]
+
+/// What of it a program calls: the kind, and the word that was found.
+fn explained_in(program: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (kind, word) in EXPLAINED {
+        let needle = std.bytes.of_str("\0$word\0")
+        if std.bytes.find(program, 0, program.len, needle.view_of()) < program.len { out.push((kind.clone(), word.clone())) }
+    }
+    out
+}
+
+/// The standard library of Blood asks for the size of the files that an app opens, so every app does.
+fn by_library(called: [(str, str)]) -> bool { for (kind, word) in called { if kind == FILE_TIMES && word.starts_with("_") && word.ends_with("stat") { return true } }; false }
+
+const ACCESSED: str = "NSPrivacyAccessedAPITypes"
+
+/// The manifest, and the kinds that the program calls and nobody explained, each with a word that was found.
+fn privacy_manifest(brought: [verx_config.Access], called: [(str, str)], own: plist.Value) -> (plist.Value, Vec<(str, str)>) {
+    let all = [a.clone() for a in brought]
+    if by_library(called) { add_access(mut all, verx_config.Access { category: FILE_TIMES, reasons: ["C617.1"] }) }
+    if own.at(ACCESSED) is .Some(.List(items)) {
+        for i in items {
+            let reasons: Vec<str> = []
+            if i.at("NSPrivacyAccessedAPITypeReasons") is .Some(.List(given)) { for g in given { if g is .Text(r) { reasons.push(r.clone()) } } }
+            if i.text_at("NSPrivacyAccessedAPIType") is .Some(kind) { add_access(mut all, verx_config.Access { category: kind, reasons }) }
+        }
+    }
+    let none: Vec<plist.Value> = []
+    let out = plist.dict([("NSPrivacyTracking", plist.Value.Flag(false)), ("NSPrivacyTrackingDomains", plist.Value.List(none.clone())), ("NSPrivacyCollectedDataTypes", plist.Value.List(none))])
+    plist.merge(mut out, own)
+    let rows: Vec<plist.Value> = []
+    for a in all {
+        let reasons: Vec<plist.Value> = [plist.Value.Text(r.clone()) for r in a.reasons]
+        rows.push(plist.dict([("NSPrivacyAccessedAPIType", plist.Value.Text(a.category.clone())), ("NSPrivacyAccessedAPITypeReasons", plist.Value.List(reasons))]))
+    }
+    plist.merge(mut out, plist.dict([(ACCESSED, plist.Value.List(rows))]))
+    let open: Vec<(str, str)> = []
+    for (kind, word) in called {
+        let said = false
+        for a in all { if a.category == kind { said = true } }
+        for o in open { if o.0 == kind { said = true } }
+        if !said { open.push((kind.clone(), word.clone())) }
+    }
+    (out, open)
+}
+
+/// The file for this program. Apple asks for reasons everywhere but on the Mac.
+fn privacy_of(m: Manner, p: Project, b: Built) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let program = try { std.sys.Fs.read(b.program)? } catch { e => fail unwritten(e) }
+    let own = if p.config.apple.privacy is .Object { .. } { listed_value(p.config.apple.privacy)? } else { plist.dict([]) }
+    let (list, open) = privacy_manifest(p.privacy, explained_in(program), own)
+    if b.target.family() is .Ios {
+        for (kind, word) in open { m.step("${b.target.name()}: the program uses $word, and Apple's store wants a reason for it: write $kind in the \"privacy\" of the native.json of the package that calls it") }
+    }
+    std.bytes.of_str(try { plist.write_xml(list)? } catch { e => fail Failed { text: "PrivacyInfo.xcprivacy: ${e.why}" } })
+}

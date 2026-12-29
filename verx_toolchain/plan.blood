@@ -1,0 +1,315 @@
+/// What to say to Blood, and what to do before and after it, so that a program for one system is made on another. Only a value: `run.blood` does it.
+namespace verx_toolchain
+
+@derive(Eq, Copy, Show)
+pub enum Product { Program, Library }
+
+pub struct Ask {
+    pub target: Target
+    pub product: Product = .Program
+    pub release: bool = true
+    /// With the names that a crash is read with, for whoever takes them out of the program again. Only for Apple's systems.
+    pub symbols: bool = false
+    /// The oldest system it is to run on; empty for the oldest that Blood and the bindings are for.
+    pub oldest: str = ""
+    /// A folder of this build alone, from the root, for the files of the plan.
+    pub work: str
+    /// A program that needs nothing of the system it is put on, as far as that goes: for a server.
+    pub alone: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Setting { pub name: str, pub value: str }
+
+@derive(Eq, Show)
+pub struct Written { pub path: str, pub text: str, pub runs: bool = false }
+
+pub struct Plan {
+    pub target: Target
+    /// The words behind `blood build PACKAGE`, without the name of what is made.
+    pub args: Vec<str>
+    pub env: Vec<Setting> = []
+    /// Files that must be there, and commands to run after they are written, before Blood.
+    pub files: Vec<Written> = []
+    pub first: Vec<Vec<str>> = []
+    /// How the library that Blood makes becomes a program; none if Blood makes the program.
+    pub ending: Option<Ending> = .None
+    /// What differs from what was asked, for whoever asked.
+    pub notes: Vec<str> = []
+}
+
+/// The last link of an iOS app.
+pub struct Ending {
+    /// The compiler and its first words.
+    pub head: Vec<str>
+    /// The file with `main`, which calls the `app_main` of the package.
+    pub entry: str
+    pub tail: Vec<str>
+    /// The stack of the main thread, for `set_main_stack` after the link and before signing, where the linker cannot set it.
+    pub stack: Option<u64> = .None
+}
+
+const MAIN_C: str = "#include <stdint.h>\nextern int32_t app_main(void);\nint main(void) { return app_main(); }\n"
+
+/// Bionic has copy_file_range from API 34 on, and Blood's library calls it wherever it runs. With this answer it copies in another way.
+const COPY_FILE_RANGE_C: str = "#include <errno.h>\n__attribute__((visibility(\"hidden\"))) long copy_file_range(int from, void *a, int to, void *b, unsigned long n, unsigned flags) { errno = ENOSYS; return -1; }\n"
+
+/// The main thread of an iPhone has 1 MB otherwise, and 8 MB everywhere else, also in the simulator.
+const PHONE_STACK: u64 = 8_388_608
+
+/// Looks for the tools of a target and says how to build with them.
+pub fn plan(ask: Ask) -> Plan needs { Machine } fails { Trouble } {
+    let oldest = if ask.oldest == "" { ask.target.oldest() } else { ask.oldest.clone() }
+    let out = Plan { target: ask.target, args: ["--target", ask.target.name()] }
+    match ask.target.family() {
+        .MacOs => plan_mac(mut out, ask, oldest, find_apple(.Mac)?)?
+        .Ios => {
+            check_libtool()?
+            plan_ios(mut out, ask, oldest, find_apple(if ask.target is .IosArm64 { .Phone } else { .Simulator })?)
+        }
+        .Android => {
+            if ask.target is .AndroidX64 { fail Trouble { what: "Blood 0.0.23 has no target android-x64", fix: "Build for android-arm64; the emulator on a Mac with Apple's processor runs it." } }
+            let ndk = find_ndk()?
+            // The NDK for Linux is made of programs for x64, which another processor cannot run.
+            let host = Machine.host()
+            let other: Option<(str, str)> = if host.system is .Linux && host.arch is .Arm64 { .Some((find_clang()?, resources(ndk)?)) } else { .None }
+            plan_android(mut out, ask, oldest, ndk, other)?
+        }
+        .Linux => {
+            let zig: Option<str> = if ask.alone && !(Machine.host().system is .Windows) { find_zig()? } else { .None }
+            if zig is .Some(z) { plan_linux(mut out, ask, "musl", .Zig { zig: z.clone(), clang: find_clang()? })? } else {
+                if ask.alone { out.notes.push("the program needs glibc: only with zig is it made without any library of the system") }
+                plan_linux(mut out, ask, "gnu.$oldest", find_linux(ask.target.arch())?)?
+            }
+        }
+        .Windows => plan_windows(mut out, ask, find_windows(ask.target.arch())?)?
+        .Wasm => {
+            add(mut out.args, ["--cdylib", "--symbols"])
+            out.env.push(Setting { name: "BLOOD_CC", value: find_clang()? })
+            out.env.push(Setting { name: "BLOOD_WASM_LD", value: find_wasm_linker()? })
+        }
+    }
+    out
+}
+
+fn add(mut to: Vec<str>, words: Vec<str>) { to.append_cloned(words) }
+
+fn mode(mut out: Plan, ask: Ask) {
+    out.args.push(if ask.release { "--release" } else { "--dev" })
+    if ask.product is .Library { add(mut out.args, ["--emit", "cdylib"]) }
+}
+
+fn plan_mac(mut out: Plan, ask: Ask, oldest: str, tools: AppleTools) needs { Machine } fails { Trouble } {
+    if ask.symbols { out.args.push("--symbols") }
+    out.env.push(Setting { name: "MACOSX_DEPLOYMENT_TARGET", value: oldest.clone() })
+    let foreign = tools is .Folder
+    if ask.target is .MacX64 {
+        // Without it Blood's own code generator is asked for a processor that it does not have.
+        add(mut out.args, ["--release", "--lto", "full"])
+        if !ask.release { out.notes.push("macos-x64 is always built as a release: Blood needs --lto full for it, which --dev does not take") }
+        if ask.product is .Library { add(mut out.args, ["--emit", "cdylib"]) }
+    } else if foreign && ask.product is .Library {
+        // Blood links a library without it with /usr/bin/clang, whatever BLOOD_CC says.
+        add(mut out.args, ["--release", "--lto", "full", "--emit", "cdylib"])
+        if !ask.release { out.notes.push("the library for macos-arm64 is built as a release: only with --lto full does Blood link it with BLOOD_CC") }
+    } else { mode(mut out, ask) }
+    if tools is .Folder { sdk, clang } {
+        wrap(mut out, ask.work, [clang.clone(), "-isysroot", sdk.clone(), "-fuse-ld=lld", "-Wl,-adhoc_codesign", "-Wno-unused-command-line-argument"])?
+    }
+}
+
+fn plan_ios(mut out: Plan, ask: Ask, oldest: str, tools: AppleTools) needs { Machine } {
+    let phone = ask.target is .IosArm64
+    if ask.symbols { out.args.push("--symbols") }
+    add(mut out.args, [if ask.release { "--release" } else { "--dev" }, "--emit", "staticlib"])
+    let triple = "arm64-apple-ios$oldest${if phone { "" } else { "-simulator" }}"
+    let entry = Machine.host().join(ask.work, "main.c")
+    out.files.push(Written { path: entry.clone(), text: MAIN_C })
+    let tail: Vec<str> = ["-lobjc", "-Wl,-dead_strip", "-Wl,-dead_strip_dylibs"]
+    let stack: Option<u64> = .None
+    let (sdk, head): (str, Vec<str>) = match tools {
+        .Xcode { sdk } => {
+            if phone { tail.push("-Wl,-stack_size,0x800000") }
+            (sdk.clone(), ["xcrun", "-sdk", (if phone { AppleSdk.Phone } else { AppleSdk.Simulator }).word(), "clang", "-target", triple, "-fobjc-arc"])
+        }
+        .Folder { sdk, clang } => {
+            // lld takes no notice of -stack_size.
+            if phone { stack = .Some(PHONE_STACK) }
+            tail.push("-Wl,-adhoc_codesign")
+            (sdk.clone(), [clang.clone(), "-target", triple, "-isysroot", sdk.clone(), "-fuse-ld=lld", "-fobjc-arc"])
+        }
+    }
+    out.env.push(Setting { name: if phone { "BLOOD_IOS_SDK" } else { "BLOOD_IOS_SIMULATOR_SDK" }, value: sdk })
+    out.ending = .Some(Ending { head, entry, tail, stack })
+}
+
+/// The folder with the headers and libraries of the NDK's own compiler, which any other clang has to be told.
+fn resources(ndk: Ndk) -> str needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    let folder = host.join(ndk.inside, "lib/clang")
+    let versions = Machine.names(folder)
+    if versions.is_empty() { fail Trouble { what: "there is nothing in $folder", fix: "The NDK is cut off: install ndk;$NDK_REVISION again." } }
+    host.join(folder, versions[versions.len() - 1])
+}
+
+fn plan_android(mut out: Plan, ask: Ask, oldest: str, ndk: Ndk, other: Option<(str, str)>) needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    let words: Vec<str> = match other {
+        .None => [host.join(ndk.inside, "bin/${host.program("clang")}")]
+        .Some(o) => [o.0.clone(), "--sysroot=${host.join(ndk.inside, "sysroot")}", "-resource-dir=${o.1}", "--rtlib=compiler-rt", "--unwindlib=libunwind"]
+    }
+    mode(mut out, ask)
+    out.env.push(Setting { name: "ANDROID_NDK_HOME", value: ndk.path.clone() })
+    let source = host.join(ask.work, "copy_file_range.c")
+    let object = host.join(ask.work, "copy_file_range.o")
+    out.files.push(Written { path: source.clone(), text: COPY_FILE_RANGE_C })
+    let compile = words.clone()
+    add(mut compile, ["--target=aarch64-linux-android$oldest", "-Wno-unused-command-line-argument", "-fPIC", "-O2", "-c", source, "-o", object.clone()])
+    out.first.push(compile)
+    add(mut words, ["-Xlinker", object, "-fuse-ld=lld", "-Wno-unused-command-line-argument"])
+    wrap(mut out, ask.work, words)?
+}
+
+/// `library` is the C library as zig names it. To Blood it is glibc also when it is musl: Blood makes the same code for both and asks
+/// while it runs for what only glibc has. Its own target for musl wants a folder with musl instead of zig.
+fn plan_linux(mut out: Plan, ask: Ask, library: str, tools: LinuxTools) needs { Machine } fails { Trouble } {
+    mode(mut out, ask)
+    match tools {
+        .Own => {}
+        .Sysroot { dir, clang } => wrap(mut out, ask.work, [clang.clone(), "--sysroot=$dir", "-fuse-ld=lld", "-Wno-unused-command-line-argument"])?
+        .Zig { zig, clang } => {
+            let path = Machine.host().join(ask.work, "clang")
+            // zig's linker has no words for Blood's link-time optimization, which libraries have by default.
+            if ask.product is .Library { add(mut out.args, ["--lto", "off"]) }
+            out.files.push(Written { path: path.clone(), text: zig_script(zig, clang, "${arch_word(ask.target.arch())}-linux-$library"), runs: true })
+            out.env.push(Setting { name: "BLOOD_CC", value: path })
+        }
+    }
+}
+
+fn plan_windows(mut out: Plan, ask: Ask, tools: WindowsTools) needs { Machine } fails { Trouble } {
+    mode(mut out, ask)
+    match tools {
+        .Installed { clang } => out.env.push(Setting { name: "BLOOD_CC", value: clang.clone() })
+        .Xwin { dir, clang } => {
+            let host = Machine.host()
+            let a = windows_word(ask.target.arch())
+            let words: Vec<str> = [clang.clone(), "-fuse-ld=lld", "-Wno-unused-command-line-argument"]
+            for d in ["crt/include", "sdk/include/ucrt", "sdk/include/um", "sdk/include/shared", "sdk/include/winrt"] { add(mut words, ["-idirafter", host.join(dir, d)]) }
+            for d in ["crt/lib/$a", "sdk/lib/ucrt/$a", "sdk/lib/um/$a"] { words.push("-Wl,/libpath:${host.join(dir, d)}") }
+            wrap(mut out, ask.work, words)?
+        }
+    }
+}
+
+/// Lets Blood start a compiler with some words before its own.
+fn wrap(mut out: Plan, work: str, words: Vec<str>) needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    let path = host.join(work, host.program("clang"))
+    if host.system is .Windows {
+        // Blood starts programs there, no scripts, so a small one is compiled.
+        let source = host.join(work, "clang.c")
+        out.files.push(Written { path: source.clone(), text: starter(words)? })
+        out.first.push([find_clang()?, "-w", "-o", path.clone(), source])
+    } else {
+        out.files.push(Written { path: path.clone(), text: "#!/bin/sh\nexec ${std.text.join([std.os.shell_quote(w) for w in words], " ")} \"$$@\"\n", runs: true })
+    }
+    out.env.push(Setting { name: "BLOOD_CC", value: path })
+}
+
+/// zig knows glibc of any age, but neither LLVM's own files nor some words for the linker that only make a program smaller or
+/// that repeat what zig does. A processor it knows only by its own word for it, which matters where a package has C.
+fn zig_script(zig: str, clang: str, triple: str) -> str {
+    let leaves_out = "--|--target=*|--ld-path=*|-Wl,--no-dependent-libraries|-Wl,--push-state*|-Wl,--pop-state*|-Wl,--icf=*|-Wl,--exclude-libs*|-Wl,-z,nopack-relative-relocs"
+    let lines: Vec<str> = [
+        "#!/bin/sh"
+        "for a; do case $$a in *.ll|*.bc|--version|-print-*|--print-*) exec ${std.os.shell_quote(clang)} -Wno-unused-command-line-argument \"$$@\";; esac; done"
+        "n=$$#"
+        "while [ $$n -gt 0 ]; do"
+        "  a=$$1; shift; n=$$((n-1))"
+        "  case $$a in"
+        "    $leaves_out) ;;"
+        "    -march=x86-64-v*) set -- \"$$@\" \"-mcpu=x86_64_v$${a#-march=x86-64-v}\";;"
+        "    -march=armv8.2-a*) set -- \"$$@\" \"-mcpu=generic+v8_2a$${a#-march=armv8.2-a}\";;"
+        "    *) set -- \"$$@\" \"$$a\";;"
+        "  esac"
+        "done"
+        "exec ${std.os.shell_quote(zig)} cc -target $triple \"$$@\""
+        ""
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// A program for Windows that starts another one with these words before its own.
+fn starter(words: Vec<str>) -> str fails { Trouble } {
+    let units: Vec<str> = []
+    for w in words {
+        if w.contains("\"") { fail Trouble { what: "the path $w has a quotation mark in it", fix: "Move it to a folder without one." } }
+        for u in std.utf16.utf8_to_utf16("\"$w\" ") { units.push("$u") }
+    }
+    "#include <windows.h>\nstatic const wchar_t before[] = { ${std.text.join(units, ", ")}, 0 };\n$STARTER_C"
+}
+
+const STARTER_C: str = """
+int main(void) {
+    const wchar_t *rest = GetCommandLineW();
+    int quoted = 0;
+    while (*rest && (quoted || (*rest != ' ' && *rest != '\t'))) quoted ^= *rest++ == '"';
+    size_t a = lstrlenW(before), b = lstrlenW(rest);
+    wchar_t *line = HeapAlloc(GetProcessHeap(), 0, (a + b + 1) * sizeof *line);
+    if (!line) return 126;
+    lstrcpyW(line, before);
+    lstrcpyW(line + a, rest);
+    STARTUPINFOW how = { sizeof how };
+    PROCESS_INFORMATION it;
+    if (!CreateProcessW(0, line, 0, 0, TRUE, 0, 0, 0, &how, &it)) return 127;
+    WaitForSingleObject(it.hProcess, INFINITE);
+    DWORD code = 125;
+    GetExitCodeProcess(it.hProcess, &code);
+    return (int)code;
+}
+"""
+
+/// The words of the command that builds a package. A library for iOS becomes a program with `Ending.command`.
+pub fn Plan.build(p: Plan, blood: str, package: str, output: str) -> Vec<str> {
+    let out: Vec<str> = [blood.clone(), "build", package.clone()]
+    add(mut out, p.args)
+    add(mut out, ["-o", output.clone()])
+    out
+}
+
+/// The command that makes a program of the library from Blood. `more` are other sources, objects and libraries. `entitlements` is
+/// a file for a section of the program: a simulator reads them there, a device in the signature.
+pub fn Ending.command(e: Ending, library: str, more: [str], frameworks: [str], entitlements: Option<str>, output: str) -> Vec<str> {
+    let out = e.head.clone()
+    add(mut out, [e.entry.clone(), library.clone()])
+    for m in more { out.push(m.clone()) }
+    for f in frameworks { add(mut out, ["-framework", f.clone()]) }
+    add(mut out, e.tail)
+    if entitlements is .Some(file) { out.push("-Wl,-sectcreate,__TEXT,__entitlements,$file") }
+    add(mut out, ["-o", output.clone()])
+    out
+}
+
+const MACHO_64: u32 = 0xFEEDFACF
+const LC_MAIN: u32 = 0x80000028
+
+fn u32_at(b: [u8], at: u64) -> u32 { b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24 }
+
+/// Writes the size of the main thread's stack into a program for iOS. It changes what a signature covers, so sign after it.
+pub fn set_main_stack(mut image: Vec<u8>, size: u64) fails { Trouble } {
+    let n = image.len()
+    if n < 32 || u32_at(image, 0) != MACHO_64 { fail Trouble { what: "the linked program is no 64-bit Mach-O for one processor", fix: "Look at what the linker wrote." } }
+    let at: u64 = 32
+    for _ in 0..u32_at(image, 16) {
+        if at + 8 > n { break }
+        let length = u32_at(image, at + 4).to_u64()
+        if u32_at(image, at) == LC_MAIN && length >= 24 && at + 24 <= n {
+            for i in 0..8 { image[at + 16 + i] = (size >> (8 * i) & 255).to_u8() }
+            return
+        }
+        if length < 8 { break }
+        at += length
+    }
+    fail Trouble { what: "the linked program has no LC_MAIN", fix: "It must be a program with a main, not a library." }
+}

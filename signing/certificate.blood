@@ -1,0 +1,98 @@
+/// What signing needs to know of a certificate. Nothing is refused for being unknown, and no signature is checked.
+namespace signing
+
+struct Certificate {
+    der: Vec<u8>
+    /// Both names and the number as they stand in it: a signature names its certificate by them.
+    issuer: Vec<u8>
+    subject: Vec<u8>
+    serial: Vec<u8>
+    name: str
+    unit: str
+    organization: Option<str>
+    starts: i64
+    ends: i64
+    /// The number that belongs to the key, or nothing if the key is not RSA.
+    modulus: Option<std.bigint.BigInt>
+    /// The OIDs of its extensions. Apple marks with them what a certificate is for.
+    marks: Vec<Vec<u8>>
+}
+
+const NAME: str = "2.5.4.3"
+const ORGANIZATION: str = "2.5.4.10"
+const UNIT: str = "2.5.4.11"
+const RSA_KEY: str = "1.2.840.113549.1.1.1"
+
+fn read_certificate(der: [u8]) -> Certificate fails { SignError } { certificate_of(der) ?? (fail bad("a certificate in it is damaged; export it again")) }
+
+fn certificate_of(src: [u8]) -> Option<Certificate> {
+    let whole = piece_at(src, 0, src.len)?
+    let signed = inside(src, first_in(src, whole)?)?
+    // The version is left out in the oldest ones.
+    let at: u64 = if piece_at(src, first_in(src, whole)?.body, whole.end)?.tag == DER_FIRST { 1 } else { 0 }
+    if signed.len() < at + 6 { return .None }
+    let times = inside(src, signed[at + 3])?
+    if times.len() != 2 { return .None }
+    let marks: Vec<Vec<u8>> = []
+    for p in signed {
+        if p.tag != DER_FOURTH { continue }
+        for e in inside(src, first_in(src, p)?)? {
+            let id = first_in(src, e)?
+            marks.push(src[id.body..id.end].to_vec())
+        }
+    }
+    let subject = signed[at + 4]
+    .Some(Certificate {
+        der: src[0..whole.end].to_vec()
+        issuer: src[signed[at + 2].from..signed[at + 2].end].to_vec()
+        subject: src[subject.from..subject.end].to_vec()
+        serial: src[signed[at].from..signed[at].end].to_vec()
+        name: name_part(src, subject, NAME) ?? ""
+        unit: name_part(src, subject, UNIT) ?? ""
+        organization: name_part(src, subject, ORGANIZATION)
+        starts: time_of(src, times[0])?
+        ends: time_of(src, times[1])?
+        modulus: modulus_of(src, signed[at + 5])
+        marks: marks
+    })
+}
+
+/// One part of a name, such as the common name.
+fn name_part(src: [u8], name: Piece, id: str) -> Option<str> {
+    for set in inside(src, name)? {
+        for pair in inside(src, set)? {
+            let both = inside(src, pair)?
+            if both.len() == 2 && is_oid(src, both[0], id) { return .Some(text_of(src, both[1])) }
+        }
+    }
+    .None
+}
+
+fn text_of(src: [u8], p: Piece) -> str {
+    // BMPString: two bytes for each letter.
+    if p.tag == 0x1E {
+        let units: Vec<u16> = []
+        for i in 0..(p.end - p.body) / 2 { units.push(src[p.body + 2 * i].to_u16() << 8 | src[p.body + 2 * i + 1].to_u16()) }
+        return std.utf16.utf16_to_utf8_lossy(units)
+    }
+    std.text.from_utf8_lossy(src[p.body..p.end])
+}
+
+fn modulus_of(src: [u8], key: Piece) -> Option<std.bigint.BigInt> {
+    let both = inside(src, key)?
+    if both.len() != 2 { return .None }
+    if !is_oid(src, first_in(src, both[0])?, RSA_KEY) { return .None }
+    // A string of bits says first how many of them do not count.
+    number_of(src, first_in(src, piece_at(src, both[1].body + 1, both[1].end)?)?)
+}
+
+fn number_of(src: [u8], p: Piece) -> Option<std.bigint.BigInt> {
+    if p.tag != DER_INTEGER || p.body == p.end || src[p.body] >= 128 { return .None }
+    .Some(std.bigint.BigInt.parse_radix(std.enc.hex_str(src[p.body..p.end]), 16) ?? (return .None))
+}
+
+fn Certificate.has(c: Certificate, mark: str) -> bool {
+    let wanted = oid_bytes(mark)
+    for m in c.marks { if m == wanted { return true } }
+    false
+}

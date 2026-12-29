@@ -1,0 +1,208 @@
+namespace crossing
+
+@derive(Eq, Show)
+pub struct Spot { pub north: f64, pub name: Option<str> }
+@derive(Eq, Show)
+pub enum Wrong { Closed, Far { by: u64, why: str } }
+@derive(Copy, Eq, Show)
+pub struct Unit {}
+@derive(Eq, Show, Wire)
+pub enum Tree { Leaf(i32), Node(str, Vec<Tree>) }
+@derive(Eq, Show, Wire)
+pub struct Secret { priv code: u32, pub all: Vec<u8> }
+@derive(Eq, Show)
+pub struct Plenty { pub a: (u8, i64, str), pub b: Vec<Vec<Option<u32>>>, pub c: Result<bool, Wrong>, pub d: Vec<Unit>, pub e: f32, pub tree: Tree, pub s: Secret, pub t: Vec<(str, f64)> }
+
+@derive(Crosses)
+pub shareable service Places {
+    fn all(near: str, most: u32) -> Vec<Spot> fails { Wrong }
+    fn keep(spots: [Spot], names: [str]) -> u64
+    fn ring()
+    fn store(name: str, bytes: [u8], more: [u8]) -> u64
+    fn echo(p: Plenty) -> Plenty
+    fn swallow(move s: Spot)
+}
+
+test "the numbers of operations stay as they are" {
+    // Guests that are out there know them. One that changes here, though nobody touched the service, would have every guest refused.
+    for (name, id) in [("all", 613068624826551183u64), ("keep", 1579872523525233915), ("store", 78049297604397445)] { assert Places.ops().any({ o => o.name == "crossing.Places.$name" && o.id == id }) }
+}
+
+layer Real: Places {
+    fn all(near: str, most: u32) -> Vec<Spot> fails { Wrong } {
+        if most == 0 { fail Wrong.Far { by: 7, why: near.clone() } }
+        if most == 1 { fail Wrong.Closed }
+        [Spot { north: 1.5, name: .Some(near.clone()) }, Spot { north: -0.0, name: .None }]
+    }
+    fn keep(spots: [Spot], names: [str]) -> u64 { spots.len() * 100 + names.len() }
+    fn ring() {}
+    fn store(name: str, bytes: [u8], more: [u8]) -> u64 { name.len() * 10000 + bytes.len() * 100 + more.len() }
+    fn echo(p: Plenty) -> Plenty { p.clone() }
+    fn swallow(move _s: Spot) {}
+}
+
+/// Both sides in one program.
+layer Here: Line needs { Places } {
+    fn call(ask: [u8], beside: [u8]) -> Vec<u8> {
+        let r = Reader.of(ask.to_vec())
+        let id: u64 = take(mut r) catch { _ => return [] }
+        if !Places.answers(id) { return [] }
+        let out = Places.reply(id, mut r, beside) catch { _ => [] }
+        if r.is_done() { out } else { [] }
+    }
+}
+
+fn plenty() -> Plenty {
+    Plenty { a: (255, -9_000_000_000, "ä\u{1F600}"), b: [[], [.Some(1), .None]], c: .Err(.Far { by: 1, why: "x" }), d: [Unit {}, Unit {}, Unit {}], e: 0.1, tree: .Node("a", [.Leaf(-3), .Node("", [])]), s: Secret { code: 9, all: [1, 0] }, t: [("one", 1.0)] }
+}
+
+test "a service answers from the other side as if it were here" {
+    provide { Real } { provide { Here } { provide { Places.Far } {
+        assert Places.all("x", 3)? == [Spot { north: 1.5, name: .Some("x") }, Spot { north: -0.0, name: .None }]
+        assert (try Places.all("why", 0)) == .Err(.Far { by: 7, why: "why" })
+        assert (try Places.all("x", 1)) == .Err(.Closed)
+        assert Places.keep([Spot { north: 0.0, name: .None }], ["a", "b"]) == 102
+        Places.ring()
+        assert Places.store("ab", [1, 2, 3], [9]) == 20301
+        assert Places.echo(plenty()) == plenty()
+        Places.swallow(Spot { north: 0.0, name: .None })
+    } } }
+}
+
+test "each operation has a name of its own, and a guest that needs more is noticed" {
+    let ops = Places.ops()
+    assert ops.len() == 6 && ops[0].name == "crossing.Places.all"
+    for i in 0..ops.len() { for j in 0..i { assert ops[i].id != ops[j].id } }
+    for o in ops { assert Places.answers(o.id) }
+    assert !Places.answers(1)
+    let asked = ops_of_bytes(bytes_of_ops(ops.view_of()))?
+    assert asked == ops
+    let later = [o.clone() for o in ops if o.name != "crossing.Places.all"]
+    assert missing(asked.view_of(), later.view_of()) == ["crossing.Places.all"]
+    assert missing(later.view_of(), ops.view_of()).is_empty()
+    // The same operation of another build is not simply gone.
+    let other = [Op { name: ops[0].name.clone(), id: ops[0].id ^ 1 }]
+    assert missing(other, ops.view_of()) == ["${ops[0].name} (there is one, but with other types)"]
+}
+
+test "whatever comes from the other side, reading ends well or says that it is damaged" {
+    provide { Real } {
+        let seed = 12345u64
+        for o in Places.ops() {
+            for n in 0u64..400 {
+                let bytes: Vec<u8> = []
+                for _ in 0..n % 60 { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); bytes.push(if seed >> 60 < 9 { 0 } else if seed >> 60 < 13 { 1 } else { (seed >> 33 & 255).to_u8() }) }
+                let r = Reader.of(bytes)
+                let _ = try Places.reply(o.id, mut r, [])
+            }
+        }
+    }
+}
+
+test "a number of the table never means something else later" {
+    let t: Table<str> = Table.new(2)
+    let a = t.add("a") ?? 0
+    let b = t.add("b") ?? 0
+    assert t.add("c").is_none() && t.len() == 2
+    assert t.remove(a) == .Some("a") && t.remove(a).is_none() && t.len() == 1
+    let c = t.add("c") ?? 0
+    assert c != a && !t.has(a) && t.has(c) && t.has(b)
+    assert t.with(c, |mut s: str| { s.len() }) == .Some(1)
+    for made_up in [0u64, 1, 0xffff_ffff, 0xffff_ffff_ffff_ffff, c + 1] { assert !t.has(made_up) || made_up == b }
+}
+
+layer Kept(n: std.sync.Atomic<u64>): Line { fn call(ask: [u8], beside: [u8]) -> Vec<u8> { let r = Reader.of(ask.to_vec()); let id: u64 = take(mut r) catch { _ => 0 }; provide { Real } { let said = Places.reply(id, mut r, beside) catch { _ => [] }; std.sync.Atomic.store(n, said.len(), .Relaxed) }; [] } }
+fn tells(n: std.sync.Atomic<u64>) { provide { Kept(n) } { Places.Tell.store("ab", [1, 2, 3], [9]) } }
+test "what is only told is done as if the answer were read" {
+    let n = std.sync.Atomic.new(0u64)
+    tells(n)
+    assert std.sync.Atomic.load(n, .Relaxed) == 9
+}
+
+/// What an app does that knows of an operation which came later.
+fn counted(n: u64) -> str needs { Places, Offers } {
+    match Places.Try.store("ab", [1, 2, 3], [9]) { .Some(all) => "stored ${all + n}", .None => "kept ${Places.keep([], ["ab"]) + n}" }
+}
+/// Every kind of operation: with failures, with nothing to give back, with one that takes its value.
+fn all_kinds(there: bool) needs { Places, Offers } {
+    assert (try Places.Try.all("x", 3)) == .Ok(if there { .Some([Spot { north: 1.5, name: .Some("x") }, Spot { north: -0.0, name: .None }]) } else { .None })
+    assert (try Places.Try.all("why", 0)) == if there { .Err(Wrong.Far { by: 7, why: "why" }) } else { .Ok(.None) }
+    assert Places.Try.ring().is_some() == there && Places.Try.swallow(Spot { north: 0.0, name: .None }).is_some() == there
+    assert Places.Try.keep([Spot { north: 0.0, name: .None }], ["a", "b"]) == if there { .Some(102) } else { .None }
+    assert Places.Try.echo(plenty()) == if there { .Some(plenty()) } else { .None }
+    assert Places.Has.ring() == there && Places.Has.all() == there
+}
+
+test "an app does something else where an operation is missing" {
+    provide { Real } {
+        provide { Offers.All } { assert counted(1) == "stored 20302"; all_kinds(true) }
+        provide { Offers.Without(Places.ops()) } { all_kinds(false) }
+        provide { Offers.Without([o.clone() for o in Places.ops() if o.name == "crossing.Places.store"]) } { assert counted(1) == "kept 2" && Places.Has.ring() && !Places.Has.store() }
+    }
+}
+
+/// The other side, as `guest_host` is it, with only these operations there.
+layer Some_(ops: Vec<Op>): Line needs { Places } {
+    fn call(ask: [u8], beside: [u8]) -> Vec<u8> {
+        let r = Reader.of(ask.to_vec())
+        let id: u64 = take(mut r) catch { _ => return [] }
+        let has = [o.id for o in ops]
+        if Offers.answers(id) { return offers(has.view_of(), mut r) }
+        let known = Places.answers(id)
+        let real = if known { id } else { asked_of(id) }
+        if !has.contains(real) { return if known { [] } else { without() } }
+        Places.reply(real, mut r, beside) catch { _ => [] }
+    }
+}
+test "a guest tries what its host may not have" {
+    provide { Real } {
+        provide { Some_(Places.ops()) } { provide { Places.Far, Offers.Far } { assert counted(1) == "stored 20302"; all_kinds(true) } }
+        provide { Some_([o.clone() for o in Places.ops() if o.name == "crossing.Places.keep"]) } { provide { Places.Far, Offers.Far } {
+            assert counted(1) == "kept 2" && !Places.Has.all() && Places.Has.keep()
+        } }
+        provide { Some_([]) } { provide { Places.Far, Offers.Far } { all_kinds(false) } }
+    }
+}
+
+/// Does nothing without being noticed.
+layer Untouched: Places {
+    fn all(_near: str, _most: u32) -> Vec<Spot> fails { Wrong } { assert false; [] }
+    fn keep(_spots: [Spot], _names: [str]) -> u64 { assert false; 0 }
+    fn ring() { assert false }
+    fn store(_name: str, _bytes: [u8], _more: [u8]) -> u64 { assert false; 0 }
+    fn echo(p: Plenty) -> Plenty { assert false; p.clone() }
+    fn swallow(move _s: Spot) { assert false }
+}
+test "whether a host answers an operation is seen without doing it" {
+    provide { Untouched } {
+        for o in Places.ops() {
+            assert is_answered(o.id, { id, mut ask, beside => Places.reply(id, mut ask, beside) catch { _ => [] } })
+            // One that was forgotten, one that is always damaged, and one that answers something else.
+            assert !is_answered(o.id, { id, mut ask, beside => if id == o.id { [] } else { Places.reply(id, mut ask, beside) catch { _ => [] } } })
+            assert !is_answered(o.id, { _, mut _ask, _ => [1] })
+        }
+        assert !is_answered(5, { id, mut ask, beside => Places.reply(id, mut ask, beside) catch { _ => [] } })
+    }
+}
+
+@derive(Wire) struct Wide { a: (u64, u64, u64, u64, u64, u64, u64, u64), b: str }
+@derive(Wire) enum Maybe { Nothing, Some(Wide) }
+@derive(Wire) struct Lists { all: Vec<Maybe> }
+
+fn lists(bytes: Vec<u8>, held: u64) -> bool { let r = Reader { bytes: bytes.clone(), held }; let got: Result<Lists, Damaged> = try take(mut r); got is .Ok(_) }
+fn many(bytes: Vec<u8>, held: u64) -> bool { let r = Reader { bytes: bytes.clone(), held }; let got: Result<Vec<Maybe>, Damaged> = try take_many<Maybe>(mut r); got is .Ok(_) }
+test "a short message does not become a hundred times as much memory" {
+    // Each is one byte there, and here it has room for all it could be.
+    let each = std.mem.size_of<Maybe>()
+    assert each > 64
+    let bytes: Vec<u8> = [3, 0, 0, 0, 0, 0, 0]
+    assert lists(bytes, 0) && many(bytes, 0)
+    assert lists(bytes, MOST_HELD - 3 * each) && many(bytes, MOST_HELD - 3 * each)
+    assert !lists(bytes, MOST_HELD - 3 * each + 1) && !many(bytes, MOST_HELD - 3 * each + 1)
+    // From nothing: 3 MB would be more than 256.
+    let n = MOST_HELD / each + 1
+    let long: Vec<u8> = []
+    long.push_u32_le(n.to_u32())
+    for _ in 0..n { long.push(0) }
+    assert !lists(long, 0) && !many(long, 0)
+}

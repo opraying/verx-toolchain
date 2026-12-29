@@ -1,0 +1,110 @@
+/// What Blood and the linker say when a package does not become Wasm, in words that help.
+namespace verx_guest
+
+/// What a guest does in place of a package that is only for the app: the services that it stands behind.
+fn instead(k: Known, name: str) -> str {
+    let there = k.services(name)
+    if k.find(name) is .Some(p) { for d in p.deps { for s in k.services(d) { there.push(s.clone()) } } }
+    if there.is_empty() { return "It is for the app itself. Put what the guest wants of it into a service with @derive(crossing.Crosses), provide its layer Far in the guest, and let the app answer." }
+    "It is for the app itself. In a guest, provide ${std.text.join(["$s.Far" for s in there], ", ")} instead, and let the app answer."
+}
+
+pub fn refused(k: Known, package: str, said: str) -> Troubles {
+    let out = only_native(k, package, said)
+    if !out.is_empty() { return Troubles { all: out } }
+    // Blood names the file and the line itself.
+    let all: Vec<Trouble> = [trouble(said.trim(), "")]
+    for name in missing_services(said) {
+        let p = k.owner(name) ?? continue
+        if k.services(p.name).contains(name) { all.push(trouble("$package uses $name, and nobody provides it there", "The app can answer $name: provide $name.Far in $package, and name $name.ops() in guest_needs.")) }
+    }
+    Troubles { all }
+}
+
+/// Which packages kept a guest from becoming Wasm; none if it was something else.
+fn only_native(k: Known, package: str, said: str) -> Vec<Trouble> {
+    let ways = k.ways(package)
+    let out: Vec<Trouble> = []
+    let files: Vec<str> = []
+    let missing: Vec<str> = []
+    for l in said.split("\n") {
+        let line = l.trim_end().clone()
+        if place_of(line, ": clang exited") is .Some(i) && is_path(line) { let file = line[0..i].clone(); if !files.contains(file) { files.push(file) } }
+        for i in all_of(line, UNDEFINED) {
+            let name = up_to_space(line[i + UNDEFINED.len()..line.len()].clone())
+            if !name.is_empty() && !missing.contains(name) { missing.push(name) }
+        }
+    }
+    files.sort()
+    missing.sort()
+    for file in files {
+        let best: Option<(Package, str)> = .None
+        let most: u64 = 0
+        for way in ways {
+            let p = k.find(end_of(way)) ?? continue
+            if p.folder.len() <= most || file.len() <= p.folder.len() + 1 || !file.starts_with(p.folder) || !is_slash(file.byte(p.folder.len())) { continue }
+            most = p.folder.len()
+            best = .Some((p, arrows(way)))
+        }
+        if best is .Some((p, way)) {
+            let inside = slashes(file[most + 1..file.len()].clone())
+            out.push(trouble("$package cannot become Wasm: ${p.name} has C in it that is not for Wasm ($inside).", "$way\n  ${instead(k, p.name)}"))
+        }
+    }
+    let system: Vec<str> = []
+    let of: Vec<(u64, Vec<str>)> = []
+    for symbol in missing {
+        let bound = " = \"$symbol\""
+        let owner: Option<u64> = .None
+        for w in 0..ways.len() {
+            if owner is .Some { break }
+            let p = k.find(end_of(ways[w])) ?? continue
+            for s in p.sources { if s.text.contains(bound) { owner = .Some(w); break } }
+        }
+        match owner {
+            .None => system.push(symbol.clone())
+            .Some(w) => {
+                let place: Option<u64> = .None
+                for i in 0..of.len() { if of[i].0 == w { place = .Some(i) } }
+                match place { .Some(i) => of[i].1.push(symbol.clone()), .None => of.push((w, [symbol.clone()])) }
+            }
+        }
+    }
+    for (w, symbols) in of {
+        let name = end_of(ways[w])
+        out.push(trouble("$package cannot become Wasm: $name calls ${std.text.join(symbols, ", ")}, which no guest has.", "${arrows(ways[w])}\n  ${instead(k, name)}"))
+    }
+    if !system.is_empty() {
+        out.push(trouble("$package cannot become Wasm: it asks the system for ${std.text.join(system, ", ")}, and a guest has no system.",
+            "That comes from a layer like std.sys.Host or std.tasks.PoolTasks: provide in the guest a service of the app in its place."))
+    }
+    out
+}
+fn up_to_space(s: str) -> str { match place_of(s, " ") { .Some(i) => s[0..i].clone(), .None => s.clone() } }
+fn slashes(s: str) -> str { s.replace("\\", "/").clone() }
+const UNDEFINED: str = "undefined symbol: "
+fn is_slash(b: u8) -> bool { b == '/' || b == '\\' }
+fn is_path(line: str) -> bool { line.starts_with("/") || line.starts_with("\\") || line.len() > 2 && line.byte(1) == ':' && is_slash(line.byte(2)) }
+
+/// `this call needs \`shelf.Shelf\`,`
+fn missing_services(said: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = "this call needs "
+    for i in all_of(said, word) {
+        let from = i + word.len() + 1
+        let end = from
+        while end < said.len() && (is_word(said.byte(end)) || said.byte(end) == '.') { end += 1 }
+        if end > from { let name = said[from..end].clone(); if !out.contains(name) { out.push(name) } }
+    }
+    out.sort()
+    out
+}
+
+/// The functions that a guest has of its host: those of `guest_side`.
+fn line_to_host(k: Known, package: str) -> Vec<str> fails { Trouble } {
+    if !k.inside(package).contains("guest_side") { fail trouble("$package does not use guest_side, so no host can talk to it", "See guest_side: a guest is a package with the functions guest_needs and guest_call") }
+    let out: Vec<str> = []
+    if k.find("guest_side") is .Some(p) { for s in p.sources { for n in host_functions(s.text) { if !out.contains(n) { out.push(n.clone()) } } } }
+    out.sort()
+    out
+}

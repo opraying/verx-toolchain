@@ -1,0 +1,101 @@
+/// Packages of Debian and Ubuntu.
+namespace bundles
+
+/// What a .deb says of itself. The words are those of its control file.
+pub struct Deb {
+    pub package: str
+    pub version: str
+    /// `amd64` or `arm64`.
+    pub arch: str
+    pub maintainer: str
+    /// Each as Debian writes it, such as `libgtk-4-1 (>= 4.10)`.
+    pub depends: Vec<str>
+    /// The first line is the short one.
+    pub description: str
+}
+
+/// The name that Debian allows for an app with this file name.
+pub fn deb_name(slug: str) -> str fails { Wrong } {
+    let name = slug.lower().replace("_", "-").replace(" ", "-")
+    try { check_name(name)? } catch { _ => fail wrong("\"$slug\" cannot name a package for Debian: give the app a slug of two or more of a-z, 0-9, - in \"app.slug\", with a letter or digit first") }
+    name
+}
+
+fn check_name(name: str) fails { Wrong } {
+    let ok = name.len() >= 2 && std.text.is_ascii_alnum(name.byte(0))
+    for b in std.bytes.of_str(name) { if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' || b == '+' || b == '.') { ok = false } }
+    if !ok { fail wrong("\"$name\" cannot name a package for Debian: it takes two or more of a-z, 0-9, + - . with a letter or digit first") }
+}
+
+fn one_line(what: str, s: str) fails { Wrong } {
+    if s.trim().is_empty() { fail wrong("a .deb needs $what") }
+    for b in std.bytes.of_str(s) { if b < 32 || b == 127 { fail wrong("$what has to be one line of text") } }
+}
+
+/// The control file. `size` is what the files take, in bytes.
+fn Deb.control(d: Deb, size: u64) -> str fails { Wrong } {
+    check_name(d.package)?
+    one_line("a version (\"app.version\")", d.version)?
+    let plain = std.text.is_ascii_digit(d.version.byte(0))
+    for b in std.bytes.of_str(d.version) { if !(std.text.is_ascii_alnum(b) || b == '.' || b == '+' || b == '-' || b == '~') { plain = false } }
+    if !plain { fail wrong("\"${d.version}\" cannot be the version of a .deb: it starts with a digit, and has only letters, digits and . + - ~ (\"app.version\")") }
+    if d.arch != "amd64" && d.arch != "arm64" { fail wrong("\"${d.arch}\" is no processor that a .deb is made for: amd64 or arm64") }
+    one_line("someone who maintains it (\"linux.maintainer\": \"Name <address>\")", d.maintainer)?
+    let lines = d.description.trim().split("\n")
+    one_line("a description (\"app.description\")", lines[0])?
+    for x in d.depends {
+        one_line("no empty dependency (\"linux.depends\")", x)?
+        if x.contains(",") { fail wrong("\"$x\" in \"linux.depends\" is more than one package: write each as an item of the list") }
+    }
+    let kib = if size == 0 { 1 } else { (size + 1023) / 1024 }
+    let out = "Package: ${d.package}\nVersion: ${d.version}\nArchitecture: ${d.arch}\nMaintainer: ${d.maintainer.trim()}\nInstalled-Size: $kib\n"
+    if !d.depends.is_empty() { out.push("Depends: ${std.text.join(d.depends, ", ")}\n") }
+    out.push("Section: misc\nPriority: optional\nDescription: ${lines[0].trim()}\n")
+    for i in 1..lines.len() {
+        let line = lines[i].trim_end()
+        out.push(if line.is_empty() { " .\n" } else { " $line\n" })
+    }
+    out
+}
+
+/// The 60 bytes before a member of an `ar` archive.
+fn ar_header(name: str, size: u64) -> str {
+    let head = ""
+    head.push_pad_end(name, 16, std.text.Char(32))
+    head.push("0           0     0     100644  ")
+    head.push_pad_end("$size", 10, std.text.Char(32))
+    head.push("`\n")
+    head
+}
+
+/// The tree as a .deb at `path`. Its top is the top of the machine: `usr/bin/NAME` and so on.
+pub fn Tree.write_deb(t: Tree, deb: Deb, path: str) needs { std.sys.Fs } fails { Wrong } {
+    t.whole()?
+    let sums = ""
+    let size = 0u64
+    for item in t.all {
+        if item.source is .Link { .. } || item.source is .Folder { continue }
+        let data = item.load()?
+        size += data.len()
+        for b in std.crypto.md5(data) { sums.push_hex_u64(b.to_u64(), 2) }
+        sums.push("  ${item.path}\n")
+    }
+    let control = Tree.new()
+    control.text("control", deb.control(size)?)?
+    control.text("md5sums", sums)?
+    whole_file(path, |fd| {
+        put(fd, "!<arch>\n${ar_header("debian-binary", 4)}2.0\n", path)?
+        member(fd, "control.tar.gz", control, 72, path)?
+        let at = try { std.sys.Fs.size(fd)? } catch { e => fail failed("read", path, e) }
+        member(fd, "data.tar.gz", t, at, path)?
+    })?
+}
+
+/// One of the two archives in it. Its header, at `at`, says how long it is, so it is written again when that is known.
+fn member(fd: std.os.Fd, name: str, t: Tree, at: u64, path: str) needs { std.sys.Fs } fails { Wrong } {
+    put(fd, ar_header(name, 0), path)?
+    t.tar_into(fd, tar.Writer.for_format(.Gnu, tar.Options.raw()), "./", "root", true, path)?
+    let end = try { std.sys.Fs.size(fd)? } catch { e => fail failed("read", path, e) }
+    let _ = try { std.sys.Fs.write_at(fd, at, ar_header(name, end - at - 60))? } catch { e => fail failed("write", path, e) }
+    if end % 2 == 1 { put(fd, "\n", path)? }
+}

@@ -1,0 +1,107 @@
+namespace signing
+
+test "what is read off a program is what it was signed with" {
+    provide { std.sys.Host } {
+        assert look(arm())? == [Program { processor: "arm64", system: "macos", oldest: "15.0", sdk: "27.2", uuid: "01020304-0506-0708-090a-0b0c0d0e0f10", is_library: false, signature: .None }]
+        let plain = look(sign_file("tool", join_fat([arm(), intel()])?, Options {})?)?
+        assert plain.len() == 2 && plain[speaking(plain)].processor == "arm64"
+        for p in plain {
+            let .Some(s) = p.signature else { fail bad("no signature") }
+            assert s.names.is_empty() && s.team == "" && !s.hardened && s.rights.is_empty() && !s.in_der && s.identifier.starts_with("tool-") && s.cdhash.len() == 40
+        }
+        let rights: Vec<Rights> = [Rights { path: "", xml: std.bytes.of_str(RIGHTS) }]
+        for row in [("apple", "Apple Development: Jo Test (PERSON0001)", "9TESTTEAM1", 3u64), ("developer_id", "Developer ID Application", "TESTTEAM02", 3u64), ("own", "Test Own", "", 1u64)] {
+            let made = look(sign_file("tool.x", arm(), Options { hardened: true, rights: [Rights { path: "", xml: std.bytes.of_str(RIGHTS) }], identity: .Some(identity(row.0)?) })?)?
+            let .Some(s) = made[0].signature else { fail bad("no signature") }
+            assert s.names.len() == row.3 && s.names[0].starts_with(row.1) && s.team == row.2 && s.hardened && s.in_der && s.rights == rights[0].xml && s.identifier == "tool"
+        }
+        // Apple's tools leave the lengths of the outer values open.
+        let message = provide { NoStamps } { cms_of(identity("apple")?, b"x")? }
+        let whole = piece_at(message, 0, message.len()) ?? (fail bad("no message"))
+        let open: Vec<u8> = [0x30u8, 0x80]
+        open.push_bytes(message.view_of()[whole.body..whole.end])
+        open.push_bytes([0u8, 0])
+        assert names_in(open) == names_in(message) && (names_in(open) ?? []).len() == 3
+        for n in 0..message.len() { assert names_in(message.view_of()[0..n]) is .None }
+    }
+}
+
+test "the code of an app, and the entitlements that each had" {
+    let files = mac_app()
+    let _ = sign_bundle(mut files, Options { hardened: true, rights: [Rights { path: "Contents/PlugIns/Share.appex", xml: std.bytes.of_str(RIGHTS) }] })?
+    let all = code_in(mut files)?
+    let paths: Vec<str> = [c.path.clone() for c in all]
+    assert paths[0] == "" && paths.len() == 5
+    for p in ["Contents/Frameworks/Inner.framework", "Contents/Frameworks/libplain.1.dylib", "Contents/MacOS/helper", "Contents/PlugIns/Share.appex"] { assert paths.contains(p) }
+    for c in all {
+        let .Some(s) = c.signature else { fail bad("no signature") }
+        assert s.hardened && c.is_library == c.path.contains("Frameworks") && s.rights.is_empty() != c.path.ends_with(".appex")
+    }
+    assert all[0].program == "Contents/MacOS/Demo" && all[0].info == .Some("Contents/Info.plist")
+}
+
+/// The program of the other tests with names for what is in its section: `_first` at its start, `second` 0x40 behind it.
+fn named_program() -> Vec<u8> {
+    let b = std.bytes.Bytes.from_vec(library())
+    let end = 32 + (binfmt.u32_le(b.view_of(), 20) ?? 0).to_u64()
+    b.put_u32_le(16, (binfmt.u32_le(b.view_of(), 16) ?? 0) + 2)
+    b.put_u32_le(20, (binfmt.u32_le(b.view_of(), 20) ?? 0) + 24 + 16)
+    let words: [u32; 10] = [binfmt.LC_SYMTAB, 24, 0x1000, 4, 0x1100, 64, STARTS, 16, 0x1200, 8]
+    for i in 0..10u64 { b.put_u32_le(end + 4 * i, words[i]) }
+    // Where the text is, the kind, the section, the address. The third is of another library, the last a mark for debuggers.
+    let rows: [(u32, u8, u8, u64); 4] = [(1, 0x0F, 1, 0x1_0000_0800), (8, 0x0E, 1, 0x1_0000_0840), (15, 0x01, 0, 0), (22, 0x24, 1, 0x1_0000_0850)]
+    for i in 0..4u64 {
+        b.put_u32_le(0x1000 + 16 * i, rows[i].0)
+        b.put_u32_le(0x1004 + 16 * i, rows[i].1.to_u32() | rows[i].2.to_u32() << 8)
+        b.put_u64_le(0x1008 + 16 * i, rows[i].3)
+    }
+    let out = b.into_vec()
+    let text = b"\0_first\0second\0_other\0_mark\0"
+    for i in 0..text.len { out[0x1100 + i] = text[i] }
+    // Functions begin 0x800, 0x840 and 0x880 behind the start; the last one has no name.
+    let starts: [u8; 5] = [0x80, 0x10, 0x40, 0x40, 0]
+    for i in 0..5u64 { out[0x1200 + i] = starts[i] }
+    out
+}
+
+test "addresses get the name of the function that they are in, or none" {
+    let uuid = "01020304-0506-0708-090a-0b0c0d0e0f10"
+    let got = names_at(named_program(), uuid, [0x800, 0x83F, 0x840, 0x85C, 0x880, 0x8FF, 0x900, 0x10, 0x10000])?
+    assert got[0] == .Some(Spot { name: "first", past: 0 }) && got[1] == .Some(Spot { name: "first", past: 0x3F })
+    assert got[2] == .Some(Spot { name: "second", past: 0 }) && got[3] == .Some(Spot { name: "second", past: 0x1C })
+    // Behind a function without a name, and outside of the code.
+    for i in 4..9 { assert got[i] is .None }
+    assert (try { let _ = names_at(named_program(), "x", [0])?; "" } catch { SignError { why, .. } => why }).contains("UUID")
+    // Without a table there are no names, and that is no error.
+    assert names_at(library(), uuid, [0x800])? == [.None]
+}
+
+test "what cannot be checked is not called broken" {
+    provide { std.sys.Host } {
+        let files = mac_app()
+        files.push(Entry { path: "Contents/PlugIns/Data.bundle/Contents/Info.plist", content: .File(std.bytes.of_str("<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>a.b</string></dict></plist>")) })
+        let found = verify_bundle(mut files)
+        assert found.any({ p => p.path == "Contents/PlugIns/Data.bundle" && p.is_open() }) && found.any({ p => p.path == "Contents/MacOS/Demo" && !p.is_open() })
+
+        // A link from a plugin into the app around it leads somewhere, one to nothing does not.
+        for row in [("../../../../Resources", true), ("../../../../None", false)] {
+            let linked = mac_app()
+            let _ = sign_bundle(mut linked, Options {})?
+            linked.push(link("Contents/PlugIns/Share.appex/Contents/Resources/up", row.0))
+            let said = verify_bundle(mut linked)
+            assert said.any({ p => p.why.starts_with("a link to") }) != row.1
+        }
+
+        // Another build of a plugin by the same team fits into the app, one of someone else does not.
+        for row in [("developer_id", true), ("apple", false)] {
+            let app = mac_app()
+            let _ = sign_bundle(mut app, Options { identity: .Some(identity("developer_id")?) })?
+            let newer = mac_app()
+            let _ = sign_bundle(mut newer, Options { hardened: true, identity: .Some(identity(row.0)?) })?
+            let base = "Contents/PlugIns/Share.appex/"
+            for e in newer { if e.path.starts_with(base) && e.content is .File(b) { set(mut app, e.path, .File(b.clone())) } }
+            let left = verify_bundle(mut app)
+            assert left.len() == 1 && left[0].path == "Contents/PlugIns/Share.appex" && left[0].is_open() == row.1
+        }
+    }
+}

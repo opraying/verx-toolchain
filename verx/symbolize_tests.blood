@@ -1,0 +1,72 @@
+namespace verx
+
+const TINY: str = "01020304-0506-0708-090a-0b0c0d0e0f10"
+
+fn ips(uuid: str) -> str {
+    "{\"app_name\":\"demo\",\"bug_type\":\"309\"}\n{\"faultingThread\":1,\"threads\":[{\"frames\":[{\"imageOffset\":1,\"imageIndex\":0}]},{\"triggered\":true,\"frames\":[{\"imageOffset\":2052,\"imageIndex\":0},{\"imageOffset\":2112,\"imageIndex\":0},{\"imageOffset\":2120,\"imageIndex\":0},{\"imageOffset\":32,\"symbol\":\"start\",\"symbolLocation\":8,\"imageIndex\":1}]}],\"usedImages\":[{\"name\":\"demo\",\"uuid\":\"$uuid\",\"base\":4362076160},{\"name\":\"dyld\",\"uuid\":\"x\",\"base\":4096}]}"
+}
+
+fn names(frames: Vec<Frame>) -> Vec<str> { ["${f.module} ${f.name}" for f in frames] }
+
+fn refused(log: str, known: Vec<u8>) -> str { try { let _ = named_frames(log, known, "x/demo")?; "" } catch { f => "${f.text}; ${f.hint}" } }
+
+test "a report of macOS gets the names of the program" {
+    let (frames, notes) = named_frames(ips(TINY), tiny_program(1), "x/demo")?
+    // The second is the address behind a call that is the last thing in `first`: it still belongs there.
+    assert names(frames) == ["demo first + 4", "demo first + 64", "demo second + 8", "dyld start + 8"] && notes.is_empty()
+    assert frames[0].address == 0x1_0400_0804 && frames[0].thread == "1"
+    let v = std.json.Value.parse(frames_json(frames, notes))?
+    assert v.get("count")?.as_u64() == .Some(4) && v.get("frames")?.at(2)?.get("resolved_symbol")?.as_str() == .Some("second + 8")
+    assert frames_text(frames).contains("#0 0x0000000104000804 demo first + 4")
+}
+
+test "names of another build are refused" {
+    let said = refused(ips("ffffffff-0506-0708-090a-0b0c0d0e0f10"), tiny_program(1))
+    assert said.contains("was not built together") && said.contains(TINY)
+    assert refused("{}", tiny_program(1)).contains("no crash that verx can read") && refused("x", b"\x7fELF".to_vec()).contains("Android, Linux and Windows")
+}
+
+test "a report as text, with the list of its modules or without" {
+    let lines = "Thread 0 Crashed:\n0   demo   0x0000000104000804 0x104000000 + 2052\n1   demo   0x0000000104000848 main + 12\n2   My Lib 0x0000000000001000 0x1000 + 0\n\nBinary Images:\n0x104000000 - 0x104003fff demo arm64 <0102030405060708090a0b0c0d0e0f10> /x/demo\n"
+    let (frames, _) = named_frames(lines, tiny_program(1), "x/demo")?
+    assert names(frames) == ["demo first + 4", "demo second + 8", "My Lib "]
+    let (short, _) = named_frames("0 demo 0x104000804 0x104000000 + 2052\n", tiny_program(1), "x/demo.dSYM")?
+    assert names(short) == ["demo first + 4"]
+    let (none, _) = named_frames("nothing here", tiny_program(1), "x/demo")?
+    assert frames_text(none) == "No crash frames found."
+}
+
+test "a module may have spaces in its name" {
+    let lines = "0  My Notes  0x0000000104000804 0x104000000 + 2052\n1  My Lib  0x0000000204000010 main + 1\n\nBinary Images:\n0x104000000 - 0x104003fff My Notes <${TINY}>\n0x204000000 - 0x204003fff +My Lib (1.0 - 2) <ffffffff-0506-0708-090a-0b0c0d0e0f10> /x/My Lib"
+    let (frames, _) = named_frames(lines, tiny_program(1), "x/$TINY.dSYM")?
+    assert names(frames) == ["My Notes first + 4", "My Lib main + 1"] && frames[1].uuid.starts_with("ffffffff") && frames[1].offset == .Some(16)
+}
+
+test "the names of a release are found by the UUID in the report" {
+    provide { std.sys.MemFs } {
+        let missing = try { kept_names("/app", ips(TINY))? } catch { f => f.text }
+        assert missing.contains("the names of nothing in this report")
+        std.sys.Fs.make_dir_all("/app/.verx/symbols/$TINY.dSYM")?
+        std.sys.Fs.make_dir_all("/app/.verx/symbols/ffffffff-0506-0708-090a-0b0c0d0e0f10.dSYM")?
+        assert kept_names("/app", ips(TINY))? == "/app/.verx/symbols/$TINY.dSYM"
+    }
+}
+
+test "the names of a guest are found by what the report calls it" {
+    assert guest_said("The guest ended\nguest 00112233445566ff: Unreachable in function 12") == .Some("00112233445566ff")
+    assert guest_said("guest 00112233445566FF: x") is .None && guest_said("guest: x, guest 12: y, guest ") is .None
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/.verx/symbols")?
+        std.sys.Fs.write("/app/.verx/symbols/00112233445566ff.wasm", b"x".to_vec())?
+        assert kept_names("/app", "guest 00112233445566ff: Unreachable in function 12")? == "/app/.verx/symbols/00112233445566ff.wasm"
+    }
+}
+
+test "the functions of a guest get their names by number" {
+    // A section "name" with the names of the functions 1 and 300.
+    let known = b"\0asm\x01\0\0\0\x00\x12\x04name\x01\x0b\x02\x01\x02ab\xac\x02\x03c.d".to_vec()
+    let (frames, _) = named_frames("bad code at 7 in function 300\n  at wasm-function[1]:0x44\nfunction 9, functions 1", known, "g.symbols.wasm")?
+    assert names(frames) == ["guest c.d", "guest ab", "guest "] && frames[0].address == 300
+    assert frames_text(frames).contains("#2 function 9 guest <unresolved>")
+    assert refused("function 1", tiny_guest()).contains("has no names in it")
+}

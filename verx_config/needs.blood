@@ -1,0 +1,87 @@
+/// What an app may do, said once in the file, in the words of each system.
+namespace verx_config
+
+@derive(Eq, Show)
+pub struct Pair { pub key: str, pub value: str }
+
+/// The words of the systems. The apple entitlements all have the value true, but for `nfc`, whose value is the list NDEF, TAG.
+@derive(Eq, Show)
+pub struct Allowed {
+    /// Keys of Info.plist with the sentence that the system shows.
+    pub apple_info: Vec<Pair> = []
+    pub apple_entitlements: Vec<str> = []
+    pub nfc: bool = false
+    pub android_permissions: Vec<str> = []
+    /// What a device may lack: the app is offered to it all the same.
+    pub android_features: Vec<str> = []
+    pub windows: Vec<str> = []
+    /// Those for which the user is shown a sentence of ours, because the file has none.
+    pub without_reason: Vec<str> = []
+}
+
+struct Word {
+    name: str
+    apple: Vec<str> = []
+    /// Keys that need a sentence, and ours if the file has none. With no sentence of ours the key is only written if the file has one.
+    info: Vec<str> = []
+    says: str = ""
+    android: Vec<str> = []
+    feature: str = ""
+    windows: Vec<str> = []
+}
+
+/// The names that `capabilities.allow` takes.
+pub fn needs() -> Vec<str> { [w.name.clone() for w in words()] }
+
+fn words() -> Vec<Word> {
+    [
+        Word { name: "network.client", apple: ["com.apple.security.network.client"], android: ["INTERNET", "ACCESS_NETWORK_STATE"], windows: ["internetClient"] }
+        Word { name: "network.server", apple: ["com.apple.security.network.server"], android: ["INTERNET"], windows: ["privateNetworkClientServer"] }
+        Word { name: "network.local", apple: ["com.apple.security.network.client"], info: ["NSLocalNetworkUsageDescription"], says: "This app discovers and connects to devices on your local network.", android: ["INTERNET", "ACCESS_WIFI_STATE", "CHANGE_WIFI_MULTICAST_STATE"], windows: ["privateNetworkClientServer"] }
+        Word { name: "fs.user_selected", apple: ["com.apple.security.files.user-selected.read-write"], info: ["NSDocumentsFolderUsageDescription"], windows: ["uap:documentsLibrary"] }
+        Word { name: "camera", apple: ["com.apple.security.device.camera"], info: ["NSCameraUsageDescription"], says: "This app requires access to the camera.", android: ["CAMERA"], feature: "camera", windows: ["device:webcam"] }
+        Word { name: "microphone", apple: ["com.apple.security.device.audio-input"], info: ["NSMicrophoneUsageDescription"], says: "This app requires access to the microphone.", android: ["RECORD_AUDIO"], feature: "microphone", windows: ["device:microphone"] }
+        Word { name: "recorder", apple: ["com.apple.security.device.audio-input"], info: ["NSScreenCaptureUsageDescription"], says: "This app requires screen and audio recording access.", android: ["RECORD_AUDIO", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PROJECTION"], feature: "microphone" }
+        Word { name: "screen_recording", info: ["NSScreenCaptureUsageDescription"], says: "This app requires screen recording access.", android: ["FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PROJECTION"] }
+        Word { name: "photos", info: ["NSPhotoLibraryUsageDescription", "NSPhotoLibraryAddUsageDescription"], says: "This app accesses your photo library.", android: ["READ_MEDIA_IMAGES"], windows: ["uap:picturesLibrary"] }
+        Word { name: "bluetooth", apple: ["com.apple.security.device.bluetooth"], info: ["NSBluetoothAlwaysUsageDescription"], says: "This app uses Bluetooth to connect to nearby devices.", android: ["BLUETOOTH_CONNECT", "BLUETOOTH_SCAN"], feature: "bluetooth", windows: ["device:bluetooth"] }
+        Word { name: "location", apple: ["com.apple.security.personal-information.location"], info: ["NSLocationWhenInUseUsageDescription"], says: "This app uses your location.", android: ["ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION"], feature: "location.gps", windows: ["device:location"] }
+        Word { name: "nfc", info: ["NFCReaderUsageDescription"], says: "This app uses NFC to scan tags.", android: ["NFC"], feature: "nfc", windows: ["device:proximity"] }
+        Word { name: "notifications", android: ["POST_NOTIFICATIONS"] }
+        Word { name: "secrets" }
+        Word { name: "clipboard", info: ["NSPasteboardUsageDescription"] }
+        Word { name: "speech", info: ["NSSpeechRecognitionUsageDescription"], android: ["RECORD_AUDIO"] }
+        Word { name: "face_id", info: ["NSFaceIDUsageDescription"], android: ["USE_BIOMETRIC"] }
+    ]
+}
+
+fn add(mut to: Vec<str>, s: str) { if !to.contains(s) { to.push(s.clone()) } }
+
+fn reason(reasons: Vec<Pair>, name: str) -> Option<str> {
+    for r in reasons { if r.key == name && !r.value.is_empty() { return .Some(r.value.clone()) } }
+    .None
+}
+
+/// These needs in the words of each system. The names were checked when the file was read.
+pub fn allowed(allow: Vec<str>, reasons: Vec<Pair>) -> Allowed {
+    let out = Allowed {}
+    for w in words() {
+        if !allow.contains(w.name) { continue }
+        for s in w.apple { add(mut out.apple_entitlements, s) }
+        for s in w.android { add(mut out.android_permissions, "android.permission.$s") }
+        for s in w.windows { add(mut out.windows, s) }
+        if !w.feature.is_empty() { add(mut out.android_features, "android.hardware.${w.feature}") }
+        if w.name == "nfc" { out.nfc = true }
+        if w.info.is_empty() { continue }
+        let said = reason(reasons, w.name)
+        if said is .None && !w.says.is_empty() { out.without_reason.push(w.name.clone()) }
+        let sentence = said ?? w.says.clone()
+        if sentence.is_empty() { continue }
+        for key in w.info {
+            let there = false
+            for p in out.apple_info { if p.key == key { there = true } }
+            if !there { out.apple_info.push(Pair { key: key.clone(), value: sentence.clone() }) }
+        }
+    }
+    out
+}

@@ -1,0 +1,61 @@
+/// Which of two versions is newer: of apps as Semantic Versioning says, of systems part by part.
+namespace updates
+
+@derive(Eq, Show)
+pub struct Version { pub major: u64, pub minor: u64, pub patch: u64, pub early: Vec<str> = [] }
+
+fn number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 15 { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        n = n * 10 + (b - 48u8).to_u64()
+    }
+    .Some(n)
+}
+
+fn system_parts(text: str) -> Option<Vec<u64>> { let out: Vec<u64> = []; for p in text.split(".") { out.push(number(p)?) }; .Some(out) }
+
+/// "15" is older than "15.1", and the same as "15.0". What cannot be read is older than all.
+pub fn is_older_system(a: str, b: str) -> bool {
+    let (x, y) = (system_parts(a) ?? [], system_parts(b) ?? [])
+    for i in 0..std.num.max(x.len(), y.len()) {
+        let (m, n) = (if i < x.len() { x[i] } else { 0 }, if i < y.len() { y[i] } else { 0 })
+        if m != n { return m < n }
+    }
+    x.is_empty() && !y.is_empty()
+}
+
+fn before(text: str, mark: str) -> str { for i in 0..text.len() { if text[i..i + 1] == mark { return text[0..i].clone() } }; text.clone() }
+
+/// "1.3.0-beta.2+7"; what follows the plus does not count.
+pub fn Version.of(text: str) -> Option<Version> {
+    let all = before(if text.starts_with("v") { text[1..text.len()].clone() } else { text.clone() }, "+")
+    let core = before(all, "-")
+    let early: Vec<str> = if core.len() == all.len() { [] } else { [p.clone() for p in all[core.len() + 1..all.len()].clone().split(".")] }
+    for p in early { if p.is_empty() { return .None } }
+    let parts = [number(p) for p in core.split(".")]
+    if parts.len() != 3 { return .None }
+    .Some(Version { major: parts[0] ?? return .None, minor: parts[1] ?? return .None, patch: parts[2] ?? return .None, early })
+}
+
+pub fn Version.is_newer(a: Version, than: Version) -> bool {
+    if a.major != than.major { return a.major > than.major }
+    if a.minor != than.minor { return a.minor > than.minor }
+    if a.patch != than.patch { return a.patch > than.patch }
+    // The one that is out comes after all its betas.
+    if a.early.is_empty() || than.early.is_empty() { return a.early.is_empty() && !than.early.is_empty() }
+    for i in 0..std.num.min(a.early.len(), than.early.len()) {
+        let (x, y) = (a.early[i].clone(), than.early[i].clone())
+        if x == y { continue }
+        // Numbers count as numbers, and come before words.
+        return match (number(x), number(y)) {
+            (.Some(m), .Some(n)) => m > n
+            (.Some(_), .None) => false
+            (.None, .Some(_)) => true
+            (.None, .None) => x > y
+        }
+    }
+    a.early.len() > than.early.len()
+}

@@ -1,0 +1,54 @@
+/// What can be read off a guest that was made: by whoever has the file, without the workspace it came from.
+namespace verx_guest
+
+/// `needs` is none if nothing in the file says what it asks for: then it was not made by verx, or not packed yet.
+@derive(Eq, Show)
+pub struct About {
+    /// Its own functions, without those of the host.
+    pub functions: u64
+    pub needs: Option<Vec<str>>
+    /// What it can do without.
+    pub may: Vec<str>
+}
+
+pub fn about(d: [u8]) -> About fails { Damaged } {
+    let p = Parts.read(d)?
+    About { functions: p.codes.len(), needs: listed(d, p, "blood.needs")?, may: listed(d, p, "blood.may")? ?? [] }
+}
+
+/// The names of the operations in a section of ours.
+fn listed(d: [u8], p: Parts, name: str) -> Option<Vec<str>> fails { Damaged } {
+    for s in p.all {
+        if s.kind != 0u8 || s.name != name { continue }
+        let at = s.body
+        let _ = piece(d, mut at)?
+        let ops = crossing.ops_of_bytes(d[at..s.end].to_vec()) catch { _ => fail Damaged {} }
+        return .Some([o.name.clone() for o in ops])
+    }
+    .None
+}
+
+/// The names of the functions by their numbers, those of the host among them. Only the file beside a guest has them, `work/NAME.symbols.wasm`;
+/// a function has the same number in both.
+pub fn names_by_number(d: [u8]) -> Map<u64, str> fails { Damaged } {
+    let out: Map<u64, str> = Map.new()
+    for s in sections(d)? {
+        if s.kind != 0u8 || s.name != "name" { continue }
+        let at = s.body
+        let _ = piece(d, mut at)?
+        while at < s.end {
+            let kind = byte(d, mut at)?
+            let (from, end) = piece(d, mut at)?
+            // The others name the module, what is in a function, and so on.
+            if kind != 1u8 { continue }
+            let k = from
+            for _ in 0..number(d, mut k)? {
+                let n = number(d, mut k)?
+                let (a, b) = piece(d, mut k)?
+                if b > end { fail Damaged {} }
+                out.insert(n, std.text.from_utf8_lossy(d[a..b]))
+            }
+        }
+    }
+    out
+}

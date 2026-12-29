@@ -1,0 +1,348 @@
+/// Puts an app on an Android phone or emulator, opens it, and shows what it writes until it ends. What the device says is only read:
+/// nothing of it gets into a command, but for the number of a process and the time, and those only as numbers.
+namespace verx
+
+/// So long adb has for a question, in nanoseconds. Without an end one that hangs would hold verx for ever.
+const PATIENCE: u64 = 30_000_000_000
+/// Many MB over a slow cable, and the device looks at all of them.
+const PATIENCE_TO_INSTALL: u64 = 600_000_000_000
+/// So long an app has until there is a process of it, in milliseconds.
+const TO_START: u64 = 30_000
+/// The only kind of processor that verx makes apps for so far.
+const ABI: str = "arm64-v8a"
+
+/// A word for the shell of the device: adb joins its words with spaces, and that shell takes them apart again.
+fn for_shell(word: str) -> str {
+    let plain = !word.is_empty()
+    // Letters, digits and - . / _ mean nothing to it.
+    for b in std.bytes.of_str(word) { if !((b >= 45u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || b == 95u8 || (b >= 97u8 && b <= 122u8)) { plain = false } }
+    if plain { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
+}
+
+/// The command that runs these words on the device. They are one word to adb, so that nothing on the way takes them apart.
+fn on_device(tool: str, serial: str, words: [str]) -> Vec<str> {
+    let safe: Vec<str> = [for_shell(w) for w in words]
+    [tool.clone(), "-s", serial.clone(), "shell", std.text.join(safe, " ")]
+}
+
+/// What adb answers, whatever it ends with: older ones end with 0 also when the device refused.
+fn asked_adb(words: Vec<str>, patience: u64) -> std.sys.Output needs { std.sys.Process } fails { Failed } {
+    let c = std.sys.command(words[0])
+    c.args = [words[i].clone() for i in 1..words.len()]
+    std.sys.timeout(mut c, patience)
+    std.sys.Process.run_status(c) catch { std.sys.IoError { kind, .. } => fail Failed { text: "${words[0]}: ${kind.message()}", hint: "if it hangs, adb kill-server ends the one in the background; then try again" } }
+}
+
+fn all_said(o: std.sys.Output) -> str { "${o.stdout}\n${o.stderr}".trim() }
+
+/// The first number in a text, or 0.
+fn number_in(s: str) -> u64 {
+    let digits = ""
+    for b in std.bytes.of_str(s) {
+        if b >= 48u8 && b <= 57u8 { digits.push_byte(b & 127u8) } else if !digits.is_empty() { break }
+    }
+    std.text.parse_u64(digits) ?? 0
+}
+
+// Which device.
+
+/// What to do about a device that is there and takes no app.
+fn unready(d: Device) -> Failed {
+    let who = named(d)
+    match d.state {
+        "unauthorized" => Failed { text: "$who does not trust this computer yet", hint: "unlock it, and allow USB debugging when it asks; if it does not ask, pull the cable and put it in again" }
+        "authorizing" | "connecting" => Failed { text: "$who is only just being connected", hint: "wait a moment, and see that it does not ask whether USB debugging is allowed" }
+        "offline" => Failed { text: "$who is offline", hint: "if it is starting, wait until it has; if not, pull the cable and put it in again, or start the emulator anew" }
+        "no permissions" => Failed { text: "this computer may not talk to $who", hint: "Linux wants a rule of udev for it: developer.android.com/studio/run/device says how" }
+        _ => Failed { text: "$who is in the state \"${d.state}\"", hint: "start Android on it; verx devices shows when it is ready" }
+    }
+}
+
+fn named(d: Device) -> str { if d.name == d.id { d.id.clone() } else { "${d.name} (${d.id})" } }
+
+/// The one that was asked for by its serial or name, or the only one that is there. Never one of several: an app that comes to the wrong phone replaces the one there.
+fn droid_of(all: [Device], asked: str) -> Device fails { Failed } {
+    let there: Vec<Device> = [d.clone() for d in all if d.platform == "android" && (asked.is_empty() || d.id == asked)]
+    if there.is_empty() && !asked.is_empty() { there = [d.clone() for d in all if d.platform == "android" && d.name == asked] }
+    // Of several, only those that can take it matter, unless there are none.
+    let ready: Vec<Device> = [d.clone() for d in there if d.state == "ready"]
+    if ready.len() == 1 { return ready[0].clone() }
+    if ready.len() > 1 { fail Failed { text: "${ready.len()} Android devices are there: ${std.text.join([named(d) for d in ready], ", ")}", hint: "say which with its serial, -d ${ready[0].id}, or set ANDROID_SERIAL", usage: true } }
+    if !there.is_empty() { fail unready(there[0]) }
+    if !asked.is_empty() { fail Failed { text: "there is no Android device \"$asked\"", hint: "verx devices lists those that adb knows; without -d it is the one that ANDROID_SERIAL names", usage: true } }
+    fail Failed { text: "no Android device is there", hint: "attach a phone with USB debugging turned on in its developer options, or start an emulator; verx devices shows when it is ready", usage: true }
+}
+
+/// The value of a property in what `getprop` lists, or nothing.
+fn property(said: str, name: str) -> str {
+    let head = "[$name]: ["
+    for l in said.split("\n") {
+        let line = l.trim()
+        if line.starts_with(head) && line.ends_with("]") { return line[head.len()..line.len() - 1].clone() }
+    }
+    ""
+}
+
+/// Refuses before anything is built what the device would refuse at the end. What it does not say is no reason.
+fn can_take(d: Device, said: str, oldest: u32) fails { Failed } {
+    // All that it runs, also by translation. Before the list there was only the one.
+    let abis = or_words(property(said, "ro.product.cpu.abilist"), property(said, "ro.product.cpu.abi"))
+    if !abis.is_empty() && !abis.split(",").contains(ABI) { fail Failed { text: "${named(d)} runs programs for ${abis.replace(",", ", ")}, and the app is for $ABI", hint: "take another device, or an emulator with an image for $ABI", usage: true } }
+    let api = std.text.parse_u64(property(said, "ro.build.version.sdk")) ?? 0
+    if api != 0 && api < oldest.to_u64() { fail Failed { text: "${named(d)} has Android ${property(said, "ro.build.version.release")}, API $api, and the app needs API $oldest", hint: "take a newer device, or lower \"android.min_sdk\" in $FILE, if that is higher than it has to be", usage: true } }
+}
+
+/// The device that is asked for, if it can take the app.
+fn droid_for(p: Project, tool: str, asked: Option<str>) -> Device needs { std.sys.Env, std.sys.Process } fails { Failed } {
+    let list = asked_adb([tool.clone(), "devices", "-l"], PATIENCE)?
+    if !(list.status is .Code { code: 0 }) { fail Failed { text: "adb cannot tell which devices there are", hint: all_said(list) } }
+    let d = droid_of(androids_in(list.stdout), or(asked, told("ANDROID_SERIAL")))?
+    can_take(d, asked_adb(on_device(tool, d.id, ["getprop"]), PATIENCE)?.stdout, p.config.android.min_sdk)?
+    d
+}
+
+// Installing and opening.
+
+/// The name that Android gives a refusal, `INSTALL_FAILED_…` or `INSTALL_PARSE_FAILED_…`, or nothing.
+fn refusal_in(said: str) -> str {
+    let from = said.find("INSTALL_") ?? (return "")
+    let end = from
+    while end < said.len() && (said.byte(end) == 95u8 || (said.byte(end) >= 65u8 && said.byte(end) <= 90u8)) { end += 1 }
+    said[from..end].clone()
+}
+
+/// Why the app is not on the device, if it is not. verx never removes an app itself: what its user has in it would be gone.
+fn not_installed(o: std.sys.Output, d: Device, app: str, id: str) -> Option<Failed> {
+    let said = all_said(o)
+    let why = refusal_in(said)
+    if o.status is .Code { code: 0 } && why.is_empty() && !said.contains("Failure [") { return .None }
+    let removing = "adb -s ${d.id} uninstall $id removes it, and all that is stored in it"
+    let (text, hint) = match why {
+        "INSTALL_FAILED_UPDATE_INCOMPATIBLE" => ("the $id that is there was signed with another key, and Android lets only the same key replace it", "sign with that key, see $KEY; or, if nothing in it is needed any more: $removing")
+        "INSTALL_FAILED_VERSION_DOWNGRADE" => ("the $id that is there is newer", "raise \"app.build\" in $FILE; or, if nothing in it is needed any more: $removing")
+        "INSTALL_FAILED_INSUFFICIENT_STORAGE" => ("it has no room left", "delete something on it; an emulator can be given more in its settings")
+        "INSTALL_FAILED_NO_MATCHING_ABIS" => ("it has another processor than the app is for, $ABI", "take another device, or an emulator with an image for $ABI")
+        "INSTALL_FAILED_OLDER_SDK" => ("its Android is older than \"android.min_sdk\" in $FILE", "take a newer device")
+        "INSTALL_FAILED_USER_RESTRICTED" | "INSTALL_FAILED_ABORTED" => ("it was declined on the device, or the device does not allow it", "unlock it and agree when it asks; some makers have a switch of their own for it in the developer options, \"Install via USB\"")
+        "INSTALL_FAILED_VERIFICATION_FAILURE" => ("Google Play Protect or the like on it stopped the app", "look at what it says on its screen")
+        _ => if said.contains("Can't find service: package") || said.contains("device is still booting") { ("it is still starting", "wait until it shows its home screen, and try again with --no-build") } else { ("", said) }
+    }
+    .Some(Failed { text: "$app cannot be installed on ${named(d)}${if text.is_empty() { "" } else { ": $text" }}", hint })
+}
+
+/// What `am start` says went wrong, or nothing. It may end with 0 all the same.
+fn not_opened(said: str) -> str {
+    let first = ""
+    for l in said.split("\n") {
+        let line = l.trim()
+        // This one says more than "Error type 3" above it.
+        if line.starts_with("Error: ") { return line }
+        if first.is_empty() && (line.starts_with("Error") || line.contains("Exception")) { first = line }
+    }
+    first
+}
+
+/// Since when the log is ours, in seconds by the clock of the device, and the process of the app: 0 if there is none yet.
+struct Opened { since: u64, pid: u64 }
+
+fn open_on(m: Manner, p: Project, tool: str, d: Device, apk: str) -> Opened needs { std.sys.Process, std.sys.Stdio } fails { Failed } {
+    let id = p.config.android.id
+    let name = p.config.app.name
+    m.step("installing on ${named(d)}")
+    if not_installed(asked_adb([tool.clone(), "-s", d.id.clone(), "install", "-r", apk.clone()], PATIENCE_TO_INSTALL)?, d, name, id) is .Some(f) { fail f }
+    // One that is open is closed first, as on an iPhone.
+    let _ = asked_adb(on_device(tool, d.id, ["am", "force-stop", id.clone()]), PATIENCE)?
+    let since = number_in(asked_adb(on_device(tool, d.id, ["date", "+%s"]), PATIENCE)?.stdout)
+    if since == 0 { fail Failed { text: "${named(d)} does not say what time it has", hint: "is it still attached? verx devices shows it" } }
+    // As its icon does.
+    let activity = "$id/blood.runtime.BloodActivity"
+    let out = asked_adb(on_device(tool, d.id, ["am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", activity]), PATIENCE)?
+    let why = not_opened(all_said(out))
+    if why.is_empty() && !(out.status is .Code { code: 0 }) { why = all_said(out) }
+    if !why.is_empty() { fail Failed { text: "$name is installed on ${named(d)}, but does not open", hint: why } }
+    Opened { since, pid: process_in(asked_adb(on_device(tool, d.id, ["pidof", id.clone()]), PATIENCE)?) ?? 0 }
+}
+
+/// What `pidof` found: 0 if there is no such process, and nothing if adb could not ask.
+fn process_in(o: std.sys.Output) -> Option<u64> {
+    let n = number_in(o.stdout)
+    if n != 0 { return .Some(n) }
+    // It ends with 1 and says nothing. adb ends with 1 too, and says why.
+    if o.stderr.trim().is_empty() && o.status is .Code { .. } { .Some(0) } else { .None }
+}
+
+// The log.
+
+/// A line of `logcat -v threadtime`: `12-29 03:15:01.123  5123  5140 I blood   : text`.
+@derive(Eq, Show)
+struct Row { pid: u64, level: str, tag: str, text: str }
+
+fn first_word(s: str) -> (str, str) {
+    let from = 0u64
+    while from < s.len() && s.byte(from) == 32u8 { from += 1 }
+    let end = from
+    while end < s.len() && s.byte(end) != 32u8 { end += 1 }
+    (s[from..end].clone(), s[end..s.len()].clone())
+}
+
+fn row_of(line: str) -> Option<Row> {
+    let (_, a) = first_word(line)
+    let (_, b) = first_word(a)
+    let (process, c) = first_word(b)
+    let (thread, e) = first_word(c)
+    let (level, rest) = first_word(e)
+    let pid = std.text.parse_u64(process) ?? (return .None)
+    let _ = std.text.parse_u64(thread) ?? (return .None)
+    if level.len() != 1 { return .None }
+    let at = rest.find(": ") ?? (return if rest.trim().ends_with(":") { .Some(Row { pid, level, tag: rest.trim()[0..rest.trim().len() - 1].trim(), text: "" }) } else { .None })
+    .Some(Row { pid, level, tag: rest[0..at].trim(), text: rest[at + 2..rest.len()].clone() })
+}
+
+/// Without what a terminal would obey: an app may write anything into the log.
+fn harmless(s: str) -> str {
+    let from = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    for i in 0..from.len() {
+        let b = from[i]
+        if (b < 32u8 && b != 9u8) || b == 127u8 { continue }
+        // U+0080 to U+009F are such signs too, two bytes each.
+        if b == 194u8 && i + 1 < from.len() && from[i + 1] < 160u8 { continue }
+        if i > 0 && from[i - 1] == 194u8 && b >= 128u8 && b < 160u8 { continue }
+        out.push(b)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn Row.shown(r: Row) -> str { harmless("${r.level}/${r.tag}: ${r.text}") }
+
+/// Takes the log of the whole device in and gives out what is of the app. Its own lines have its process, but the report of a crash in C is written
+/// by another one, and that it ended is only known to the system.
+struct Hearing {
+    id: str
+    /// 0 until there is one.
+    pid: u64 = 0
+    over: bool = false
+    crashed: bool = false
+    /// How it ended, as far as somebody said.
+    how: str = ""
+    /// Who writes the report of a crash just now, its lines until it says whose it is, and whether it is ours.
+    reporter: u64 = 0
+    held: Vec<str> = []
+    ours: Option<bool> = .None
+}
+
+/// Another process of the app: the first one, or one that came after a quiet end.
+fn Hearing.follow(mut h: Hearing, pid: u64) { if !h.crashed && pid != 0 && pid != h.pid { h.pid = pid; h.over = false; h.how = "" } }
+
+fn Hearing.ended(mut h: Hearing, text: str) {
+    h.over = true
+    let n = number_in(text)
+    // 9 and 15 are how Android and its user end an app. After a crash in Java it is 9 as well, and that was seen before.
+    if text.contains("signal") { if n != 9 && n != 15 { h.crashed = true; h.how = "signal $n" } } else if n != 0 { h.crashed = true; h.how = "code $n" }
+}
+
+fn Hearing.report(mut h: Hearing, r: Row) -> Vec<str> {
+    if r.pid != h.reporter { h.reporter = r.pid; h.held = []; h.ours = .None }
+    if h.ours is .Some(yes) { return if yes { [r.shown()] } else { [] } }
+    h.held.push(r.shown())
+    if !r.text.starts_with("pid: ") { return [] }
+    let yes = r.text.contains(">>> ${h.id} <<<") || (h.pid != 0 && number_in(r.text) == h.pid)
+    h.ours = .Some(yes)
+    let out = [s.clone() for s in h.held if yes]
+    h.held = []
+    if yes { h.crashed = true }
+    out
+}
+
+fn Hearing.hear(mut h: Hearing, line: str) -> Vec<str> {
+    let r = row_of(line) ?? (return [])
+    // First of all, so that nothing an app writes is taken for a word of the system.
+    if h.pid != 0 && r.pid == h.pid {
+        if (r.tag == "AndroidRuntime" && r.text.starts_with("FATAL EXCEPTION")) || (r.tag == "libc" && r.text.starts_with("Fatal signal")) { h.crashed = true }
+        return [r.shown()]
+    }
+    match r.tag {
+        "DEBUG" => return h.report(r)
+        "Zygote" => { let head = "Process ${h.pid} exited "; if h.pid != 0 && r.text.starts_with(head) { h.ended(r.text[head.len()..r.text.len()]) } }
+        "ActivityManager" => {
+            if r.text.starts_with("Start proc ") {
+                // `5123:org.example.demo/u0a150 for …`; a second process of an app has a name behind its own.
+                let who = r.text[11..r.text.find("/") ?? r.text.len()].clone()
+                if who.ends_with(":${h.id}") { h.follow(number_in(who)) }
+            } else if h.pid != 0 && r.text.starts_with("Process ${h.id} (pid ${h.pid}) has died") { h.over = true }
+        }
+        _ => {}
+    }
+    []
+}
+
+/// The lines that are whole now. What is left of the last one waits in `rest`: a piece may end within a letter.
+fn lines_in(piece: [u8], mut rest: Vec<u8>) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in piece {
+        if b == 10u8 { out.push(std.text.from_utf8_lossy(rest.view_of())); rest.clear() } else { rest.push(b) }
+    }
+    out
+}
+
+/// Shows the log until the app ends or verx is told to. Answers 0 if it ended well, 1 if it crashed, and for Ctrl-C 130, as a shell does.
+fn follow(m: Manner, app: str, id: str, tool: str, d: Device, began: Opened, signals: std.sys.SignalWatcher) -> u8 needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { Failed } {
+    let c = std.sys.command(tool)
+    // With a point it is a time, and without one a number of lines.
+    c.args = ["-s", d.id.clone(), "logcat", "-v", "threadtime", "-T", "${began.since}.000"]
+    // In a group of its own Ctrl-C comes only to verx, which then knows that it was no failure of adb.
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch { e => fail unwritten(e) }
+    defer std.sys.IoChild.abort(move child)
+    let h = Hearing { id: id.clone(), pid: began.pid }
+    let rest: Vec<u8> = []
+    let start = now_ms()
+    let looked = start
+    // How often in a row there was no such process, and until when what belongs to the end may still come.
+    let missed: u64 = 0
+    let until: Option<u64> = .None
+    loop {
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(s) { return match s { .Int => 130u8, .Hup => 129u8, _ => 143u8 } }
+        let piece = std.bytes.Bytes.new()
+        let n: Option<u64> = try { .Some(child.read_stdout_within(mut piece, 100_000_000)?) } catch { std.sys.IoError { path, kind } => if kind is .TimedOut { .None } else { fail unwritten(std.sys.IoError { path, kind }) } }
+        for line in lines_in(piece.view_of(), mut rest) { for s in h.hear(line) { report(s)? } }
+        let gone = n is .Some(0)
+        let now = now_ms()
+        if !h.over && !gone && now - looked >= (if h.pid == 0 { 500 } else { 2000 }) {
+            looked = now
+            // Not every maker's Android says in the log that a process began or ended.
+            match process_in(asked_adb(on_device(tool, d.id, ["pidof", id.clone()]), PATIENCE)?) {
+                .Some(0) => if h.pid != 0 { missed += 1; if missed == 2 { h.over = true } }
+                // Android opens some apps again after a crash, and that one is not followed.
+                .Some(pid) => { missed = 0; if h.crashed && pid != h.pid { h.over = true } else { h.follow(pid) } }
+                .None => {}
+            }
+        }
+        if !h.over { until = .None } else if until is .None { until = .Some(now + (if h.crashed { 1500 } else { 500 })) }
+        if gone || (until is .Some(at) && now >= at) {
+            if h.crashed { m.step("$app crashed on ${named(d)}${if h.how.is_empty() { "" } else { ", with ${h.how}" }}"); return 1u8 }
+            if gone && !h.over { fail Failed { text: "the log of ${named(d)} broke off", hint: "is it still attached? verx devices shows it" } }
+            // Installing can wake an app for a moment, and what ended was that one.
+            if !gone && process_in(asked_adb(on_device(tool, d.id, ["pidof", id.clone()]), PATIENCE)?) is .Some(pid) && pid != 0 && pid != h.pid { h.follow(pid); missed = 0; continue }
+            m.step("$app ended on ${named(d)}")
+            return 0u8
+        }
+        if h.pid == 0 && now - start > TO_START { fail Failed { text: "$app does not start on ${named(d)}", hint: "look at its screen; adb -s ${d.id} logcat has the log of all that runs there" } }
+    }
+}
+
+fn run_on_android(m: Manner, o: RunArgs, t: verx_toolchain.Target) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
+    if !(t is .AndroidArm64) { fail Failed { text: "verx makes no app for ${t.name()} yet", hint: "one for android-arm64 also runs in an emulator with an image for $ABI", usage: true } }
+    if !o.words.is_empty() { fail Failed { text: "an app on Android is given no words", hint: "leave out what is after --", usage: true } }
+    let p = Project.open(o.place)?
+    let id = android_id(p.config)?
+    let tool = adb() ?? (fail Failed { text: "there is no adb, which talks to Android devices", hint: "verx sdk install android brings it; or set ANDROID_HOME to the SDK that is there" })
+    let made: Option<str> = if o.no_build { .Some(app_for(m, p, t, o)?) } else { .None }
+    // Before anything is built, which takes long.
+    let d = droid_for(p, tool, o.device)?
+    let apk = match made { .Some(path) => path.clone(), .None => app_for(m, p, t, o)? }
+    let began = open_on(m, p, tool, d, apk)?
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail unwritten(e) }
+    defer { signals.close() ?? () }
+    m.step("${p.config.app.name} is open on ${named(d)}; Ctrl-C ends the log, and the app stays open")
+    follow(m, p.config.app.name, id, tool, d, began, signals)?
+}

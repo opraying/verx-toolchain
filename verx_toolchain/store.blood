@@ -1,0 +1,139 @@
+/// The folder with what was installed: one process at a time, nothing half done in its place, and a download goes on where it stopped.
+namespace verx_toolchain
+
+/// A file on the net and what it must be.
+pub struct Remote {
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    pub sha256: str
+}
+
+const PIECE: u64 = 1_048_576
+/// Longer than any SDK. What ends a wrong download is its checksum.
+const LONGEST: u64 = 20_000_000_000
+
+/// An address without what follows the question mark: the net hands out signed ones there, which are as good as a password.
+fn plain_url(url: str) -> str { url.split("?")[0].clone() }
+
+fn unreachable(e: http.ClientError) -> Trouble {
+    match e {
+        .Request { url, kind: .Transport { detail } | .Connect { detail } | .BodyRead { detail } | .Dns { detail, .. } | .Tls { detail, .. }, .. } => Trouble { what: "${plain_url(url)}: $detail", fix: "Look at the connection and run it again: it goes on where it stopped." }
+        .Request { url, kind: .Insecure, .. } => Trouble { what: "${plain_url(url)} is not https", fix: "Name an address that begins with https://." }
+        .Request { url, .. } => Trouble { what: "${plain_url(url)} gave no whole answer", fix: "Look at the connection and run it again: it goes on where it stopped." }
+        .Response { url, status, .. } => Trouble { what: "${plain_url(url)} answered $status", fix: "Run it again later." }
+    }
+}
+
+fn request(url: str, headers: [(str, str)]) -> http.ClientRequest fails { Trouble } {
+    let out = http.ClientRequest.get(url).with_timeout(http.ClientTimeout.streaming()).with_max_response_bytes(LONGEST)
+    for h in headers {
+        // The value may be a token, so it is not named.
+        out = (move out).with_header(h.0, h.1) catch { _ => fail Trouble { what: "the value for the header ${h.0} has characters that cannot be sent", fix: "Look at the variable that it comes from." } }
+    }
+    out
+}
+
+/// A short answer as text, and its status.
+fn ask_for(url: str, headers: [(str, str)]) -> (u16, str) needs { http.Client } fails { Trouble } {
+    let req = request(url, headers)?
+    let r = http.Client.execute(req) catch { e => fail unreachable(e) }
+    (r.status, std.text.from_utf8_lossy(r.body))
+}
+
+/// The SHA-256 of a file, read in pieces.
+pub fn sha256_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hash = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.new()
+    while true {
+        buf.clear()
+        if std.sys.Fs.read_some(fd, mut buf)? == 0 { break }
+        hash.update(buf.view_of())
+    }
+    std.enc.hex_str(hash.finish())
+}
+
+/// Puts a file of the net at `to`. It is written beside it first, and takes its place when its checksum is right.
+pub fn fetch(it: Remote, to: str) needs { http.Client, std.sys.Fs } fails { Trouble } {
+    let part = "$to.part"
+    try {
+        if std.sys.Fs.exists(to)? {
+            if sha256_of(to)? == it.sha256 { return }
+            std.sys.Fs.remove(to)?
+        }
+        std.sys.Fs.make_dir_all(above(to))?
+        let from: u64 = if std.sys.Fs.exists(part)? { std.sys.Fs.stat(part)?.len } else { 0 }
+        download(it, part, from)?
+        let has = sha256_of(part)?
+        if has != it.sha256 {
+            std.sys.Fs.remove(part)?
+            fail Trouble { what: "${plain_url(it.url)} has the SHA-256 $has, and it should be ${it.sha256}; it was deleted", fix: "Run it again. If it stays so, the file was changed: do not use it." }
+        }
+        std.sys.Fs.rename(part, to)?
+    } catch {
+        std.sys.IoError { path, kind } => fail unwritable(std.sys.IoError { path, kind })
+        Trouble { what, fix } => fail Trouble { what, fix }
+    }
+}
+
+fn download(it: Remote, part: str, from: u64) needs { http.Client, std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let headers = it.headers.clone()
+    if from > 0 { headers.push(("Range", "bytes=$from-")) }
+    let req = request(it.url, headers)?
+    let opened = http.Client.open(req) catch { e => fail unreachable(e) }
+    let (status, answer, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    // Nothing is behind the end: the part is whole already.
+    if status == 416 && from > 0 { return }
+    let goes_on = status == 206 && (answer.get("content-range") ?? "").starts_with("bytes $from-")
+    if status != 200 && !goes_on { fail Trouble { what: "${plain_url(it.url)} answered $status", fix: "See that the address is right and that you may read it." } }
+    let fd = std.sys.Fs.open(part, if goes_on { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate })?
+    defer std.sys.Fs.close_quiet(move fd)
+    while true {
+        let piece = http.Client.read_body(mut body, PIECE) catch { e => fail unreachable(e) }
+        if piece.data.len() > 0 { std.sys.Fs.write_all(fd, piece.data)? }
+        if piece.done { break }
+    }
+}
+
+/// The command that unpacks an archive into a folder, with what each system has.
+pub fn unpacking(host: Host, archive: str, dir: str) -> Vec<str> {
+    match host.system {
+        .MacOs => ["/usr/bin/tar", "-xf", archive.clone(), "-C", dir.clone()]
+        .Linux => if archive.ends_with(".zip") || archive.ends_with(".nupkg") || archive.ends_with(".msix") { ["unzip", "-q", archive.clone(), "-d", dir.clone()] } else { ["tar", "-xf", archive.clone(), "-C", dir.clone()] }
+        // The one of Windows reads zip as well; the one of Git, which may be first on PATH, does not.
+        .Windows => ["C:\\Windows\\System32\\tar.exe", "-xf", archive.clone(), "-C", dir.clone()]
+    }
+}
+
+/// An empty folder; what an earlier try left in it is deleted.
+fn fresh(dir: str) needs { std.sys.Fs } fails { Trouble } {
+    try {
+        if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+        std.sys.Fs.make_dir_all(dir)?
+    } catch { e => fail unwritable(e) }
+}
+
+/// Puts a finished folder in the place of an older one.
+fn put(made: str, to: str) needs { std.sys.Fs } fails { Trouble } {
+    let old = "$to.old"
+    try {
+        if std.sys.Fs.exists(old)? { std.sys.Fs.remove_tree(old)? }
+        std.sys.Fs.make_dir_all(above(to))?
+        if std.sys.Fs.exists(to)? { std.sys.Fs.rename(to, old)? }
+        std.sys.Fs.rename(made, to)?
+        if std.sys.Fs.exists(old)? { std.sys.Fs.remove_tree(old)? }
+    } catch { e => fail unwritable(e) }
+}
+
+/// The folder of a path, as this system writes paths: `std.path.parent` knows `/` and nothing else, on Windows too.
+fn above(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "/" }
+
+/// Waits until no other verx installs into this folder.
+fn alone(folder: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Trouble } {
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.lock_path(std.path.join_in(std.path.host_flavor(), folder, ".lock"))?
+    } catch { e => fail unwritable(e) }
+}

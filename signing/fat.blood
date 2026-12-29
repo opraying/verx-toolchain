@@ -1,0 +1,125 @@
+/// Files with a program for several processors, and what is set in a program before it is signed.
+namespace signing
+
+fn bad(why: str) -> SignError { SignError { path: "", why: why.clone() } }
+
+fn is_macho(bytes: [u8]) -> bool { !(binfmt.mach_magic(bytes) is .Other) }
+
+/// The programs in an image: their places, and for one that stands alone the whole.
+fn slices(image: [u8]) -> Vec<binfmt.FatSlice> fails { SignError } {
+    match binfmt.mach_magic(image) {
+        .Thin64 => {
+            let file = binfmt.parse_macho64(image) ?? (fail bad("a damaged Mach-O file; build it again"))
+            [binfmt.FatSlice { cputype: file.header.cputype, cpusubtype: file.header.cpusubtype, offset: 0, size: image.len, align: 14 }]
+        },
+        .Universal => {
+            let found = binfmt.fat_slices(image)
+            if found.len() == 0 { fail bad("a damaged universal file; build it again") }
+            for s in found {
+                if s.offset > image.len || s.size > image.len - s.offset { fail bad("a universal file that is cut off; build it again") }
+                if s.size >= 8 && std.bytes.eq(image[s.offset..s.offset + 8], b"!<arch>\n") {
+                    fail bad("a static library, which holds nothing that runs; link it into the program and leave the file out")
+                }
+            }
+            found
+        },
+        .Other => fail bad("not a Mach-O file for a processor of 64 bits"),
+    }
+}
+
+/// The high byte of the subtype holds features, not the kind.
+fn kind_of(s: binfmt.FatSlice) -> u32 { s.cpusubtype & 0xFF_FFFF }
+
+fn processor(s: binfmt.FatSlice) -> str {
+    let kind = kind_of(s)
+    if s.cputype == binfmt.CPU_TYPE_ARM64 { return match kind { 0 | 1 => "arm64", 2 => "arm64e", 12 => "arm64e.x1", _ => "arm64 (kind $kind)" } }
+    if s.cputype == binfmt.CPU_TYPE_X86_64 { return if kind == 8 { "x86_64h" } else { "x86_64" } }
+    "cpu ${s.cputype}"
+}
+
+/// The processors an image is for: `["x86_64", "arm64"]`.
+pub fn architectures(image: [u8]) -> Vec<str> fails { SignError } {
+    let out: Vec<str> = []
+    for s in slices(image)? { out.push(processor(s)) }
+    out
+}
+
+/// How close to the last a program may lie, as a power of two: a page of its processor. lipo does the same.
+fn page_align(cputype: u32) -> u32 { if cputype == binfmt.CPU_TYPE_ARM64 { 14 } else { 12 } }
+
+/// Joins programs for different processors into one file, as `lipo -create` does. Each may itself be such a file.
+/// Sign afterwards: what was signed before stays, but an app needs one signature for all.
+pub fn join_fat(images: Vec<Vec<u8>>) -> Vec<u8> fails { SignError } {
+    if images.len() == 0 { fail bad("nothing to join; name at least one program") }
+    let parts: Vec<Vec<u8>> = []
+    let places: Vec<binfmt.FatSlice> = []
+    for image in images {
+        for s in slices(image)? {
+            for p in places { if processor(p) == processor(s) { fail bad("two programs for ${processor(s)}; give one for each processor") } }
+            let part = image.view_of()[s.offset..s.offset + s.size].to_vec()
+            if binfmt.parse_macho64(part) is .None { fail bad("a damaged Mach-O file for ${processor(s)}; build it again") }
+            places.push(binfmt.FatSlice { align: page_align(s.cputype), ..s })
+            parts.push(part)
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..parts.len() { order.push(i) }
+    // lipo's order: the least aligned first, and arm64 behind all others.
+    order.sort_by { (a: u64, b: u64) -> Ordering =>
+        let (x, y) = (places[a], places[b])
+        let (late_x, late_y) = (x.cputype == binfmt.CPU_TYPE_ARM64, y.cputype == binfmt.CPU_TYPE_ARM64)
+        if late_x != late_y { if late_x { .Greater } else { .Less } } else { x.align.cmp(y.align) }
+    }
+    let sorted_parts: Vec<Vec<u8>> = []
+    let sorted_places: Vec<binfmt.FatSlice> = []
+    for i in order {
+        sorted_parts.push(std.mem.take(mut parts[i]))
+        sorted_places.push(places[i])
+    }
+    lay_fat(sorted_parts, sorted_places)?
+}
+
+/// The table, and each program at the next place its `align` allows.
+fn lay_fat(parts: Vec<Vec<u8>>, places: Vec<binfmt.FatSlice>) -> Vec<u8> fails { SignError } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(binfmt.FAT_MAGIC)
+    out.push_u32_be(parts.len().to_u32())
+    let at = 8 + 20 * parts.len()
+    for i in 0..parts.len() {
+        at = binfmt.align_up(at, 1u64 << places[i].align.to_u64())
+        if at + parts[i].len() > 0xFFFF_FFFF { fail bad("a universal file of more than 4 GiB; ship one app for each processor") }
+        out.push_u32_be(places[i].cputype)
+        out.push_u32_be(places[i].cpusubtype)
+        out.push_u32_be(at.to_u32())
+        out.push_u32_be(parts[i].len().to_u32())
+        out.push_u32_be(places[i].align)
+        at += parts[i].len()
+    }
+    for i in 0..parts.len() {
+        out.resize(binfmt.align_up(out.len(), 1u64 << places[i].align.to_u64()), 0)
+        out.push_bytes(parts[i])
+    }
+    out.into_vec()
+}
+
+/// Sets how large the stack of the main thread is, in every program of `image`. ld64.lld cannot, and without it
+/// an iPhone gives 1 MB. A signature made before is void: sign afterwards.
+pub fn set_stack_size(move image: Vec<u8>, size: u64) -> Vec<u8> fails { SignError } {
+    if size == 0 || size % 0x4000 != 0 { fail bad("a stack of $size bytes; it has to be a multiple of 16384") }
+    let places: Vec<u64> = []
+    for s in slices(image)? {
+        let part = image.view_of()[s.offset..s.offset + s.size]
+        let file = binfmt.parse_macho64(part) ?? (fail bad("a damaged Mach-O file; build it again"))
+        places.push(s.offset + (command_at(part, file, binfmt.LC_MAIN) ?? (fail bad("no main program in it (LC_MAIN); only a program has a stack size, not a library"))))
+    }
+    let bytes = std.bytes.Bytes.from_vec(move image)
+    for at in places { bytes.put_u64_le(at + 16, size) }
+    bytes.into_vec()
+}
+
+/// Where the first load command of a kind stands.
+fn command_at(image: [u8], file: binfmt.Mach64File, kind: u32) -> Option<u64> {
+    let cursor = binfmt.load_commands(file)?.cursor()
+    while cursor.next(image) is .Some(c) { if c.cmd == kind { return .Some(c.at) } }
+    .None
+}

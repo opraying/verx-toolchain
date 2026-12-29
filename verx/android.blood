@@ -1,0 +1,237 @@
+/// From the library of an app to an APK, and to what Google's store takes. Android's own tools make the resources, the `classes.dex` and the signature;
+/// the manifest, the classes for Java and the archives are ours.
+namespace verx
+
+/// The key that an app is signed with. A password is never in a command, which others on the machine could read.
+struct AndroidKey { file: str, alias: str, password: str, own: bool }
+
+const KEY: str = "VERX_ANDROID_KEY"
+const KEY_PASSWORD: str = "VERX_ANDROID_KEY_PASSWORD"
+const KEY_ALIAS: str = "VERX_ANDROID_KEY_ALIAS"
+/// What the tools are told to read the password from.
+const SAID: str = "VERX_ANDROID_SAID"
+
+fn java_tool(name: str) -> str needs { verx_toolchain.Machine } fails { verx_toolchain.Trouble } {
+    let java = verx_toolchain.find_java()?
+    let host = verx_toolchain.Machine.host()
+    host.join(folder_of(java), host.program(name))
+}
+
+fn with_password(words: Vec<str>, password: str) -> str needs { std.sys.Env, std.sys.Process } fails { verx_toolchain.Trouble } {
+    let c = std.sys.command(words[0])
+    c.args = [words[i].clone() for i in 1..words.len()]
+    c.env = .Some(env_with(SAID, password))
+    verx_toolchain.run(c)?
+}
+
+/// The key of the environment, or the one for trying things out that all of Android's tools share: `~/.android/debug.keystore`.
+fn android_key() -> AndroidKey needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed, verx_toolchain.Trouble } {
+    let file = told(KEY)
+    if !file.is_empty() {
+        if !there(file) { fail Failed { text: "$KEY is $file, and there is no such file", usage: true } }
+        let password = told(KEY_PASSWORD)
+        if password.is_empty() { fail Failed { text: "$KEY is set, but $KEY_PASSWORD is not", hint: "set it to the password of the key, or unset $KEY to sign with the debug key", usage: true } }
+        return AndroidKey { file, alias: told(KEY_ALIAS), password, own: true }
+    }
+    let home = told("HOME")
+    if home.is_empty() { home = told("USERPROFILE") }
+    let debug = "$home/.android/debug.keystore"
+    if !there(debug) {
+        try { std.sys.Fs.make_dir_all("$home/.android")? } catch { e => fail unwritten(e) }
+        let _ = with_password([java_tool("keytool")?, "-genkeypair", "-keystore", debug.clone(), "-storepass:env", SAID.clone(), "-keypass:env", SAID.clone(), "-alias", "androiddebugkey", "-dname", "CN=Android Debug,O=Android,C=US", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000"], "android")?
+    }
+    AndroidKey { file: debug, alias: "androiddebugkey", password: "android", own: false }
+}
+
+/// The only key in the file, when nobody said which.
+fn AndroidKey.name(k: AndroidKey) -> str needs { std.sys.Env, std.sys.Process, verx_toolchain.Machine } fails { Failed, verx_toolchain.Trouble } {
+    if !k.alias.is_empty() { return k.alias.clone() }
+    let names = keys_in(with_password([java_tool("keytool")?, "-list", "-keystore", k.file.clone(), "-storepass:env", SAID.clone()], k.password)?)
+    if names.len() != 1 { fail Failed { text: "${k.file} has ${names.len()} keys: ${std.text.join(names, ", ")}", hint: "say which with $KEY_ALIAS", usage: true } }
+    names[0].clone()
+}
+
+/// The names of the private keys in what `keytool -list` says.
+fn keys_in(said: str) -> Vec<str> { [l.split(", ")[0].clone() for l in said.split("\n") if l.contains(", PrivateKeyEntry") || l.contains(",PrivateKeyEntry")] }
+
+/// Where the stubs of the classes are that the program answers for: in the bindings and beside the entry.
+fn stubs_below(workspace: str, start: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { Failed } {
+    let folders: Vec<str> = ["$workspace/$at/stubs" for at in spread_in_frameworks(workspace, "bindings/android/*")]
+    folders.push("$start/stubs")
+    let out: Vec<(str, str)> = []
+    for f in folders {
+        let names = [e.name.clone() for e in std.sys.Fs.list(f) ?? [] if e.name.ends_with(".stub")]
+        names.sort()
+        for n in names { out.push(("$f/$n", std.sys.Fs.read_text("$f/$n") catch { _ => fail Failed { text: "$f/$n is no text" } })) }
+    }
+    out
+}
+
+/// The name that Android knows the app by.
+fn android_id(c: verx_config.Config) -> str fails { Failed } {
+    if !verx_config.is_android_id(c.android.id) { fail Failed { text: "\"${c.android.id}\" cannot be the name of an app on Android: every part has to begin with a letter, and has letters, digits and _ only", hint: "name it in \"android.application_id\"" } }
+    c.android.id.clone()
+}
+
+/// The name of its file.
+fn android_name(c: verx_config.Config, t: verx_toolchain.Target, ending: str) -> str { "${c.app.slug}-${c.app.version}-${t.name()}.$ending" }
+
+/// Refuses what Google's store would: it wants a key of one's own, and numbers up to a limit.
+fn store_takes(c: verx_config.Config) needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
+    let own = "set $KEY to a file with your own key, and $KEY_PASSWORD"
+    let debug = "an .aab is for the store, which takes none with the debug key"
+    if told(KEY).is_empty() { fail Failed { text: debug, hint: own, usage: true } }
+    if c.app.build > 2100000000 { fail Failed { text: "\"app.build_number\" is ${c.app.build}, and the store takes none above 2100000000", usage: true } }
+    let alias = try { android_key()?.name()? } catch {
+        verx_toolchain.Trouble { what, fix } => fail Failed { text: what, hint: fix }
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+    if alias.lower() == "androiddebugkey" { fail Failed { text: debug, hint: own, usage: true } }
+}
+
+/// The libraries of AndroidX and Google that the packages of the app name in their `maven.tsv`. verx keeps them for all apps.
+fn android_libraries(m: Manner, workspace: str) -> Vec<bundles.AndroidLibrary> needs { std.sys.Fs, std.sys.Stdio, verx_toolchain.Machine, Shelf } fails { std.sys.IoError, bundles.Wrong, verx_toolchain.Trouble } {
+    let lists: Vec<(str, str)> = []
+    for at in spread_in_frameworks(workspace, "bindings/android/*") { if there("$workspace/$at/maven.tsv") { lists.push(("$at/maven.tsv", std.text.from_utf8_lossy(std.sys.Fs.read("$workspace/$at/maven.tsv")?))) } }
+    if lists.is_empty() { return [] }
+    let folder = verx_toolchain.sdk_folder()?
+    let all = verx_toolchain.libraries_of(lists, folder)?
+    let away = 0u32
+    for l in all { if !there(l.file.path) { away += 1 } }
+    if away > 0 { m.step("fetching $away libraries of AndroidX and Google into $folder; each comes with the terms of its maker") }
+    Shelf.bring([l.file.clone() for l in all], folder)?
+    let out: Vec<bundles.AndroidLibrary> = []
+    for l in all { out.push(bundles.AndroidLibrary.open(l.file.name, l.jar, std.sys.Fs.read(l.file.path)?)?) }
+    out
+}
+
+/// What R8 is told beside the app's own classes: the numbers of the resources, the libraries, and what of them stays.
+fn shrinking(work: str, program: [u8], libraries: [bundles.AndroidLibrary]) -> Vec<str> needs { std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed, std.sys.IoError, bundles.Wrong, verx_toolchain.Trouble } {
+    let out: Vec<str> = []
+    let numbers = made_below("$work/numbers", ".java")?
+    if !numbers.is_empty() {
+        let words: Vec<str> = [java_tool("javac")?, "-nowarn", "--release", "11", "-d", "$work/numbers-made"]
+        words.append_move(numbers)
+        let _ = told_by(words)?
+        out.append_move(made_below("$work/numbers-made", ".class")?)
+    }
+    let jars = bundles.jars_of(libraries)
+    std.sys.Fs.make_dir_all("$work/jars")?
+    for (name, b) in jars { std.sys.Fs.write("$work/jars/$name", b)?; out.push("$work/jars/$name") }
+    std.sys.Fs.write("$work/keep.txt", std.bytes.of_str(bundles.keep_rules(program, jars)?))?
+    let rules: Vec<str> = ["$work/keep.txt", "$work/named.txt"]
+    for l in libraries { if l.rules()? is .Some(b) { let at = "$work/rules-${rules.len()}.txt"; std.sys.Fs.write(at, b)?; rules.push(at) } }
+    for r in rules { out.append_move(["--pg-conf", r.clone()]) }
+    out
+}
+
+/// The files with this ending in a folder that a tool made, and in those within.
+fn made_below(folder: str, ending: str) -> Vec<str> needs { std.sys.Fs } fails { bundles.Wrong } {
+    if !there(folder) { return [] }
+    let all = bundles.Tree.new()
+    all.collect("", folder)?
+    ["$folder/${i.path}" for i in all.items() if i.path.ends_with(ending)]
+}
+
+/// The app in the form of Google's store, which makes an APK of it for each phone. Not signed yet.
+fn store_form(m: Manner, work: str, aapt2: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, Shelf } fails { Failed, std.sys.IoError, bundles.Wrong, verx_toolchain.Trouble } {
+    let folder = verx_toolchain.sdk_folder()?
+    let tool = verx_toolchain.bundletool_in(folder)
+    let own = or(verx_toolchain.Machine.variable("BUNDLETOOL"), "")
+    if own.is_empty() {
+        if !there(tool.path) { m.step("fetching ${tool.name} into $folder") }
+        Shelf.bring([tool.clone()], folder)?
+    }
+    let _ = told_by([aapt2.clone(), "convert", "--output-format", "proto", "-o", "$work/proto.apk", "$work/app.apk"])?
+    bundles.android_module(std.sys.Fs.read("$work/proto.apk")?)?.write_zip("$work/base.zip")?
+    // As in the APK: the library is mapped from where it lies, also by phones with large pages.
+    std.sys.Fs.write("$work/bundle.json", std.bytes.of_str("{\"optimizations\": {\"uncompressNativeLibraries\": {\"enabled\": true, \"alignment\": \"PAGE_ALIGNMENT_16K\"}}}"))?
+    let _ = told_by([verx_toolchain.find_java()?, "-jar", if own.is_empty() { tool.path.clone() } else { own.clone() }, "build-bundle", "--modules=$work/base.zip", "--config=$work/bundle.json", "--output=$work/app.aab"])?
+    "$work/app.aab"
+}
+
+fn pack_android(m: Manner, p: Project, b: Built, guests: Option<verx_guest.Made>, formats: Vec<str>, out: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, Shelf } fails { Failed } {
+    let c = p.config
+    let made: Vec<str> = []
+    let _ = android_id(c)?
+    for abi in c.android.abis { if abi != "arm64-v8a" { fail Failed { text: "verx makes no app for $abi yet", hint: "leave \"android.abis\" at [\"arm64-v8a\"]" } } }
+    let folder = whole(p.folder)?
+    let workspace = "$folder/.verx/android"
+    let start = whole(beside(folder, entry_of(p.config.entry, b.target)?))?
+    let work = "${b.work}/apk"
+    let host = verx_toolchain.Machine.host()
+    try {
+        let key = android_key()?
+        let sdk = verx_toolchain.find_android_tools()?
+        if there(work) { std.sys.Fs.remove_tree(work)? }
+        std.sys.Fs.make_dir_all("$work/classes")?
+        let program = std.sys.Fs.read(b.program)?
+        // The resources: those beside the entry, and the icon under the name that every launcher asks for.
+        let icon = icon_of(p)?
+        let res = "$work/res"
+        if there("$start/res") { let own = bundles.Tree.new(); own.collect("", "$start/res")?; own.write_to(res)? }
+        let drawn = there("$res/mipmap-anydpi-v26/ic_launcher.xml")
+        // 48 points at the finest screens.
+        if icon is .Some(i) { std.sys.Fs.make_dir_all("$res/mipmap-xxxhdpi")?; std.sys.Fs.write("$res/mipmap-xxxhdpi/ic_launcher.png", i.png(192)?)? }
+        let info = bundles.AndroidInfo {
+            name: c.app.name.clone(), id: c.android.id.clone(), version: c.app.version.clone(), build: c.app.build, min_sdk: c.android.min_sdk, target_sdk: c.android.target_sdk
+            debuggable: !key.own, has_icon: icon is .Some(_) || drawn, permissions: verx_config.allowed(c.capabilities.allow, c.capabilities.reasons).android_permissions.clone()
+        }
+        let libraries = android_libraries(m, workspace)?
+        let manifest = info.manifest(program)
+        if !libraries.is_empty() { manifest = bundles.merged_manifest(manifest, c.android.id, c.android.min_sdk, libraries)? }
+        std.sys.Fs.write("$work/AndroidManifest.xml", std.bytes.of_str(manifest))?
+        let line: Vec<str> = [host.join(sdk.build_tools, host.program("aapt2")), "link", "-I", sdk.platform.clone(), "--manifest", "$work/AndroidManifest.xml", "--min-sdk-version", "${c.android.min_sdk}", "--target-sdk-version", "${c.android.target_sdk}", "-o", "$work/base.apk"]
+        let packages: Vec<str> = []
+        for i in 0..libraries.len() {
+            let .Some((package, pictures)) = libraries[i].resources()? else { continue }
+            let at = "$work/libraries/$i"
+            if !packages.contains(package) { packages.push(package) }
+            if pictures.is_empty() { continue }
+            std.sys.Fs.make_dir_all("$work/libraries")?
+            pictures.write_to(at)?
+            let _ = told_by([line[0].clone(), "compile", "--dir", at.clone(), "-o", "$at.zip"])?
+            line.append_move(["-R", "$at.zip"])
+        }
+        packages.sort()
+        // Each library looks for the numbers of its resources in a class of its own package.
+        if !libraries.is_empty() { line.append_move(["--auto-add-overlay", "--java", "$work/numbers", "--extra-packages", std.text.join(packages, ":"), "--proguard", "$work/named.txt"]) }
+        if there(res) {
+            let _ = told_by([line[0].clone(), "compile", "--dir", res.clone(), "-o", "$work/res.zip"])?
+            // The last one wins, and that is the app.
+            if !libraries.is_empty() { line.push("-R") }
+            line.push("$work/res.zip")
+        }
+        let _ = told_by(line)?
+        // The classes that Android makes, and that call the program.
+        let users: Vec<Vec<u8>> = [program, std.sys.Fs.read("$work/AndroidManifest.xml")?]
+        let (classes, strange) = android_hostgen.host_classes("app", stubs_below(workspace, start)?, users)
+        for s in strange { m.step("$s is no stub") }
+        let dex: Vec<str> = [verx_toolchain.find_java()?, "-cp", host.join(sdk.build_tools, "lib/d8.jar"), "com.android.tools.r8.${if libraries.is_empty() { "D8" } else { "R8" }}", "--release", "--lib", sdk.platform.clone(), "--min-api", "${c.android.min_sdk}", "--output", "$work/classes.zip"]
+        for (name, code) in classes { let to = "$work/classes/${name.replace("/", "-")}"; std.sys.Fs.write(to, code)?; dex.push(to) }
+        if !libraries.is_empty() { dex.append_move(shrinking(work, users[0], libraries)?) }
+        let _ = told_by(dex)?
+        let code = bundles.android_code(std.sys.Fs.read("$work/classes.zip")?)?
+        let app = bundles.AndroidApp { base: std.sys.Fs.read("$work/base.apk")?, code: move code, library: .File { path: b.program.clone() }, files: files_of(p, guests)?, libraries: move libraries }
+        (move app).tree()?.write_apk("$work/app.apk")?
+        for f in formats {
+            let to = "$out/${android_name(c, b.target, f)}"
+            if f == "aab" {
+                m.step("${b.target.name()}: making the .aab for the store, signed with ${key.file}")
+                let _ = with_password([java_tool("jarsigner")?, "-keystore", key.file.clone(), "-storepass:env", SAID.clone(), "-keypass:env", SAID.clone(), "-signedjar", to.clone(), store_form(m, work, host.join(sdk.build_tools, host.program("aapt2")))?, key.name()?], key.password)?
+                made.push(to)
+                continue
+            }
+            m.step("${b.target.name()}: signing ${if key.own { "with ${key.file}" } else { "with the debug key" }}")
+            let sign: Vec<str> = [verx_toolchain.find_java()?, "-jar", host.join(sdk.build_tools, "lib/apksigner.jar"), "sign", "--ks", key.file.clone(), "--ks-pass", "env:$SAID", "--key-pass", "env:$SAID", "--ks-key-alias", key.name()?, "--out", to.clone(), "$work/app.apk"]
+            let _ = with_password(sign, key.password)?
+            made.push(to)
+        }
+    } catch {
+        bundles.Wrong { text } => fail Failed { text }
+        verx_toolchain.Trouble { what, fix } => fail Failed { text: what, hint: fix }
+        std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+    made
+}

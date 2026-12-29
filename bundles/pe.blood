@@ -1,0 +1,432 @@
+/// Programs for Windows (PE32+): what one says of itself, read, and what we have it say. Only bytes: nothing is linked or run.
+///
+/// What Windows shows of a program and asks it before it starts are resources: a tree of three levels in a section of its own, by
+/// kind, name and language. The same input gives the same bytes.
+namespace bundles
+
+/// The name of a resource or of its kind: a number, or a text if there are units of UTF-16.
+@derive(Eq, Show)
+pub struct Key { pub number: u32 = 0, pub units: Vec<u16> = [] }
+
+@derive(Eq, Show)
+pub struct Resource { pub kind: Key, pub name: Key, pub language: u32 = ENGLISH, pub page: u32 = 0, pub data: Vec<u8> }
+
+const ICON: u32 = 3
+const ICON_GROUP: u32 = 14
+const VERSION: u32 = 16
+const MANIFEST: u32 = 24
+const ENGLISH: u32 = 0x0409
+/// In a directory of resources: a text and no number, or a directory and no content.
+const HIGH: u64 = 0x80000000
+/// More entries than any program has. It ends a file that was made to keep us busy.
+const MOST_ENTRIES: u64 = 100000
+
+fn numbered(r: Resource, kind: u32) -> bool { r.kind.units.is_empty() && r.kind.number == kind }
+
+fn is_first(r: Resource) -> bool { r.name.units.is_empty() && r.name.number == 1 }
+
+struct Section { head: u64, size: u64, at: u64, raw: u64, from: u64 }
+
+/// Where in the file is what is read and changed here.
+struct Pe { machine: u64, coff: u64, optional: u64, table: u64, align: u64, file_align: u64, headers: u64, sections: Vec<Section> }
+
+fn pe(b: [u8]) -> Pe fails { Wrong } { pe_in(b)? ?? (fail damaged("program")) }
+
+fn pe_in(b: [u8]) -> Option<Pe> fails { Wrong } {
+    let no = wrong("this is no program for Windows: it does not begin as one")
+    if b.len < 64 || b[0] != 'M' || b[1] != 'Z' { fail no }
+    let at = u32_at(b, 60)?
+    if u32_at(b, at)? != 0x4550 { fail no }
+    let (coff, optional) = (at + 4, at + 24)
+    let size = u16_at(b, coff + 16)?
+    let magic = u16_at(b, optional)?
+    if magic == 0x10b { fail wrong("this program has 32 bits: verx makes apps for x64 and arm64") }
+    // Five of its tables are read here; every linker writes sixteen.
+    if magic != 0x20b || size < 152 || u32_at(b, optional + 108)? < 5 { return .None }
+    let p = Pe { machine: u16_at(b, coff)?, coff, optional, table: optional + size, align: u32_at(b, optional + 32)?, file_align: u32_at(b, optional + 36)?, headers: u32_at(b, optional + 60)?, sections: [] }
+    if p.align == 0 || p.file_align == 0 || p.headers > b.len { return .None }
+    for i in 0..u16_at(b, coff + 2)? {
+        let head = p.table + 40 * i
+        let s = Section { head, size: u32_at(b, head + 8)?, at: u32_at(b, head + 12)?, raw: u32_at(b, head + 16)?, from: u32_at(b, head + 20)? }
+        if s.raw > 0 { let _ = part(b, s.from, s.raw)? }
+        p.sections.push(s)
+    }
+    .Some(p)
+}
+
+/// Where in the file is what will be at this address.
+fn Pe.place(p: Pe, address: u64) -> Option<u64> {
+    for s in p.sections { if address >= s.at && address - s.at < s.raw { return .Some(s.from + address - s.at) } }
+    .None
+}
+
+/// The address and the length in one of the tables of the program: 1 is what it imports, 2 its resources, 4 its signature.
+fn Pe.told(p: Pe, b: [u8], which: u64) -> Option<(u64, u64)> { .Some((u32_at(b, p.optional + 112 + 8 * which)?, u32_at(b, p.optional + 116 + 8 * which)?)) }
+
+/// The entries of one directory, and where each leads.
+fn entries(b: [u8], start: u64, at: u64, mut left: u64) -> Option<Vec<(Key, u64)>> {
+    let count = u16_at(b, start + at + 12)? + u16_at(b, start + at + 14)?
+    if count > left { return .None }
+    left -= count
+    let out: Vec<(Key, u64)> = []
+    for i in 0..count {
+        let (name, to) = (u32_at(b, start + at + 16 + 8 * i)?, u32_at(b, start + at + 20 + 8 * i)?)
+        let key = Key {}
+        if name >= HIGH {
+            let text = start + name - HIGH
+            for k in 0..u16_at(b, text)? { key.units.push(u16_at(b, text + 2 + 2 * k)?.to_u16()) }
+        } else { key.number = name.to_u32() }
+        out.push((key, to))
+    }
+    .Some(out)
+}
+
+fn Pe.resources(p: Pe, b: [u8]) -> Option<Vec<Resource>> {
+    let out: Vec<Resource> = []
+    let (address, size) = p.told(b, 2)?
+    if address == 0 || size == 0 { return .Some(out) }
+    let start = p.place(address)?
+    let left = MOST_ENTRIES
+    for (kind, names) in entries(b, start, 0, mut left)? {
+        if names < HIGH { return .None }
+        for (name, languages) in entries(b, start, names - HIGH, mut left)? {
+            if languages < HIGH { return .None }
+            for (language, at) in entries(b, start, languages - HIGH, mut left)? {
+                if at >= HIGH || !language.units.is_empty() { return .None }
+                let data = part(b, p.place(u32_at(b, start + at)?)?, u32_at(b, start + at + 4)?)?
+                out.push(Resource { kind: kind.clone(), name: name.clone(), language: language.number, page: u32_at(b, start + at + 8)?.to_u32(), data: data.to_vec() })
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Texts come before numbers, and each in its order: Windows looks for them by halves.
+fn order(a: Key, b: Key) -> std.Ordering {
+    if a.units.is_empty() != b.units.is_empty() { return if b.units.is_empty() { .Less } else { .Greater } }
+    for i in 0..std.num.min(a.units.len(), b.units.len()) { if a.units[i] != b.units[i] { return a.units[i].cmp(b.units[i]) } }
+    if a.units.len() != b.units.len() { return a.units.len().cmp(b.units.len()) }
+    a.number.cmp(b.number)
+}
+
+fn up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+fn pad(mut out: Vec<u8>, to: u64) { while out.len() % to != 0 { out.push(0) } }
+
+/// The section with all of these, for the address `start`.
+fn laid_out(move all: Vec<Resource>, start: u64) -> Vec<u8> {
+    all.sort_by(|a, b| {
+        let kinds = order(a.kind, b.kind)
+        let names = order(a.name, b.name)
+        if kinds != .Equal { kinds } else if names != .Equal { names } else { a.language.cmp(b.language) }
+    })
+    // From where to where one kind goes, and one name of a kind.
+    let kinds: Vec<(u64, u64)> = []
+    let names: Vec<(u64, u64)> = []
+    for i in 0..all.len() {
+        let same = i > 0 && all[i].kind == all[i - 1].kind
+        if same { let n = kinds.len() - 1; kinds[n].1 = i + 1 } else { kinds.push((i, i + 1)) }
+        if same && all[i].name == all[i - 1].name { let n = names.len() - 1; names[n].1 = i + 1 } else { names.push((i, i + 1)) }
+    }
+    // The directories, then a row for each content, the texts, and the contents.
+    let rows = 16 * (1 + kinds.len() + names.len()) + 8 * (kinds.len() + names.len() + all.len())
+    let texts_at = rows + 16 * all.len()
+    let texts: Vec<u8> = []
+    let out: Vec<u8> = []
+    let next = 16 + 8 * kinds.len()
+    push_head(mut out, [all[k.0].kind.clone() for k in kinds])
+    for k in kinds {
+        push_key(mut out, all[k.0].kind, mut texts, texts_at)
+        out.push_u32_le((HIGH + next).to_u32())
+        next += 16
+        for n in names { if n.0 >= k.0 && n.0 < k.1 { next += 8 } }
+    }
+    for k in kinds {
+        let inside: Vec<(u64, u64)> = [(n.0, n.1) for n in names if n.0 >= k.0 && n.0 < k.1]
+        push_head(mut out, [all[n.0].name.clone() for n in inside])
+        for n in inside {
+            push_key(mut out, all[n.0].name, mut texts, texts_at)
+            out.push_u32_le((HIGH + next).to_u32())
+            next += 16 + 8 * (n.1 - n.0)
+        }
+    }
+    for n in names {
+        push_head(mut out, [Key { number: all[i].language } for i in n.0..n.1])
+        for i in n.0..n.1 {
+            out.push_u32_le(all[i].language)
+            out.push_u32_le((rows + 16 * i).to_u32())
+        }
+    }
+    let at = up(texts_at + texts.len(), 8)
+    for r in all {
+        out.push_u32_le((start + at).to_u32())
+        out.push_u32_le(r.data.len().to_u32())
+        out.push_u32_le(r.page)
+        out.push_u32_le(0)
+        at = up(at + r.data.len(), 8)
+    }
+    out.push_bytes(texts)
+    for r in all { pad(mut out, 8); out.push_bytes(r.data) }
+    out
+}
+
+fn push_head(mut out: Vec<u8>, keys: Vec<Key>) {
+    let texts = 0u64
+    for k in keys { if !k.units.is_empty() { texts += 1 } }
+    for _ in 0..3 { out.push_u32_le(0) }
+    out.push_u16_le(texts.to_u16())
+    out.push_u16_le((keys.len() - texts).to_u16())
+}
+
+fn push_key(mut out: Vec<u8>, k: Key, mut texts: Vec<u8>, texts_at: u64) {
+    if k.units.is_empty() { out.push_u32_le(k.number); return }
+    out.push_u32_le((HIGH + texts_at + texts.len()).to_u32())
+    texts.push_u16_le(k.units.len().to_u16())
+    for u in k.units { texts.push_u16_le(u) }
+}
+
+/// What the properties of a program show.
+pub struct Version {
+    pub version: str
+    pub product: str
+    pub description: str
+    /// The name of the file, with `.exe`.
+    pub file: str
+    pub company: str = ""
+    pub copyright: str = ""
+}
+
+/// A part of a version resource: its length, the length and the kind of its value, its name, its value, and the parts in it.
+fn version_part(name: str, value: [u8], count: u64, text: bool, inner: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(0)
+    out.push_u16_le(count.to_u16())
+    out.push_u16_le(if text { 1 } else { 0 })
+    push_wide(mut out, name)
+    pad(mut out, 4)
+    out.push_bytes(value)
+    for i in inner { pad(mut out, 4); out.push_bytes(i) }
+    out.put_u16_le(0, out.len().to_u16())
+    out
+}
+
+/// In UTF-16, with a zero at the end.
+fn push_wide(mut out: Vec<u8>, s: str) {
+    for u in std.utf16.utf8_to_utf16(s) { out.push_u16_le(u) }
+    out.push_u16_le(0)
+}
+
+fn Version.resource(v: Version) -> Vec<u8> fails { Wrong } {
+    let n = numbers(v.version)?
+    let four = four(v.version)?
+    let texts: Vec<Vec<u8>> = []
+    for (name, text) in [("CompanyName", v.company.clone()), ("FileDescription", v.description.clone()), ("FileVersion", four.clone()), ("InternalName", v.file.clone()), ("LegalCopyright", v.copyright.clone()), ("OriginalFilename", v.file.clone()), ("ProductName", v.product.clone()), ("ProductVersion", four)] {
+        if text.is_empty() { continue }
+        // All of them together have a length of 16 bits.
+        if text.len() > 4000 { fail wrong("the $name of the program would have ${text.len()} bytes: 4000 are the most") }
+        let value: Vec<u8> = []
+        push_wide(mut value, text)
+        texts.push(version_part(name, value, value.len() / 2, true, []))
+    }
+    let fixed: Vec<u8> = []
+    for x in [0xFEEF04BDu32, 0x10000, n[0] << 16 | n[1], n[2] << 16 | n[3], n[0] << 16 | n[1], n[2] << 16 | n[3], 0x3F, 0, 0x40004, 1, 0, 0, 0] { fixed.push_u32_le(x) }
+    // English, in UTF-16.
+    let table = version_part("StringFileInfo", [], 0, true, [version_part("040904b0", [], 0, true, texts)])
+    let speaks = version_part("VarFileInfo", [], 0, true, [version_part("Translation", [9u8, 4, 0xB0, 4], 4, false, [])])
+    version_part("VS_VERSION_INFO", fixed, 52, false, [table, speaks])
+}
+
+/// The texts of a version resource, by their names.
+pub fn version_texts(data: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let _ = version_walk(data, 0, data.len, 0, mut out)
+    out
+}
+
+/// One part and what is in it. Answers where it ends.
+fn version_walk(b: [u8], at: u64, end: u64, depth: u64, mut out: Vec<(str, str)>) -> Option<u64> {
+    let (size, count, kind) = (u16_at(b, at)?, u16_at(b, at + 2)?, u16_at(b, at + 4)?)
+    if size < 6 || at + size > end || depth > 3 { return .None }
+    let next = at + 6
+    let name = wide_at(b, mut next)?
+    next = up(next, 4)
+    if depth == 3 && kind == 1 { out.push((name, if count == 0 { "" } else { wide_at(b, mut next)? })) } else {
+        next = up(next + if kind == 1 { 2 * count } else { count }, 4)
+        while next < at + size { next = up(version_walk(b, next, at + size, depth + 1, mut out)?, 4) }
+    }
+    .Some(at + size)
+}
+
+fn wide_at(b: [u8], mut at: u64) -> Option<str> {
+    let units: Vec<u16> = []
+    loop {
+        let u = u16_at(b, at)?.to_u16()
+        at += 2
+        if u == 0 { return .Some(std.utf16.utf16_to_utf8_lossy(units)) }
+        units.push(u)
+    }
+}
+
+/// What a program is to say of itself.
+pub struct Stamp {
+    pub manifest: str
+    /// The file .ico.
+    pub icon: Option<Vec<u8>>
+    pub version: Version
+    /// Whether it runs in a terminal. Windows opens one for it if it was not started there.
+    pub console: bool
+}
+
+/// The numbers of the pictures in the groups with icons for which `which` holds.
+fn pictures(all: Vec<Resource>, which: |Resource| -> bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for r in all { if numbered(r, ICON_GROUP) && which(r) { for i in 0..u16_at(r.data, 4) ?? 0 { if u16_at(r.data, 18 + 14 * i) is .Some(n) { out.push(n.to_u32()) } } } }
+    out
+}
+
+/// Puts an .ico in as the first of the icons with a number, which is the one that Explorer shows.
+fn put_icon(mut all: Vec<Resource>, ico: [u8]) -> Option<()> {
+    let gone = pictures(all, |r| is_first(r))
+    let kept = pictures(all, |r| !is_first(r))
+    all.retain(|r| !(numbered(r, ICON_GROUP) && is_first(r)) && !(numbered(r, ICON) && gone.contains(r.name.number) && !kept.contains(r.name.number)))
+    let next = 1u32
+    for r in all { if numbered(r, ICON) && r.name.number >= next { next = r.name.number + 1 } }
+    // The list of an .ico and of a group are the same but for the end of each row: where the picture is, or its number.
+    let group = part(ico, 0, 6)?.to_vec()
+    for i in 0..u16_at(ico, 4)? {
+        let row = 6 + 16 * i
+        group.push_bytes(part(ico, row, 12)?)
+        if next > 65535 { return .None }
+        group.push_u16_le(next.to_u16())
+        all.push(Resource { kind: Key { number: ICON }, name: Key { number: next }, data: part(ico, u32_at(ico, row + 12)?, u32_at(ico, row + 8)?)?.to_vec() })
+        next += 1
+    }
+    all.push(Resource { kind: Key { number: ICON_GROUP }, name: Key { number: 1 }, data: group })
+    .Some(())
+}
+
+/// The program with this manifest, icon and version in it, beside the resources that it has.
+///
+/// A signed program is refused: we sign last, so somebody else has finished this one, and it would no longer be theirs. So are bytes
+/// behind the last section: whoever put them there finds them by the length of the file.
+pub fn stamped(program: [u8], s: Stamp) -> Vec<u8> fails { Wrong } {
+    let p = pe(program)?
+    let all = p.resources(program) ?? (fail damaged("list of resources in the program"))
+    // In every language: Windows takes the one of its own. What says the version may have any number, and there is to be one only.
+    all.retain(|r| !(numbered(r, MANIFEST) && is_first(r)) && !numbered(r, VERSION))
+    all.push(Resource { kind: Key { number: MANIFEST }, name: Key { number: 1 }, page: 65001, data: std.bytes.of_str(s.manifest) })
+    all.push(Resource { kind: Key { number: VERSION }, name: Key { number: 1 }, data: s.version.resource()? })
+    if s.icon is .Some(ico) { put_icon(mut all, ico) ?? (fail damaged("icon")) }
+    let out = p.without_symbols(program)?
+    p.put_resources(program, move all, mut out)?
+    out.put_u16_le(p.optional + 68, if s.console { 3 } else { 2 })
+    out.put_u32_le(p.optional + 64, 0)
+    out.put_u32_le(p.optional + 64, checksum(out))
+    out
+}
+
+/// The program up to the end of its last section. Some linkers put the names for a debugger behind that, which nothing asks for.
+fn Pe.without_symbols(p: Pe, b: [u8]) -> Vec<u8> fails { Wrong } {
+    if p.told(b, 4) != .Some((0, 0)) { fail wrong("the program is signed: what verx puts into it would break the signature") }
+    let end = p.headers
+    for s in p.sections { if s.raw > 0 { end = std.num.max(end, s.from + s.raw) } }
+    let out = b[0..end].to_vec()
+    if b.len == end { return out }
+    // Names of 18 bytes each, and a list of the long ones, which begins with its length.
+    let symbols = u32_at(b, p.coff + 8) ?? 0
+    let texts = symbols + 18 * (u32_at(b, p.coff + 12) ?? 0)
+    let stop = texts + (u32_at(b, texts) ?? 0)
+    if symbols < end || stop < b.len { fail wrong("the program has something behind its last section: put that there after verx, or beside the program") }
+    out.put_u32_le(p.coff + 8, 0)
+    out.put_u32_le(p.coff + 12, 0)
+    out
+}
+
+/// Writes the section with the resources, in the place of the one there is if that is the last, or else behind all others.
+fn Pe.put_resources(p: Pe, b: [u8], move all: Vec<Resource>, mut out: Vec<u8>) fails { Wrong } {
+    let had = (p.told(b, 2) ?? (0, 0)).0
+    let next = up(p.headers, p.align)
+    // Windows wants each section right behind the one before, by the size that it has in memory.
+    for s in p.sections { next = std.num.max(next, up(s.at + if s.size == 0 { s.raw } else { s.size }, p.align)) }
+    let last = p.sections.len() - 1
+    let (head, start) = if had != 0 && p.sections[last].at == had && p.sections[last].from + p.sections[last].raw == out.len() {
+        out.truncate(p.sections[last].from)
+        (p.sections[last].head, had)
+    } else {
+        let head = p.table + 40 * p.sections.len()
+        let room = part(b, head, 40) ?? (fail damaged("program"))
+        if head + 40 > p.headers || room != [0u8; 40] { fail wrong("the program has no room for one more section, which its icon and version need") }
+        // The old one stays, for its place cannot be closed, and only its name tells the two apart.
+        for s in p.sections { if had != 0 && s.at == had { put_name(mut out, s.head, ".rsrc0") } }
+        out.put_u16_le(p.coff + 2, (p.sections.len() + 1).to_u16())
+        (head, next)
+    }
+    let data = laid_out(move all, start)
+    pad(mut out, p.file_align)
+    let from = out.len()
+    out.push_bytes(data)
+    pad(mut out, p.file_align)
+    put_name(mut out, head, ".rsrc")
+    for (at, n) in [(8u64, data.len()), (12, start), (16, out.len() - from), (20, from), (24, 0), (28, 0), (32, 0), (36, 0x40000040)] { out.put_u32_le(head + at, n.to_u32()) }
+    out.put_u32_le(p.optional + 56, up(start + data.len(), p.align).to_u32())
+    out.put_u32_le(p.optional + 128, start.to_u32())
+    out.put_u32_le(p.optional + 132, data.len().to_u32())
+}
+
+/// The name of a section has eight bytes.
+fn put_name(mut out: Vec<u8>, at: u64, name: str) { for i in 0..8u64 { out[at + i] = if i < name.len() { name.byte(i) } else { 0u8 } } }
+
+/// The sum of all pairs of bytes, with what runs over added again, and the length. The place for it counts as zero.
+fn checksum(b: [u8]) -> u32 {
+    let sum = 0u64
+    for i in 0..b.len / 2 { sum += b[2 * i].to_u64() | b[2 * i + 1].to_u64() << 8 }
+    if b.len % 2 == 1 { sum += b[b.len - 1].to_u64() }
+    while sum > 0xFFFF { sum = (sum & 0xFFFF) + (sum >> 16) }
+    (sum + b.len).to_u32()
+}
+
+/// A program or a library for Windows, as far as it says what it is.
+pub struct Program {
+    /// `x64`, `arm64` or `another processor`.
+    pub arch: str
+    pub console: bool
+    /// What has to be there before it starts.
+    pub libraries: Vec<str>
+    pub resources: Vec<Resource>
+    /// Whether there is a signature; not whether it holds.
+    pub signed: bool
+}
+
+pub fn read_program(b: [u8]) -> Program fails { Wrong } {
+    let p = pe(b)?
+    program_in(p, b) ?? (fail damaged("program"))
+}
+
+fn program_in(p: Pe, b: [u8]) -> Option<Program> {
+    let libraries: Vec<str> = []
+    let (address, _) = p.told(b, 1)?
+    if address != 0 {
+        let row = p.place(address)?
+        while u32_at(b, row + 12)? != 0 {
+            let at = p.place(u32_at(b, row + 12)?)?
+            libraries.push(std.text.from_utf8_lossy(b[at..std.bytes.find_byte(b, at, b.len, 0)]))
+            row += 20
+        }
+    }
+    let arch = match p.machine { 0x8664 => "x64", 0xAA64 => "arm64", _ => "another processor" }
+    .Some(Program { arch, console: u16_at(b, p.optional + 68)? == 3, libraries, resources: p.resources(b)?, signed: p.told(b, 4)? != (0, 0) })
+}
+
+/// Its resource of this kind with the number 1.
+fn Program.first(p: Program, kind: u32) -> Vec<u8> {
+    for r in p.resources { if numbered(r, kind) && is_first(r) { return r.data.clone() } }
+    []
+}
+
+pub fn Program.manifest(p: Program) -> str { std.text.from_utf8_lossy(p.first(MANIFEST)) }
+
+/// A text of its version, such as `ProductName`; empty if it has none.
+pub fn Program.says(p: Program, name: str) -> str {
+    for t in version_texts(p.first(VERSION)) { if t.0 == name { return t.1.clone() } }
+    ""
+}

@@ -1,0 +1,25 @@
+/// What this machine has and lacks.
+namespace verx
+
+@derive(cli.Command)
+struct DoctorArgs {
+    place: Place
+    common: Common
+    @cli.Command(short: "t", value_name: "TARGET", help: "Only what this system needs")
+    target: Option<str>
+}
+
+/// The Blood that a workspace asks for; empty if this folder is in none.
+fn wanted_blood(folder: str) -> str needs { std.sys.Fs } {
+    let text = try { let (root, _) = workspace_of(whole(folder)?)?; std.sys.Fs.read_text("$root/workspace.blood")? } catch { Failed { .. } | std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    for line in text.split("\n") { if line.trim().starts_with("toolchain:") { let parts = line.split("\""); if parts.len() > 1 { return parts[1].clone() } } }
+    ""
+}
+
+fn doctor(m: Manner, o: DoctorArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    // A server needs what an app for the same system needs, and less.
+    let target: Option<verx_toolchain.Target> = if o.target is .Some(_) { let a = asked_of(o.target)?; if !a.apps.is_empty() { .Some(a.apps[0]) } else if !a.servers.is_empty() { .Some(a.servers[0]) } else { .None } } else { .None }
+    let r = verx_toolchain.doctor(target, wanted_blood(or(o.place.project, ".")))
+    report(if m.json { std.json.encode(r) } else { r.text() })?
+    if r.ok { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,172 @@
+/// What an app can be opened on from here: this machine, simulators, and what is attached. Only asks; nothing is started for it.
+namespace verx
+
+@derive(cli.Command)
+struct DevicesArgs { common: Common }
+
+/// `state` is `ready`, or what is in the way: `shutdown` for a simulator that is off, `unavailable` for a phone that is known, but not here.
+@derive(Eq, Show)
+struct Device { id: str, name: str, platform: str, kind: str, state: str, arch: str, os: str = "" }
+
+/// What was found, and what could not be asked. A way that fails is not the same as one that finds nothing.
+struct Around { all: Vec<Device> = [], troubles: Vec<str> = [] }
+
+fn devices(m: Manner, _: DevicesArgs) -> u8 needs { std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    let host = verx_toolchain.Machine.host()
+    let a = Around { all: [this_one(host)] }
+    if host.system is .MacOs {
+        try { a.all.append_move(simulators_in(told_by(["xcrun", "simctl", "list", "devices", "available", "-j"])?, arch_text(host))?) } catch { f => a.troubles.push("simulators: ${f.text}") }
+        try { a.all.append_move(phones_in(told_by_devicectl()?)?) } catch { f => a.troubles.push("iPhones: ${f.text}") }
+    }
+    if adb() is .Some(tool) { try { androids(tool, mut a)? } catch { f => a.troubles.push("Android: ${f.text}") } }
+    for t in a.troubles { if !m.json { std.sys.Stdio.eprintln("${m.paint("33", "warning:")} $t") } }
+    report(if m.json { a.json() } else { a.text() })?
+    0u8
+}
+
+fn arch_text(h: verx_toolchain.Host) -> str { match h.arch { .Arm64 => "arm64", .X64 => "x64" } }
+
+fn this_one(h: verx_toolchain.Host) -> Device {
+    let (platform, name) = match h.system { .MacOs => ("macos", "macOS"), .Linux => ("linux", "Linux"), .Windows => ("windows", "Windows") }
+    let arch = arch_text(h)
+    Device { id: "$platform-$arch", name: "Local $name ($arch)", platform, kind: "desktop", state: "ready", arch }
+}
+
+fn json_said(said: str, by: str) -> std.json.Value fails { Failed } { std.json.decode<std.json.Value>(said) catch { _ => fail Failed { text: "$by did not answer as it is known to" } } }
+
+/// `com.apple.CoreSimulator.SimRuntime.iOS-27-2`: the system, and its version.
+fn runtime_of(name: str) -> (str, str) {
+    let last = name.split(".")
+    let words = last[last.len() - 1].split("-")
+    let system = match words[0] { "iOS" => "ios", "tvOS" => "tvos", "watchOS" => "watchos", "xrOS" => "visionos", _ => words[0].lower() }
+    let version: Vec<str> = [words[i].clone() for i in 1..words.len()]
+    (system, std.text.join(version, "."))
+}
+
+fn simulators_in(said: str, arch: str) -> Vec<Device> fails { Failed } {
+    let v = json_said(said, "simctl")?
+    let out: Vec<Device> = []
+    let .Some(.Object { keys, values }) = v.get_view("devices") else { fail Failed { text: "simctl did not answer as it is known to" } }
+    for i in 0..keys.len() {
+        let (platform, os) = runtime_of(keys[i])
+        if values[i] is .List { items } {
+            for k in 0..items.len() {
+                let d = items[k]
+                let state = text_at(d, "state").lower()
+                out.push(Device { id: text_at(d, "udid"), name: text_at(d, "name"), platform: platform.clone(), kind: "simulator", state: if state == "booted" { "ready" } else { state }, arch: arch.clone(), os: os.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// devicectl puts its JSON into a file; `-` is the output.
+fn told_by_devicectl() -> str needs { std.sys.Process } fails { Failed } { told_by(["xcrun", "devicectl", "list", "devices", "--timeout", "5", "--quiet", "--json-output", "-"])? }
+
+fn under_at(v: std.json.Value, keys: [str]) -> str {
+    let at = v.clone()
+    for i in 0..keys.len {
+        if i + 1 == keys.len { return text_at(at, keys[i]) }
+        let next = match at.get_view(keys[i]) { .Some(x) => x.to_owned(), .None => return "" }
+        at = next
+    }
+    ""
+}
+
+/// The older of the two places where devicectl says a thing, or the newer, which is to replace it.
+fn either(d: std.json.Value, old: [str], new: [str]) -> str { let a = under_at(d, old); if a.is_empty() { under_at(d, new) } else { a } }
+
+/// The devices that are no simulators; newer versions tell of those too.
+fn phones_in(said: str) -> Vec<Device> fails { Failed } {
+    let v = json_said(said, "devicectl")?
+    let result = match v.get_view("result") { .Some(r) => r.to_owned(), .None => fail Failed { text: "devicectl did not answer as it is known to" } }
+    let .Some(.List { items }) = result.get_view("devices") else { fail Failed { text: "devicectl did not answer as it is known to" } }
+    let out: Vec<Device> = []
+    for k in 0..items.len() {
+        let d = items[k]
+        let reality = either(d, ["hardwareProperties", "reality"], ["properties", "hardware", "reality"])
+        if reality == "simulated" || reality == "virtual" { continue }
+        let tunnel = either(d, ["connectionProperties", "tunnelState"], ["properties", "connection", "state"])
+        let way = either(d, ["connectionProperties", "transportType"], ["properties", "connection", "transportType"])
+        let paired = either(d, ["connectionProperties", "pairingState"], ["properties", "connection", "pairingState"])
+        out.push(Device {
+            id: either(d, ["hardwareProperties", "udid"], ["properties", "hardware", "udid"])
+            name: either(d, ["deviceProperties", "name"], ["properties", "software", "name"])
+            platform: either(d, ["hardwareProperties", "platform"], ["properties", "hardware", "platform"]).lower()
+            kind: "device"
+            // Connected, or here and only not in use, which devicectl calls available. Without a way to it the device is only known.
+            state: if paired == "unpaired" { "unpaired" } else if tunnel == "connected" || (tunnel == "disconnected" && !way.is_empty()) { "ready" } else { "unavailable" }
+            arch: "arm64"
+            os: under_at(d, ["deviceProperties", "osVersionNumber"])
+        })
+    }
+    out
+}
+
+/// The adb of the SDK, or the one that the shell would start.
+fn adb() -> Option<str> needs { verx_toolchain.Machine } {
+    let host = verx_toolchain.Machine.host()
+    // Without the SDK there may still be an adb.
+    if (try verx_toolchain.find_android()) is .Ok(sdk) {
+        let own = host.join(sdk, "platform-tools/${host.program("adb")}")
+        if verx_toolchain.Machine.at(own) is .Some(.File) { return .Some(own) }
+    }
+    let path = verx_toolchain.Machine.variable("PATH") ?? ""
+    for dir in path.split(if host.system is .Windows { ";" } else { ":" }) {
+        if dir.is_empty() { continue }
+        let at = host.join(dir, host.program("adb"))
+        if verx_toolchain.Machine.at(at) is .Some(.File) { return .Some(at) }
+    }
+    .None
+}
+
+/// adb starts a server of its own if there is none, and leaves it.
+fn androids(tool: str, mut a: Around) needs { std.sys.Process } fails { Failed } {
+    for d in androids_in(told_by([tool.clone(), "devices", "-l"])?) {
+        let said = if d.state == "ready" { try { told_by(on_device(tool, d.id, ["getprop"]))? } catch { f => { a.troubles.push("${d.id}: ${f.text}"); "" } } } else { "" }
+        a.all.push(Device { arch: arch_of(property(said, "ro.product.cpu.abi")), os: property(said, "ro.build.version.release"), ..d.clone() })
+    }
+}
+
+/// Android's names for processors, as verx says them.
+fn arch_of(abi: str) -> str { match abi { "arm64-v8a" => "arm64", "armeabi-v7a" | "armeabi" => "arm", _ => abi.clone() } }
+
+fn is_state(word: str) -> bool { for s in STATES { if s == word { return true } }; false }
+
+/// All that adb can say of a device. `no` begins "no permissions", which goes on with what Linux wants.
+const STATES: [str; 14] = ["device", "offline", "unauthorized", "authorizing", "connecting", "no", "bootloader", "recovery", "sideload", "rescue", "host", "detached", "fastbootd", "unknown"]
+
+fn androids_in(said: str) -> Vec<Device> {
+    let out: Vec<Device> = []
+    for line in said.split("\n") {
+        let words = line.split_whitespace()
+        // The first line is a heading, and before it adb may tell of its server.
+        if words.len() < 2 || line.starts_with("*") || line.starts_with("List of") { continue }
+        // The serial of one in the network can have a space in it, `adb-R58 (2)._adb-tls-connect._tcp`.
+        let at = 0u64
+        for i in 1..words.len() { if at == 0 && is_state(words[i]) { at = i } }
+        if at == 0 { continue }
+        let id = std.text.join([words[i].clone() for i in 0..at], " ")
+        let name = ""
+        let code = ""
+        for i in at + 1..words.len() {
+            if words[i].starts_with("model:") { name = words[i][6..].clone().replace("_", " ") }
+            if words[i].starts_with("device:") { code = words[i][7..].clone() }
+        }
+        if name.is_empty() { name = if code.is_empty() { id.clone() } else { code } }
+        let state = match words[at] { "device" => "ready", "no" => "no permissions", _ => words[at].clone() }
+        out.push(Device { kind: if id.starts_with("emulator-") { "emulator" } else { "device" }, id, name, platform: "android", state, arch: "" })
+    }
+    out
+}
+
+fn Around.json(a: Around) -> str {
+    let rows: Vec<str> = ["{ \"id\": ${quoted(d.id)}, \"name\": ${quoted(d.name)}, \"platform\": ${quoted(d.platform)}, \"kind\": ${quoted(d.kind)}, \"state\": ${quoted(d.state)}, \"arch\": ${quoted(d.arch)}, \"os\": ${quoted(d.os)} }" for d in a.all]
+    "{\n  \"ok\": true,\n  \"count\": ${a.all.len()},\n${rows_of("devices", rows)},\n${rows_of("warnings", [quoted(t) for t in a.troubles])}\n}"
+}
+
+fn Around.text(a: Around) -> str {
+    let out: Vec<str> = ["verx devices (${a.all.len()} found):"]
+    for d in a.all { out.push("  [${d.state}] ${d.id} (${d.kind}, ${d.platform}${if d.os.is_empty() { "" } else { " ${d.os}" }}${if d.arch.is_empty() { "" } else { "/${d.arch}" }}) — ${d.name}") }
+    std.text.join(out, "\n")
+}

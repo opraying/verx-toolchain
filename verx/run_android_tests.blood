@@ -1,0 +1,192 @@
+namespace verx
+
+fn droid(id: str, name: str, state: str) -> Device { Device { id: id.clone(), name: name.clone(), platform: "android", kind: "device", state: state.clone(), arch: "arm64" } }
+
+fn no_droid(all: [Device], asked: str) -> str { try { let _ = droid_of(all, asked)?; "" } catch { f => "${f.text}; ${f.hint}" } }
+
+test "an app goes to the only Android device or the one that was asked for, and to none if that is not clear" {
+    let phone = Device { platform: "ios", ..droid("P", "iPhone", "ready") }
+    let all = [phone, droid("A", "Pixel 9", "ready"), droid("B", "Pixel 9", "ready"), droid("C", "Fold", "unauthorized"), droid("D", "D", "offline")]
+    assert droid_of(all, "B")?.id == "B" && droid_of(all[0..2], "Pixel 9")?.id == "A"
+    // One that cannot take it is not in the way of the one that can.
+    assert droid_of([droid("C", "Fold", "unauthorized"), droid("A", "Pixel 9", "ready")], "")?.id == "A"
+    assert no_droid(all, "").contains("2 Android devices are there: Pixel 9 (A), Pixel 9 (B); say which with its serial, -d A") && no_droid(all, "Pixel 9").contains("say which")
+    assert no_droid(all, "C").contains("Fold (C) does not trust this computer yet; unlock it") && no_droid(all, "D").starts_with("D is offline")
+    assert no_droid(all, "P").contains("there is no Android device \"P\"") && no_droid(all[0..1], "").contains("no Android device is there; attach")
+}
+
+const PIXEL: str = "[ro.build.version.release]: [15]\r\n[ro.build.version.sdk]: [35]\r\n[ro.product.cpu.abi]: [arm64-v8a]\r\n[ro.product.cpu.abilist]: [arm64-v8a,armeabi-v7a]\r\n[ro.product.cpu.abilist32]: [armeabi-v7a]\r\n"
+
+fn cannot(said: str, oldest: u32) -> str { try { can_take(droid("A", "Pixel", "ready"), said, oldest)?; "" } catch { f => f.text.clone() } }
+
+test "a device with another processor or too old an Android is refused" {
+    assert cannot(PIXEL, 28).is_empty() && cannot(PIXEL, 35).is_empty()
+    assert cannot(PIXEL, 36).contains("has Android 15, API 35, and the app needs API 36")
+    // The emulator of a PC runs programs for phones too, if its list says so.
+    assert cannot("[ro.product.cpu.abi]: [x86_64]\n[ro.product.cpu.abilist]: [x86_64,arm64-v8a]", 28).is_empty()
+    assert cannot("[ro.product.cpu.abi]: [x86_64]\n[ro.product.cpu.abilist]: [x86_64]", 28).contains("runs programs for x86_64, and the app is for arm64-v8a")
+    assert cannot("[ro.product.cpu.abi]: [armeabi-v7a]", 28).contains("armeabi-v7a") && cannot("", 28).is_empty()
+}
+
+test "nothing in a word means anything to the shell of the device" {
+    let line = on_device("/sdk/adb", "A", ["am", "start", "-n", "org.example.demo/blood.runtime.BloodActivity", "a b;reboot", "$$(id)", "it's", ""])
+    assert line == ["/sdk/adb", "-s", "A", "shell", "am start -n org.example.demo/blood.runtime.BloodActivity 'a b;reboot' '$$(id)' 'it'\\''s' ''"]
+}
+
+fn put_out(code: u8, stdout: str, stderr: str) -> std.sys.Output { std.sys.Output { status: .Code { code }, stdout: stdout.clone(), stderr: stderr.clone() } }
+
+fn not_put(code: u8, stdout: str, stderr: str) -> str { match not_installed(put_out(code, stdout, stderr), droid("A", "Pixel", "ready"), "Demo", "org.example.demo") { .Some(f) => "${f.text}; ${f.hint}", .None => "" } }
+
+test "why an app is not on the device, and that removing the old one costs what is in it" {
+    assert not_put(0, "Performing Streamed Install\nSuccess\n", "").is_empty()
+    let other = not_put(1, "Performing Streamed Install\n", "adb: failed to install demo.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package org.example.demo signatures do not match newer version; ignoring!]")
+    assert other.contains("signed with another key") && other.contains("adb -s A uninstall org.example.demo removes it, and all that is stored in it")
+    // An older adb ends well all the same.
+    assert not_put(0, "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]", "").contains("is newer; raise \"app.build\"")
+    assert not_put(1, "", "adb: failed to install demo.apk: Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]").contains("no room left")
+    assert not_put(1, "", "Failure [INSTALL_FAILED_USER_RESTRICTED: Install canceled by user]").contains("Install via USB")
+    assert not_put(1, "", "cmd: Can't find service: package").contains("still starting")
+    // What is not known is shown as it is.
+    assert not_put(1, "", "Failure [INSTALL_PARSE_FAILED_NOT_APK: x]").contains("Demo cannot be installed on Pixel (A); Failure [INSTALL_PARSE_FAILED_NOT_APK: x]")
+    assert not_put(1, "", "adb: device offline").contains("adb: device offline")
+}
+
+test "what am start and pidof say" {
+    assert not_opened("Starting: Intent { act=android.intent.action.MAIN cmp=org.example.demo/blood.runtime.BloodActivity }").is_empty()
+    assert not_opened("Starting: Intent { cmp=a/b }\nError type 3\nError: Activity class {a/b} does not exist.\n") == "Error: Activity class {a/b} does not exist."
+    assert not_opened("java.lang.SecurityException: Permission Denial: starting Intent").contains("Permission Denial")
+    assert process_in(put_out(0, "5123\r\n", "")) == .Some(5123) && process_in(put_out(1, "", "")) == .Some(0) && process_in(put_out(1, "", "error: device 'A' not found")) is .None
+}
+
+fn text_in(line: str) -> str { match row_of(line) { .Some(r) => r.text.clone(), .None => "no line of the log" } }
+
+test "a line of the log" {
+    assert row_of("12-29 03:15:01.123  5123  5140 I blood   : a: b") == .Some(Row { pid: 5123, level: "I", tag: "blood", text: "a: b" })
+    assert text_in("12-29 03:15:01.123  5123  5140 E AndroidRuntime: \tat a.b(C.java:3)") == "\tat a.b(C.java:3)"
+    assert text_in("12-29 03:15:01.123  5123  5140 I blood   : ") == "" && row_of("--------- beginning of main") is .None && row_of("") is .None
+    assert harmless("a\u{1B}[2J\tb\u{9B}é\r") == "a[2J\tbé"
+    let rest: Vec<u8> = []
+    let bytes = std.bytes.of_str("é\nb")
+    // The first piece ends within the letter.
+    assert lines_in(bytes.view_of()[0..1], mut rest).is_empty() && lines_in(bytes.view_of()[1..bytes.len()], mut rest) == ["é"] && rest.len() == 1
+}
+
+fn line(pid: u64, level: str, tag: str, text: str) -> str { "12-29 03:15:01.123  $pid  $pid $level $tag: $text" }
+
+fn heard(mut h: Hearing, lines: [str]) -> Vec<str> { let out: Vec<str> = []; for l in lines { out.append_move(h.hear(l)) }; out }
+
+fn demo(pid: u64) -> Hearing { Hearing { id: "org.example.demo", pid } }
+
+test "only the lines of the app are shown, also if its process is there later or is another one" {
+    let h = demo(0)
+    let shown = heard(mut h, [
+        line(77, "I", "blood", "another app"), line(900, "I", "ActivityManager", "Start proc 77:org.example.demo2/u0a1 for x"), line(900, "I", "ActivityManager", "Start proc 78:org.example.demo:push/u0a2 for x")
+        line(900, "I", "ActivityManager", "Start proc 5123:org.example.demo/u0a150 for next-top-activity"), line(5123, "I", "blood", "one"), line(77, "I", "blood", "other")
+        line(5123, "I", "Zygote", "Process 5123 exited cleanly (1)")
+    ])
+    assert shown == ["I/blood: one", "I/Zygote: Process 5123 exited cleanly (1)"] && h.pid == 5123 && !h.over && !h.crashed
+    assert heard(mut h, [line(300, "I", "Zygote", "Process 51234 exited cleanly (1)"), line(300, "I", "Zygote", "Process 5123 exited due to signal 9 (Killed)")]).is_empty() && h.over && !h.crashed
+    assert heard(mut h, [line(900, "I", "ActivityManager", "Start proc 6000:org.example.demo/u0a150 for x"), line(6000, "I", "blood", "two")]) == ["I/blood: two"] && !h.over
+}
+
+fn ending(lines: [str]) -> str { let h = demo(5123); let _ = heard(mut h, lines); "${h.over} ${h.crashed} ${h.how}" }
+
+test "how an app ended" {
+    assert ending([line(300, "I", "Zygote", "Process 5123 exited cleanly (0)")]) == "true false "
+    // So a trap of Blood ends it.
+    assert ending([line(300, "I", "Zygote", "Process 5123 exited cleanly (101)")]) == "true true code 101"
+    assert ending([line(300, "I", "Zygote", "Process 5123 exited due to signal 11 (Segmentation fault)")]) == "true true signal 11"
+    assert ending([line(300, "I", "Zygote", "Process 5123 exited due to signal (6)")]) == "true true signal 6"
+    assert ending([line(900, "I", "ActivityManager", "Process org.example.demo (pid 5123) has died: fg  TOP")]) == "true false "
+    // Java ends itself after a crash, and what Android opens then is not followed.
+    let java = [line(5123, "E", "AndroidRuntime", "FATAL EXCEPTION: main"), line(300, "I", "Zygote", "Process 5123 exited due to signal 9 (Killed)"), line(900, "I", "ActivityManager", "Start proc 6000:org.example.demo/u0a150 for x")]
+    assert ending(java) == "true true "
+}
+
+/// What another process, `by`, writes of a crash.
+fn of(pid: u64, name: str, by: u64) -> Vec<str> { [line(by, "F", "DEBUG", "*** *** ***"), line(by, "F", "DEBUG", "pid: $pid, tid: $pid, name: main  >>> $name <<<"), line(by, "F", "DEBUG", "      #00 pc 0001  libapp.so")] }
+
+test "the report of a crash in C is shown if it is of this app" {
+    let h = demo(5123)
+    assert heard(mut h, of(77, "org.other", 400)).is_empty() && !h.crashed
+    let shown = heard(mut h, of(5123, "org.example.demo", 401))
+    assert shown == ["F/DEBUG: *** *** ***", "F/DEBUG: pid: 5123, tid: 5123, name: main  >>> org.example.demo <<<", "F/DEBUG:       #00 pc 0001  libapp.so"] && h.crashed
+    assert heard(mut h, of(78, "org.other", 402)).is_empty()
+}
+
+/// Stands in for adb: writes down what it is asked, and answers as a device would.
+layer PretendedAdb: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let words = "${cmd.program} ${std.text.join(cmd.args, " ")}"
+        std.sys.Fs.write("/asked", std.bytes.of_str("${std.sys.Fs.read_text("/asked") ?? ""}$words\n"))?
+        let said = if words.ends_with("devices -l") { std.sys.Fs.read_text("/devices") ?? "" } else if words.ends_with("getprop") { PIXEL } else if words.contains(" install ") { "Success\n" } else if words.contains(" date ") { "1767000000\r\n" } else if words.contains("pidof") { "5123\n" } else { "" }
+        std.sys.Output { status: .Code { code: 0 }, stdout: said, stderr: "" }
+    }
+    fn self_path() -> str { "/verx" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+const DEMO: str = "{ \"schema_version\": 1, \"app\": { \"name\": \"Demo\", \"id\": \"org.example.demo\", \"version\": \"1.2.0\" }, \"entry\": { \"android\": \"cmd/android\" } }"
+
+test "adb is asked for the device first, and then installs, closes, opens, in this order" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Env.Fixed(vars([("ANDROID_SERIAL", "B")])) } { provide { PretendedAdb } {
+        std.sys.Fs.write("/devices", std.bytes.of_str("List of devices attached\nA device model:One\nB device model:Two\n"))?
+        let p = Project { folder: ".", config: verx_config.read(DEMO)? }
+        // -d goes before the variable.
+        assert droid_for(p, "adb", .Some("A"))?.id == "A"
+        std.sys.Fs.write("/asked", std.bytes.of_str(""))?
+        let d = droid_for(p, "adb", .None)?
+        let began = open_on(QUIET, p, "adb", d, "/out/my demo.apk")?
+        assert began.since == 1767000000 && began.pid == 5123
+        assert std.sys.Fs.read_text("/asked")?.trim().split("\n") == [
+            "adb devices -l", "adb -s B shell getprop", "adb -s B install -r /out/my demo.apk", "adb -s B shell am force-stop org.example.demo", "adb -s B shell date '+%s'"
+            "adb -s B shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n org.example.demo/blood.runtime.BloodActivity", "adb -s B shell pidof org.example.demo"
+        ]
+    } }
+}
+
+test "without a device that can take the app nothing is built" {
+    provide { std.sys.Host, std.os.Libc } { provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Env.Fixed(vars([])) } {
+        let sdk = verx_toolchain.Drawn { host: verx_toolchain.Host { system: .Linux, arch: .X64 }, variables: [("ANDROID_HOME", "/sdk")], files: [("/sdk/platform-tools/adb", "")] }
+        provide { PretendedAdb, verx_toolchain.Machine.Drawing(sdk), bundles.Disk.Live, signing.NoStamps, EmptyShelf } {
+            std.sys.Fs.make_dir_all("/app")?
+            std.sys.Fs.write("/app/verx.jsonc", std.bytes.of_str(DEMO))?
+            std.sys.Fs.write("/devices", std.bytes.of_str("List of devices attached\nA unauthorized usb:1\n"))?
+            let o = RunArgs { place: Place { project: .Some("/app"), manifest: .None, variant: .None }, common: Common { json: true, no_color: true }, target: .Some("android-arm64"), device: .None, release: false, no_build: false, words: [] }
+            assert (try { "${run_app(QUIET, o)?}" } catch { f => f.text.clone() }) == "A does not trust this computer yet"
+            assert std.sys.Fs.read_text("/asked")? == "/sdk/platform-tools/adb devices -l\n"
+        }
+    } }
+}
+
+/// What following ends with. The program that stands for adb goes by the serial.
+fn followed(tool: str, serial: str) -> str needs { std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    try {
+        let signals = std.sys.Signals.open([.Hup]) catch { e => fail unwritten(e) }
+        defer { signals.close() ?? () }
+        "${follow(QUIET, "Demo", "org.example.demo", tool, droid(serial, serial, "ready"), Opened { since: 7, pid: 5123 }, signals)?}"
+    } catch { Failed { text, .. } => text }
+}
+
+test "following the log ends with the app, and says whether it crashed" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.os.temp_dir("tmp", "verx-adb")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let tool = "${std.sys.Fs.resolve(dir)?}/adb"
+        let ended = "echo '12-29 03:15:01.123   300   300 I Zygote  : Process 5123 exited cleanly"
+        std.sys.Fs.write(tool, std.bytes.of_str("#!/bin/sh\ncase \"$$*\" in\n*pidof*) echo 5123 ;;\n'-s well logcat -v threadtime -T 7.000') $ended (0)'; exec sleep 20 ;;\n'-s ill logcat '*) $ended (101)'; exec sleep 20 ;;\nesac\n"))?
+        {
+            let fd = std.sys.Fs.open(tool, std.sys.OpenHow.ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 493)?
+        }
+        provide { std.sys.Stdio.Null } {
+            assert followed(tool, "well") == "0" && followed(tool, "ill") == "1"
+            assert followed(tool, "gone").contains("the log of gone broke off")
+        }
+    }
+}

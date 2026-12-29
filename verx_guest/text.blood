@@ -1,0 +1,93 @@
+/// Looks for things in the source of packages, which is not compiled for that.
+namespace verx_guest
+
+pub struct Source { pub path: str, pub text: str }
+
+fn is_word(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b >= 128u8 }
+
+fn place_of(s: str, what: str) -> Option<u64> { let i: Option<u64> = try s.find(what); i }
+
+/// Every place where `what` stands.
+fn all_of(s: str, what: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    while from < s.len() {
+        match place_of(s[from..s.len()], what) { .Some(i) => { out.push(from + i); from = from + i + what.len() }, .None => break }
+    }
+    out
+}
+
+fn word_from(s: str, from: u64) -> str { let i = from; while i < s.len() && is_word(s.byte(i)) { i += 1 }; s[from..i].clone() }
+fn after_space(s: str, from: u64) -> u64 { let i = from; while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\n' || s.byte(i) == '\t' || s.byte(i) == '\r') { i += 1 }; i }
+
+/// A line without what is said about it.
+fn code_of(line: str) -> str { match place_of(line, "//") { .Some(i) => line[0..i].clone(), .None => line.clone() } }
+
+/// The services that can be on the other side of a line, by their short names.
+fn crossing_services(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in all_of(text, "@derive(") {
+        let rest = text[i..text.len()].clone()
+        let close = place_of(rest, ")") ?? continue
+        let derives = false
+        for at in all_of(rest[0..close].clone(), "Crosses") { if !is_word(rest.byte(at - 1)) && !is_word(rest.byte(at + 7)) { derives = true } }
+        if !derives { continue }
+        let p = after_space(rest, close + 1)
+        for word in ["pub ", "shareable ", "service "] {
+            if rest[p..rest.len()].starts_with(word) { p += word.len() } else if word != "shareable " { p = rest.len() }
+        }
+        if p < rest.len() { out.push(word_from(rest, p)) }
+    }
+    // Written by hand, as crossing.Offers.
+    for line in text.split("\n") {
+        if line.starts_with("pub layer ") {
+            let name = word_from(line, 10)
+            let end = 10 + name.len()
+            if !name.is_empty() && line[end..line.len()].starts_with(".Far") && (line.len() == end + 4 || !is_word(line.byte(end + 4))) && !out.contains(name) { out.push(name) }
+        }
+    }
+    out
+}
+
+/// The services whose layer `Far` is named.
+fn far_layers(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.split("\n") {
+        let line = code_of(l)
+        for i in all_of(line, ".Far") {
+            if i + 4 < line.len() && is_word(line.byte(i + 4)) { continue }
+            let from = i
+            while from > 0 && (is_word(line.byte(from - 1)) || line.byte(from - 1) == '.') { from -= 1 }
+            while from < i && line.byte(from) == '.' { from += 1 }
+            if from < i { out.push(line[from..i].clone()) }
+        }
+    }
+    out
+}
+
+/// The lines that call an operation of a service of `of` without `S.Try`, counted from 1. In its own package it goes by its short name.
+fn calls(text: str, of: str, service: str, name: str, own: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n: u64 = 0
+    let word = "$service.$name"
+    for l in text.split("\n") {
+        n += 1
+        let line = code_of(l)
+        for i in all_of(line, word) {
+            let after = after_space(line, i + word.len())
+            if after >= line.len() || line.byte(after) != '(' { continue }
+            let from = i
+            let whole = i > of.len() && line[0..i].ends_with("$of.")
+            if whole { from = i - of.len() - 1 } else if !own { continue }
+            if from > 0 && (is_word(line.byte(from - 1)) || line.byte(from - 1) == '.') { continue }
+            out.push(n)
+            break
+        }
+    }
+    out
+}
+
+/// The functions of the host that a package binds.
+fn host_functions(text: str) -> Vec<str> {
+    [word_from(text, i + 3) for i in all_of(text, "= \"host_")]
+}

@@ -1,0 +1,67 @@
+/// The icon of an app in the sizes and files of each system, all from one picture.
+namespace bundles
+
+pub struct Icon { priv picture: image.Image }
+
+/// A square PNG with 1024 pixels on each side, or more. `name` is the file, for what is said of it.
+pub fn Icon.read(png: [u8], name: str) -> Icon fails { Wrong } {
+    let head = image.probe(png, image.Caps.default()) ?? fail wrong("the icon $name cannot be read as a PNG")
+    if head.format != .Png { fail wrong("the icon $name is no PNG: save it as one") }
+    if head.w != head.h || head.w < 1024 { fail wrong("the icon $name has ${head.w} × ${head.h} pixels: it has to be square, with 1024 or more on each side") }
+    let picture = try { image.decode(png, image.Caps.default())? } catch { e => fail wrong("the icon $name cannot be read as a PNG: $e") }
+    Icon { picture }
+}
+
+/// A PNG with so many pixels on each side.
+pub fn Icon.png(i: Icon, size: u32) -> Vec<u8> fails { Wrong } {
+    try { image.png_encode(image.resample(i.picture, size, size, .Lanczos)?)? } catch { e => fail wrong("the icon cannot be made $size pixels wide: $e") }
+}
+
+/// The .icns of macOS. It has no pictures for 16 and 32 pixels on old screens: macOS makes those of the larger ones.
+pub fn Icon.icns(i: Icon) -> Vec<u8> fails { Wrong } {
+    let body: Vec<u8> = []
+    for (kind, size) in [("ic11", 32u32), ("ic12", 64u32), ("ic07", 128u32), ("ic13", 256u32), ("ic08", 256u32), ("ic14", 512u32), ("ic09", 512u32), ("ic10", 1024u32)] {
+        let png = i.png(size)?
+        body.push_bytes(kind)
+        be(mut body, png.len() + 8, 4)
+        body.push_bytes(png)
+    }
+    let out = std.bytes.of_str("icns")
+    be(mut out, body.len() + 8, 4)
+    out.push_bytes(body)
+    out
+}
+
+/// A number in so many bytes, the highest first, as everything of Apple has them.
+fn be(mut out: Vec<u8>, n: u64, bytes: u32) { for i in 0..bytes { out.push(((n >> (8 * (bytes - 1 - i))) & 255).to_u8()) } }
+
+/// The .ico of Windows.
+pub fn Icon.ico(i: Icon) -> Vec<u8> fails { Wrong } {
+    let sizes: [u32; 7] = [16, 24, 32, 48, 64, 128, 256]
+    let out: Vec<u8> = []
+    let body: Vec<u8> = []
+    out.push_u16_le(0)
+    out.push_u16_le(1)
+    out.push_u16_le(7)
+    for size in sizes {
+        let png = i.png(size)?
+        // 0 stands for 256.
+        out.push((size & 255).to_u8())
+        out.push((size & 255).to_u8())
+        out.push_u16_le(0)
+        out.push_u16_le(1)
+        out.push_u16_le(32)
+        out.push_u32_le(png.len().to_u32())
+        out.push_u32_le((6 + 16 * 7 + body.len()).to_u32())
+        body.push_bytes(png)
+    }
+    out.push_bytes(body)
+    out
+}
+
+/// The icons that iOS finds by `CFBundleIconFiles` when an app has no Assets.car.
+fn Icon.phone(i: Icon) -> Tree fails { Wrong } {
+    let t = Tree.new()
+    for (name, size) in [("AppIcon60x60@2x.png", 120u32), ("AppIcon60x60@3x.png", 180u32), ("AppIcon76x76@2x~ipad.png", 152u32), ("AppIcon83.5x83.5@2x~ipad.png", 167u32)] { t.bytes(name, i.png(size)?)? }
+    t
+}

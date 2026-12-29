@@ -1,0 +1,77 @@
+/// The time stamp in a signature: a server of Apple's says that it saw the signature at that time, so it stays good when the
+/// certificate has ended. Notarization asks for one. What is asked and answered is RFC 3161; the way to the server is not in here.
+namespace signing
+
+const STAMP: str = "1.2.840.113549.1.9.16.2.14"
+const STAMP_INFO: str = "1.2.840.113549.1.9.16.1.4"
+const DER_BOOLEAN: u8 = 0x01
+/// `[1]` with values in it.
+const DER_SECOND: u8 = 0xA1
+
+/// Who is asked for time stamps.
+pub service Stamps {
+    /// The answer to a query, as the server gave it, or nothing if signatures are to have no time stamp.
+    fn answer(query: [u8]) -> Option<Vec<u8>> fails { SignError };
+}
+
+pub layer NoStamps: Stamps { fn answer(_query: [u8]) -> Option<Vec<u8>> { .None } }
+
+/// It names only a hash, so the server learns nothing of the app.
+fn stamp_query(hash: [u8]) -> Vec<u8> {
+    der(DER_SEQUENCE, [
+        der(DER_INTEGER, [b"\x01"]), der(DER_SEQUENCE, [algorithm(SHA256), der(DER_OCTETS, [hash.to_vec()])])
+        // With the certificates, so that it can be looked at without the net.
+        der(DER_BOOLEAN, [b"\xff"])
+    ])
+}
+
+/// What goes into the signature. That Apple signed it is not looked at here: macOS does, and so does notarization.
+fn stamp_for(signature: [u8]) -> Option<Vec<u8>> needs { Stamps } fails { SignError } {
+    let hash = std.crypto.sha256(signature).to_vec()
+    let said = Stamps.answer(stamp_query(hash))? ?? (return .None)
+    let strange = "the server for time stamps gave no answer that can be read; try again later"
+    let whole = piece_at(said, 0, said.len()) ?? (fail bad(strange))
+    let parts = inside(said, whole) ?? (fail bad(strange))
+    if parts.is_empty() { fail bad(strange) }
+    let status = first_in(said, parts[0]) ?? (fail bad(strange))
+    // 0 is granted, 1 is granted with changes.
+    if status.tag != DER_INTEGER || status.end - status.body != 1 || said[status.body] > 1 || parts.len() < 2 { fail bad("the server for time stamps refused; try again later") }
+    let token = said.view_of()[parts[1].from..parts[1].end].to_vec()
+    let (about, _) = stamp_in(token) ?? (fail bad(strange))
+    if about != hash { fail bad("the time stamp is for something else; try again later") }
+    .Some(token)
+}
+
+/// The hash that a time stamp is about, and its time.
+fn stamp_in(token: [u8]) -> Option<(Vec<u8>, i64)> {
+    let (whole, _) = open_at(token, 0, token.len, 0)?
+    let message = within(token, within(token, whole)?.get(1) ?? (return .None))?.get(0) ?? (return .None)
+    let content = within(token, within(token, message)?.get(2) ?? (return .None))?
+    if content.len() != 2 || !is_oid(token, content[0], STAMP_INFO) { return .None }
+    let octets = within(token, content[1])?.get(0) ?? (return .None)
+    if octets.tag != DER_OCTETS { return .None }
+    let info = inside(token, first_in(token, octets)?)?
+    if info.len() < 5 { return .None }
+    let hashed = inside(token, info[2])?
+    if hashed.len() != 2 { return .None }
+    .Some((token[hashed[1].body..hashed[1].end].to_vec(), time_of(token, info[4])?))
+}
+
+/// The time in the stamp of a CMS message; nothing if it has none.
+fn stamped_at(src: [u8]) -> Option<i64> {
+    let (whole, _) = open_at(src, 0, src.len, 0)?
+    let message = within(src, within(src, whole)?.get(1) ?? (return .None))?.get(0) ?? (return .None)
+    let parts = within(src, message)?
+    if parts.is_empty() { return .None }
+    let signer = within(src, parts[parts.len() - 1])?.get(0) ?? (return .None)
+    for p in within(src, signer)? {
+        if p.tag != DER_SECOND { continue }
+        for a in within(src, p)? {
+            let pair = within(src, a)?
+            if pair.len() != 2 || !is_oid(src, pair[0], STAMP) { continue }
+            let token = within(src, pair[1])?.get(0) ?? (return .None)
+            return .Some(stamp_in(src[token.from..token.end])?.1)
+        }
+    }
+    .None
+}

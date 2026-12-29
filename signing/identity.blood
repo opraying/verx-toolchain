@@ -1,0 +1,85 @@
+/// Who signs: a certificate, those above it, and the private key.
+namespace signing
+
+/// What a certificate is for, by the marks that Apple puts in it.
+@derive(Eq, Copy, Show)
+pub enum Kind {
+    /// For devices and the App Store: Apple Development, Apple Distribution.
+    Apple
+    /// For apps for the Mac that are given out without the store.
+    DeveloperId
+    /// Not Apple's; made by oneself. No iPhone takes it, and a Mac trusts it only if told to.
+    Own
+}
+
+/// Made of PEM files by `Identity.read`.
+pub struct Identity {
+    /// The certificate first, then the one that signed it, and so on to the root.
+    priv chain: Vec<Certificate>
+    priv key: RsaKey
+    priv kind: Kind
+    priv signed_at: i64
+}
+
+/// Apple's marks: a certificate for a Developer ID, and those that sign certificates for devices and for Developer IDs.
+const MARK_DEVELOPER_ID: str = "1.2.840.113635.100.6.1.13"
+const MARK_RELATIONS_CA: str = "1.2.840.113635.100.6.2.1"
+const MARK_DEVELOPER_ID_CA: str = "1.2.840.113635.100.6.2.6"
+
+/// Reads who signs. `certificates` is a PEM file with the certificate and all above it, in any order; `key` one
+/// with the private key. `now`, in seconds since 1970, goes into the signatures: the same one gives the same bytes.
+/// An error has `"certificate"` or `"key"` for its path, since what is read here comes without one.
+pub fn Identity.read(certificates: [u8], key: [u8], now: i64) -> Identity fails { SignError } {
+    let own = try { read_key(key)? } catch { SignError { why, .. } => fail SignError { path: "key", why: why } }
+    let chain = try { chain_of(certificates, own.n)? } catch { SignError { why, .. } => fail SignError { path: "certificate", why: why } }
+    for c in chain {
+        if now > c.ends { fail SignError { path: "certificate", why: "\"${c.name}\" is valid only until ${std.time.format_date(day_of(c.ends))}; get a new one" } }
+        if now < c.starts { fail SignError { path: "certificate", why: "\"${c.name}\" is valid only from ${std.time.format_date(day_of(c.starts))} on; is the clock right?" } }
+    }
+    let kind: Kind = .Own
+    if chain.len() > 1 {
+        if chain[1].has(MARK_RELATIONS_CA) { kind = .Apple }
+        if chain[1].has(MARK_DEVELOPER_ID_CA) && chain[0].has(MARK_DEVELOPER_ID) { kind = .DeveloperId }
+    }
+    if kind != .Own && chain[0].unit == "" { fail SignError { path: "certificate", why: "\"${chain[0].name}\" names no team (OU); export it again" } }
+    Identity { chain: chain, key: own, kind: kind, signed_at: now }
+}
+
+/// The certificate that belongs to the key, and all above it.
+fn chain_of(file: [u8], modulus: std.bigint.BigInt) -> Vec<Certificate> fails { SignError } {
+    if is_p12(file) { fail bad("a .p12 file, which is not read here; ${p12_help("FILE.p12")}") }
+    let all: Vec<Certificate> = []
+    for b in blocks_of(file)? { if b.label == "CERTIFICATE" { all.push(read_certificate(b.bytes)?) } }
+    if all.is_empty() {
+        if piece_at(file, 0, file.len) is .Some(p) && p.tag == DER_SEQUENCE { fail bad("a certificate, but not as PEM; convert it: openssl x509 -inform DER -in FILE -out certificate.pem") }
+        fail bad("no certificate in it (-----BEGIN CERTIFICATE-----)")
+    }
+    let at = all.find_index { c => c.modulus == .Some(modulus.clone()) }
+    if at is .None { fail bad("no certificate in it belongs to the private key; export both from the same identity") }
+    let out: Vec<Certificate> = []
+    let next = at ?? 0
+    loop {
+        out.push(all.swap_remove(next) ?? (return out))
+        let last = out.len() - 1
+        if out[last].issuer == out[last].subject { return out }
+        next = all.find_index { c => c.subject == out[last].issuer } ?? (fail bad("\"${out[last].name}\" was signed by \"${signer_of(out[last])}\", whose certificate is not in the file. Apple's are at https://www.apple.com/certificateauthority/; convert it with openssl x509 -inform DER -in FILE.cer, and add what that prints to the file"))
+    }
+}
+
+fn signer_of(c: Certificate) -> str {
+    let src = c.issuer.view_of()
+    let whole = piece_at(src, 0, src.len) ?? (return "")
+    let name = name_part(src, whole, NAME) ?? ""
+    match name_part(src, whole, UNIT) { .Some(unit) => "$name, $unit", .None => name }
+}
+
+/// The name in the certificate: `Apple Development: Jo Doe (ABCDE12345)`.
+pub fn Identity.name(i: Identity) -> str { i.chain[0].name.clone() }
+
+pub fn Identity.kind(i: Identity) -> Kind { i.kind }
+
+/// The team, which only Apple's certificates have. codesign writes none for others either.
+pub fn Identity.team(i: Identity) -> Option<str> { if i.kind == .Own { .None } else { .Some(i.chain[0].unit.clone()) } }
+
+/// Whether this is the certificate, in DER.
+pub fn Identity.is(i: Identity, der: [u8]) -> bool { std.bytes.eq(i.chain[0].der, der) }

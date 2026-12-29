@@ -1,0 +1,40 @@
+namespace verx
+
+const APP: str = "{ \"schema_version\": 1, \"app\": { \"name\": \"Demo\", \"id\": \"org.example.demo\", \"icon\": \"icon.png\" }, \"entry\": { \"macos\": \"cmd/macos\", \"linux\": \"cmd/linux\" }, \"capabilities\": { \"allow\": [\"camera\"] }, \"variant\": { \"beta\": { \"id_suffix\": \".beta\" } } }"
+
+fn put(path: str, text: str) needs { std.sys.Fs } { std.sys.Fs.write(path, std.bytes.of_str(text)) ?? () }
+
+fn place(folder: str, variant: Option<str> = .None) -> Place { Place { project: .Some(folder.clone()), manifest: .None, variant: match variant { .Some(v) => .Some(v.clone()), .None => .None } } }
+
+fn why(p: Place) -> str needs { std.sys.Fs } { try { let _ = Project.open(p)?; "" } catch { Failed { text, hint, .. } => "$text; $hint" } }
+
+test "colours: the first that says anything counts" {
+    assert !is_colored(true, Looks { force: true, terminal: true }) && is_colored(false, Looks { force: true, never: true })
+    assert !is_colored(false, Looks { never: true, terminal: true }) && !is_colored(false, Looks { off: true, terminal: true }) && !is_colored(false, Looks { dumb: true, terminal: true })
+    assert is_colored(false, Looks { terminal: true }) && !is_colored(false, Looks {})
+}
+
+test "an app is looked at with the files that it names" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/cmd/macos")?
+        put("/a/verx.jsonc", APP)
+        put("/a/cmd/macos/package.blood", "")
+        let f = look(Project.open(place("/a"))?)
+        let said = f.json(false)
+        // The icon, the package for Linux and who maintains the deb are missing, and nobody says what the camera is for.
+        assert f.count(.Error) == 3 && f.count(.Warn) == 1
+        for s in ["icon.png", "cmd/linux", "linux.maintainer", "camera"] { assert said.contains(s) }
+        assert std.json.Value.parse(said)?.get_view("errors") is .Some(_)
+        assert Project.open(place("/a", .Some("beta")))?.config.app.id == "org.example.demo.beta"
+        assert why(place("/a", .Some("x"))).contains("there are: beta")
+    }
+}
+
+test "a folder without the file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/old")?
+        assert why(place("/old")).contains("there is no /old/verx.jsonc")
+        put("/old/mx.jsonc", "{}")
+        assert why(place("/old")).contains("mx.jsonc has the same sections")
+    }
+}

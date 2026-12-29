@@ -1,0 +1,20 @@
+/// `verx`: one description of an app, and from it the app for every system.
+Package {
+    name: "verx"
+    version: "0.13.0"
+    entry: "verx.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "android_hostgen" }
+        Dep { name: "bundles", allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "plist" }
+        Dep { name: "signing", caps: [.Fs] }
+        Dep { name: "updates" }
+        Dep { name: "verx_config" }
+        Dep { name: "verx_guest", caps: [.Env, .Fs, .Process] }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+        Dep { name: "verx_toolchain", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi { symbols: [] }
+}

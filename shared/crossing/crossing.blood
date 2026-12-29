@@ -1,0 +1,129 @@
+/// A service on the other side of a line. The app says `needs { Clipboard }` as ever; its guest target provides `Clipboard.Far` and a `Line`, the host answers with
+/// `Clipboard.reply` in the `Clipboard` it has:
+///
+/// ```blood
+/// @derive(crossing.Crosses)
+/// pub service Clipboard { fn read() -> Clip; fn write(c: Clip) -> bool }
+/// ```
+///
+/// Data crosses: numbers, text, structs, enums, options, lists, tuples. What the host has to keep crosses as a number, see `Table`. A `mut` parameter, a function or a linear
+/// value is refused when the service is compiled, with its name.
+namespace crossing
+
+/// The other side. Bytes in a `[u8]` parameter go beside the question: the host reads them where they lie, without a copy.
+pub shareable service Line { fn call(ask: [u8], beside: [u8]) -> Vec<u8> }
+
+/// One operation. `id` is made of the service, the name and the types down to the last field, so another version of an operation is another operation:
+/// a host may have more of them than a guest knows, and refuses the guest that needs one it does not have.
+@derive(Eq, Show)
+pub struct Op { pub name: str, pub id: u64 }
+
+/// What a guest needs, as it tells the host before anything else.
+pub fn bytes_of_ops(ops: [Op]) -> Vec<u8> {
+    let w = Writer {}
+    put_count_of(ops, mut w)
+    for o in ops { put(o.name, mut w); put(o.id, mut w) }
+    w.bytes
+}
+pub fn ops_of_bytes(move bytes: Vec<u8>) -> Vec<Op> fails { Damaged } {
+    let r = Reader.of(move bytes)
+    let out: Vec<Op> = []
+    for _ in 0..take_count(mut r)? { let name: str = take(mut r)?; out.push(Op { name, id: take(mut r)? }) }
+    if !r.is_done() { fail Damaged {} }
+    out
+}
+/// The names of those that are not there. One that is there under another number had other types when that side was built, and is said so: building both sides anew is all it takes.
+pub fn missing(needs: [Op], has: [Op]) -> Vec<str> { [if has.any({ h => h.name == n.name }) { "${n.name} (there is one, but with other types)" } else { n.name.clone() } for n in needs if !has.any({ h => h.id == n.id })] }
+
+pub fn begin(id: u64) -> Writer { let w = Writer {}; put(id, mut w); w }
+pub fn send(w: Writer) -> Reader needs { Line } { Reader.of(Line.call(w.bytes.view_of(), [])) }
+pub fn send_with(w: Writer, beside: [u8]) -> Reader needs { Line } { Reader.of(Line.call(w.bytes.view_of(), beside)) }
+pub fn answer(well: bool) -> Writer { let w = Writer {}; put(well, mut w); w }
+pub fn done(move w: Writer) -> Vec<u8> { w.bytes }
+/// The host answered something else, though both were built from the same service: the guest ends, and nothing else.
+pub fn broken<T>() -> T { assert false; broken<T>() }
+
+/// Writes for a service `S`: the layer `S.Far`; `S.reply`, which answers one question with the `S` there is; `S.ops`; `S.answers`, whether a question is for it;
+/// and for each operation `S.Try.operation(…)`, which does it if the app has it, and `S.Has.operation()`, whether it has: see `Offers`.
+/// `S.Tell.operation(…)` does it and does not look at the answer: what would read a large one is then not in the guest.
+@deriver(derive_crosses, outputs: ["layer {T}.Far", "fn {T}.reply", "fn {T}.ops", "fn {T}.answers", "fn {T}.Has.{op}", "fn {T}.Try.{op}", "fn {T}.Tell.{op}"],
+    uses: [Damaged, Writer, Reader, put, take, put_many, take_many, put_count, put_count_of, take_count_of, put_tag, take_tag, empty, add, std.Vec, put_piece, take_bytes,
+        Line, Op, Offers, begin, send, send_with, answer, done, broken, offered, tried, tried_with, absent, some, none, far_away, only_looks, known, heard, std.Option])
+pub trait Crosses {}
+
+/// What the app around a guest can do. A guest may be newer than its app, and an operation newer than both:
+///
+/// ```blood
+/// fn copy(p: Picture) needs { clipboard.Clipboard, crossing.Offers } {
+///     clipboard.Clipboard.Try.write_picture(p) ?? clipboard.Clipboard.write(as_text(p))
+/// }
+/// ```
+///
+/// `Try` asks and does it in one: `.None` if the app has no such operation, and then nothing was done. A guest that uses an operation only by `Try` is opened by an app that lacks it. One place that calls it
+/// without makes it required, whatever stands around that place; `scripts/pack.py` finds those.
+/// `Has` only says whether it is there, to show a button or not.
+///
+/// A guest gets this by `Offers.Far` and `Offers.ops()` like any service, and `guest_host` answers by itself. Native code has all that it was compiled with: `Offers.All`.
+pub shareable service Offers {
+    /// `asked` is not the number of the operation but `Op.asked`, so that whoever reads a compiled guest can tell this from a use that needs it.
+    fn has(asked: u64) -> bool
+    /// Whether the services are on the other side. The compiler knows the answer, so nothing of the other case is in the program.
+    fn is_far() -> bool
+    /// For `Try`, and only where they are.
+    fn call(ask: [u8], beside: [u8]) -> Vec<u8>
+}
+pub layer Offers.All: Offers {
+    fn has(_asked: u64) -> bool { true }
+    fn is_far() -> bool { false }
+    fn call(_ask: [u8], _beside: [u8]) -> Vec<u8> { [] }
+}
+/// For tests: an app that has everything but these.
+pub layer Offers.Without(ops: Vec<Op>): Offers {
+    fn has(asked: u64) -> bool { !ops.any({ o => o.asked() == asked }) }
+    fn is_far() -> bool { false }
+    fn call(_ask: [u8], _beside: [u8]) -> Vec<u8> { [] }
+}
+pub layer Offers.Far: Offers needs { Line } {
+    fn has(asked: u64) -> bool {
+        let w = begin(HAS)
+        put(asked, mut w)
+        let r = send(w)
+        take(mut r) catch { _ => broken() }
+    }
+    fn is_far() -> bool { true }
+    fn call(ask: [u8], beside: [u8]) -> Vec<u8> { Line.call(ask, beside) }
+}
+priv const HAS: u64 = 0x8d2f_61c4_3be9_70a5
+pub fn Offers.ops() -> Vec<Op> { [Op { name: "crossing.Offers.has", id: HAS }] }
+pub fn Offers.answers(id: u64) -> bool { id == HAS }
+
+/// `scripts/pack.py` knows it too.
+priv const ASKED: u64 = 0x5a3c_96e1_0f7b_d248
+/// The number with which `Has` and `Try` name an operation, and the other way round.
+pub fn asked_of(id: u64) -> u64 { id ^ ASKED }
+pub fn Op.asked(o: Op) -> u64 { asked_of(o.id) }
+
+/// The host's end of `Has`, after the number of the question.
+pub fn offers(has: [u64], mut from: Reader) -> Vec<u8> {
+    let asked: u64 = take(mut from) catch { _ => return [] }
+    done(answer(has.any({ id => asked_of(id) == asked })))
+}
+/// The host's answer to a `Try` of something that it does not have. Others begin with 0 or 1.
+pub fn without() -> Vec<u8> { [2] }
+
+/// Whether a host answers an operation, without doing it: `S.reply` gives `known` to such a question, and reads and calls nothing. For `guest_check`; no guest can send one.
+pub fn is_answered(id: u64, answer: |u64, mut Reader, [u8]| -> Vec<u8>) -> bool {
+    let r = Reader { bytes: [], looks: true }
+    answer(id, mut r, []) == known()
+}
+pub fn heard(_r: Reader) {}
+pub fn only_looks(r: Reader) -> bool { r.looks }
+pub fn known() -> Vec<u8> { [4] }
+
+pub fn offered(asked: u64) -> bool needs { Offers } { Offers.has(asked) }
+pub fn far_away() -> bool needs { Offers } { Offers.is_far() }
+pub fn tried(w: Writer) -> Reader needs { Offers } { Reader.of(Offers.call(w.bytes.view_of(), [])) }
+pub fn tried_with(w: Writer, beside: [u8]) -> Reader needs { Offers } { Reader.of(Offers.call(w.bytes.view_of(), beside)) }
+pub fn absent(r: Reader) -> bool { r.bytes.len() == 1 && r.bytes[0] == 2 }
+pub fn some<T>(move x: T) -> Option<T> { .Some(move x) }
+pub fn none<T>() -> Option<T> { .None }

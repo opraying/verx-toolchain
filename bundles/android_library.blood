@@ -1,0 +1,294 @@
+/// The libraries of AndroidX and Google: what is in their archives, and what an app takes of it.
+namespace bundles
+
+/// One library, out of its archive. What is wrong with it is told with its name.
+pub struct AndroidLibrary { pub name: str, priv parts: Tree }
+
+/// One part of a manifest.
+struct Element { tag: str, attrs: Vec<(str, str)>, text: str, kids: Vec<Element>, removed: bool }
+
+const ANDROID: str = "http://schemas.android.com/apk/res/android"
+const TOOLS: str = "http://schemas.android.com/tools"
+/// No manifest goes as deep.
+const DEEPEST: u64 = 32
+
+/// What a file with rules may not have: R8 would read or write files of this machine.
+const FILES: [str; 14] = ["-include", "-basedirectory", "-injars", "-outjars", "-libraryjars", "-printmapping", "-printseeds", "-printusage", "-printconfiguration", "-applymapping", "-obfuscationdictionary", "-classobfuscationdictionary", "-packageobfuscationdictionary", "-dump"]
+
+fn AndroidLibrary.no(l: AndroidLibrary, why: str) -> Wrong { wrong("the library ${l.name} cannot be packed: $why") }
+
+/// Reads an .aar, or a .jar, which has classes only. Nothing is written to the disk, and a name that leads elsewhere is refused.
+pub fn AndroidLibrary.open(name: str, jar: bool, b: [u8]) -> AndroidLibrary fails { Wrong } {
+    let l = AndroidLibrary { name: name.clone(), parts: Tree.new() }
+    if jar { l.parts.bytes("classes.jar", b.to_vec())?; return l }
+    try {
+        for f in read_zip(b)? {
+            if f.link is .Some(_) { fail wrong("\"${f.path}\" in it is a link") }
+            l.parts.bytes(f.path, f.data.clone())?
+        }
+    } catch { w => fail l.no(w.text) }
+    let (native, ours) = (false, false)
+    for i in l.parts.items() {
+        native = native || i.path.starts_with("jni/")
+        ours = ours || i.path.starts_with("jni/arm64-v8a/")
+    }
+    if native && !ours { fail l.no("it has programs, and none for arm64-v8a") }
+    l
+}
+
+fn AndroidLibrary.data(l: AndroidLibrary, path: str) -> Option<Vec<u8>> {
+    let item = l.parts.find(path) ?? return .None
+    match item.source { .Bytes { data } => .Some(data.clone()), .File { .. } | .Link { .. } | .Folder => .None }
+}
+
+/// The files of one folder, by their paths in it.
+fn AndroidLibrary.below(l: AndroidLibrary, folder: str) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    for i in l.parts.items() { if i.path.starts_with("$folder/") && i.source is .Bytes { data } { out.push((i.path[folder.len() + 1..].clone(), data.clone())) } }
+    out
+}
+
+/// The package in which the code of the library looks for the numbers of its resources, and the resources. Most libraries have none.
+pub fn AndroidLibrary.resources(l: AndroidLibrary) -> Option<(str, Tree)> fails { Wrong } {
+    let numbers = l.data("R.txt") ?? return .None
+    if numbers.is_empty() { return .None }
+    let said = l.data("AndroidManifest.xml") ?? (fail l.no("it has resources and no AndroidManifest.xml"))
+    let root = try { element_of(std.text.from_utf8_lossy(said))? } catch { w => fail l.no(w.text) }
+    let package = root.said("package")
+    let plain = !package.is_empty()
+    for c in std.bytes.of_str(package) { plain = plain && (std.text.is_ascii_alnum(c) || c == '.' || c == '_') }
+    if !plain { fail l.no("its package is \"$package\", which is no name of Java") }
+    let out = Tree.new()
+    for (path, data) in l.below("res") { out.bytes(path, data.clone())? }
+    .Some((package, move out))
+}
+
+/// Its rules for R8.
+pub fn AndroidLibrary.rules(l: AndroidLibrary) -> Option<Vec<u8>> fails { Wrong } {
+    let b = l.data("proguard.txt") ?? return .None
+    for line in std.text.from_utf8_lossy(b).split("\n") {
+        let said = line.split("#")[0].clone()
+        for word in FILES { if said.contains(word) { fail l.no("its rules for R8 have $word, which reads or writes files") } }
+    }
+    .Some(b)
+}
+
+/// The classes of all of them, each jar under a name of its own.
+pub fn jars_of(libraries: [AndroidLibrary]) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    for l in libraries { if l.data("classes.jar") is .Some(b) { out.push(("${out.len()}.jar", b)) } }
+    for l in libraries {
+        let more = [f.clone() for f in l.below("libs") if f.0.ends_with(".jar") && !f.0.contains("/")]
+        more.sort_by(|a, b| a.0.cmp(b.0))
+        for f in more { out.push(("${out.len()}.jar", f.1.clone())) }
+    }
+    out
+}
+
+/// What R8 has to keep: the program calls Java by names that only it has. Everything else goes, unless that needs it.
+pub fn keep_rules(program: [u8], jars: [(str, Vec<u8>)]) -> str fails { Wrong } {
+    // What R8 calls an optimization would make one class of two that are alike, and an error would come under the name of another.
+    let out: Vec<str> = ["-dontobfuscate", "-dontoptimize", "-dontwarn **", "-keep class blood.** { *; }", "-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod"]
+    let names: Vec<str> = []
+    for (_, jar) in jars { for e in (zip_list(jar)?) ?? (fail damaged("jar of a library")) { if e.path.ends_with(".class") { names.push(e.path[0..e.path.len() - 6].clone()) } } }
+    let named = named_in(program, names)
+    for i in 0..names.len() { if named[i] { out.push("-keep class ${names[i].replace("/", ".")} { public protected *; }") } }
+    "${std.text.join(out, "\n")}\n"
+}
+
+fn last_four(b: [u8], end: u64) -> u32 { b[end - 4].to_u32() << 24 | b[end - 3].to_u32() << 16 | b[end - 2].to_u32() << 8 | b[end - 1].to_u32() }
+
+/// Which of these names some text in the program ends with. A program has a million texts and the libraries ten thousand classes,
+/// so the names are found by their last four bytes.
+fn named_in(program: [u8], names: [str]) -> Vec<bool> {
+    let none = names.len
+    let found: Vec<bool> = [false for _ in 0..names.len]
+    let last: Map<u32, u64> = Map.new()
+    // The one before with the same end.
+    let before: Vec<u64> = []
+    for i in 0..names.len {
+        let n = std.bytes.of_str(names[i])
+        if n.len() < 4 { found[i] = names_it(program, "${names[i]}\0"); before.push(none); continue }
+        let key = last_four(n, n.len())
+        before.push(last.lookup(key) ?? none)
+        last.insert(key, i)
+    }
+    for end in 4..program.len {
+        if program[end] != 0 || program[end - 1] == 0 { continue }
+        let i = last.lookup(last_four(program, end)) ?? none
+        while i != none {
+            let n = names[i].len()
+            if !found[i] && n <= end {
+                let k = 0u64
+                while k < n && program[end - n + k] == names[i].byte(k) { k += 1 }
+                found[i] = k == n
+            }
+            i = before[i]
+        }
+    }
+    found
+}
+
+/// The manifest of the app with what those of the libraries ask for. Something of the same kind and name is there once:
+/// what is in a second one goes into the first.
+pub fn merged_manifest(own: str, id: str, min_sdk: u32, libraries: [AndroidLibrary]) -> str fails { Wrong } {
+    let root = element_of(own)?
+    for l in libraries {
+        let said = l.data("AndroidManifest.xml") ?? continue
+        try {
+            let other = element_of(std.text.from_utf8_lossy(said).replace("$${applicationId}", xml(id)))?
+            other.filled()?
+            root.merge(other, min_sdk)?
+        } catch { w => fail l.no(w.text) }
+    }
+    let out = "<?xml version='1.0' encoding='utf-8'?>\n"
+    root.write(mut out, 0)
+    out
+}
+
+fn Element.said(e: Element, name: str) -> str {
+    for (k, v) in e.attrs { if k == name { return v.clone() } }
+    ""
+}
+
+/// Refuses what stands for something that verx does not know.
+fn Element.filled(e: Element) fails { Wrong } {
+    for (k, v) in e.attrs { if v.contains("$${") { fail wrong("its manifest has $k=\"$v\", and verx knows only $${applicationId}") } }
+    for k in e.kids { k.filled()? }
+}
+
+/// The first part of this kind.
+fn Element.first(e: Element, tag: str) -> Option<u64> {
+    for i in 0..e.kids.len() { if e.kids[i].tag == tag { return .Some(i) } }
+    .None
+}
+
+/// What it is called in a message.
+fn Element.shown(e: Element) -> str { let name = e.said("android:name"); if name.is_empty() { "<${e.tag}>" } else { "<${e.tag}> $name" } }
+
+fn Element.same(a: Element, b: Element) -> bool {
+    if a.tag != b.tag || a.attrs.len() != b.attrs.len() || a.kids.len() != b.kids.len() { return false }
+    for x in a.attrs { if !b.attrs.contains(x) { return false } }
+    for i in 0..a.kids.len() { if !a.kids[i].same(b.kids[i]) { return false } }
+    true
+}
+
+fn Element.merge(mut root: Element, other: Element, min_sdk: u32) fails { Wrong } {
+    for e in other.kids {
+        match e.tag {
+            "application" => {
+                let at = root.first("application") ?? (fail wrong("the manifest of the app has no <application>"))
+                for part in e.kids { root.kids[at].add(part)? }
+            }
+            "queries" => {
+                if root.first("queries") is .None { root.kids.push(Element { tag: "queries", attrs: [], text: "", kids: [], removed: false }) }
+                let at = root.first("queries") ?? 0
+                for part in e.kids { root.kids[at].kids.push(part.clone()) }
+            }
+            "uses-sdk" => {
+                let from = e.said("android:minSdkVersion")
+                if from.is_empty() { continue }
+                let least = std.text.parse_u64(from) ?? (fail wrong("it is for Android \"$from\", which is no number"))
+                if least > min_sdk.to_u64() { fail wrong("it needs Android API $least, and the app is for $min_sdk and later: raise \"android.min_sdk\"") }
+            }
+            _ => root.add(e)?
+        }
+    }
+}
+
+fn Element.add(mut to: Element, e: Element) fails { Wrong } {
+    if e.removed { return }
+    for i in 0..to.kids.len() {
+        if to.kids[i].tag != e.tag || to.kids[i].said("android:name") != e.said("android:name") { continue }
+        for (k, v) in to.kids[i].attrs { for (other, w) in e.attrs { if k == other && v != w { fail wrong("${e.shown()} has $k=\"$w\", and the app or another library says \"$v\"") } } }
+        for inner in e.kids {
+            let had = false
+            for old in to.kids[i].kids {
+                if old.tag != inner.tag || old.said("android:name") != inner.said("android:name") { continue }
+                if !old.same(inner) { fail wrong("${inner.shown()} in ${e.shown()} is another one in the app or in another library") }
+                had = true
+            }
+            if !had { to.kids[i].kids.push(inner.clone()) }
+        }
+        return
+    }
+    to.kids.push(e.clone())
+}
+
+/// Reads a manifest. What verx would have to understand to do it right, and does not, is refused.
+fn element_of(text: str) -> Element fails { Wrong } {
+    let no = wrong("its AndroidManifest.xml cannot be read")
+    let s = xml.Scanner.new()
+    s.push(std.bytes.of_str(text.replace("\r\n", "\n")))
+    s.finish()
+    let open: Vec<Element> = []
+    loop {
+        let t = match s.next() catch { _ => fail no } { .Token { token } => token, .NeedMore | .Eof => fail no }
+        let b = s.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                if open.len() == DEEPEST { fail no }
+                let e = started(t, b)?
+                // The first is no part of anything, and what is taken away has to be a part of the app.
+                if e.removed && open.len() > 2 { fail wrong("its manifest takes ${e.shown()} away from within another part, which verx does not do") }
+                if t.kind is .StartTag { open.push(e) } else {
+                    if open.is_empty() { return e }
+                    let top = open.len() - 1
+                    open[top].kids.push(e)
+                }
+            }
+            .EndTag => {
+                let e = open.pop() ?? (fail no)
+                if std.text.from_utf8_lossy(t.qualified(b)) != e.tag { fail no }
+                if !e.text.trim().is_empty() { fail wrong("${e.shown()} in its manifest has text in it") }
+                if open.is_empty() { return e }
+                let top = open.len() - 1
+                open[top].kids.push(e)
+            }
+            .Text => if !open.is_empty() { let top = open.len() - 1; open[top].text.push(xml.decode(t.content(b))) }
+            .Cdata | .Declaration => fail wrong("its manifest has CDATA or a DOCTYPE")
+            .Comment | .Pi => {}
+        }
+    }
+}
+
+fn started(t: xml.Token, b: [u8]) -> Element fails { Wrong } {
+    let e = Element { tag: std.text.from_utf8_lossy(t.qualified(b)), attrs: [], text: "", kids: [], removed: false }
+    if e.tag.contains(":") { fail wrong("its manifest has <${e.tag}>, which verx does not know") }
+    let all = t.attrs(b)
+    loop {
+        let a = all.next(b) ?? break
+        let name = std.text.from_utf8_lossy(a.qualified(b))
+        // As XML has it: a new line in the middle of a value is a space.
+        let value = xml.decode(std.bytes.of_str(std.text.from_utf8_lossy(a.raw_value(b)).replace("\n", " ").replace("\t", " ")))
+        if name == "xmlns:android" || name == "xmlns:tools" {
+            if value != (if name == "xmlns:android" { ANDROID } else { TOOLS }) { fail wrong("its manifest has $name=\"$value\"") }
+        } else if name == "tools:node" {
+            if value != "merge" && value != "remove" { fail wrong("its manifest has tools:node=\"$value\", which verx does not do") }
+            e.removed = value == "remove"
+        } else if name.starts_with("android:") || !name.contains(":") && name != "xmlns" { e.attrs.push((name, value)) }
+        // These two are for those who look for mistakes in a manifest.
+        else if name != "tools:ignore" && name != "tools:targetApi" && !name.starts_with("xmlns:") { fail wrong("its manifest has $name, which verx does not know") }
+    }
+    e
+}
+
+/// A value between quotes: only so do its new lines and tabs come back as they were.
+fn in_line(v: str) -> str { xml(v).replace("\r", "&#13;").replace("\n", "&#10;").replace("\t", "&#09;") }
+
+/// Written as scripts/android.py does, line by line: the numbers of the lines are in the manifest of the finished app.
+fn Element.write(e: Element, mut out: str, depth: u64) {
+    out.push("<${e.tag}")
+    if depth == 0 { out.push(" xmlns:android=\"$ANDROID\"") }
+    for (k, v) in e.attrs { out.push(" $k=\"${in_line(v)}\"") }
+    if e.kids.is_empty() { out.push(if e.text.is_empty() { " />" } else { ">${e.text}</${e.tag}>" }); return }
+    out.push(">")
+    for k in e.kids {
+        out.push("\n")
+        for _ in 0..depth + 1 { out.push("  ") }
+        k.write(mut out, depth + 1)
+    }
+    out.push("\n")
+    for _ in 0..depth { out.push("  ") }
+    out.push("</${e.tag}>")
+}

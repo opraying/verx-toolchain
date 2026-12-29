@@ -1,0 +1,83 @@
+namespace verx
+
+test "the simulator that is on is taken, or the one that was asked for" {
+    let all = simulators("{\"devices\":{\"iOS 26\":[{\"udid\":\"A\",\"name\":\"iPad\",\"state\":\"Shutdown\"},{\"udid\":\"B\",\"name\":\"iPhone 17\",\"state\":\"Shutdown\"}],\"iOS 27\":[{\"udid\":\"C\",\"name\":\"iPhone 18\",\"state\":\"Booted\"}]}}")?
+    assert simulator_of(all, .None)?.id == "C" && simulator_of(all, .Some("iPad"))?.id == "A"
+    let off = [Simulator { on: false, ..s.clone() } for s in all]
+    assert simulator_of(off, .None)?.id == "B"
+}
+
+test "a new app has a name for its packages, and the workspace names them" {
+    assert package_name("My Notes!") == .Some("my_notes") && package_name("记事") is .None && package_name("3d") is .None
+    let one = with_members("Workspace {\n    members: [\"core/*\"]\n    grants: [1]\n}\n", ["apps/a/app", "core/*"])
+    assert one == .Some("Workspace {\n    members: [\"core/*\", \"apps/a/app\"]\n    grants: [1]\n}\n")
+    assert with_members("Workspace {}", ["a"]) is .None
+}
+
+fn config(more: str) -> verx_config.Config fails { verx_config.Wrong } {
+    verx_config.read("{ \"schema_version\": 1, \"app\": { \"name\": \"Demo\", \"id\": \"org.example.demo\" }, \"entry\": { \"default\": \"cmd/any\", \"macos\": \"cmd/macos\" }$more }")?
+}
+
+fn no_target(asked: str) -> str needs { verx_toolchain.Machine } { try { let _ = targets_of(.Some(asked.clone()))?; "" } catch { Failed { text, hint, .. } => "$text; $hint" } }
+
+fn no_format(c: verx_config.Config, f: str) -> str { try { let _ = formats_of(c, .MacArm64, .Some(f.clone()))?; "" } catch { Failed { text, hint, .. } => "$text; $hint" } }
+
+fn no_value(v: std.json.Value) -> str { try { let _ = listed_value(v)?; "" } catch { Failed { text, .. } => text } }
+
+test "targets: this machine if none is named, each once, and only systems" {
+    provide { verx_toolchain.Machine.Drawing(verx_toolchain.Drawn { host: verx_toolchain.Host { system: .Linux, arch: .X64 } }) } {
+        assert targets_of(.None)? == [verx_toolchain.Target.LinuxX64]
+        assert targets_of(.Some("macos,ios-sim,macos-arm64"))? == [verx_toolchain.Target.MacArm64, .IosSimArm64]
+        assert no_target("wasm32").contains("no system")
+        assert no_target("macoss").contains("macos")
+    }
+}
+
+test "the entry of a system comes before the default" {
+    let c = config("")?
+    assert entry_of(c.entry, .MacArm64)? == "cmd/macos" && entry_of(c.entry, .LinuxX64)? == "cmd/any"
+}
+
+test "a package that cannot be made is refused before the build" {
+    let c = config("")?
+    assert formats_of(c, .MacArm64, .Some("dmg"))? == ["dmg"]
+    assert no_format(c, "deb").contains("it makes app, dmg")
+}
+
+test "what the file says goes over what verx says" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/more.plist", std.bytes.of_str("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>A</key><string>file</string><key>B</key><string>file</string></dict></plist>"))?
+        let p = Project { folder: "/", config: config("")? }
+        let ours = std.json.Value.parse("{ \"A\": \"verx\", \"B\": \"verx\", \"C\": 1.5, \"D\": [true, 2] }")?
+        let v = plist.read(info_of(p, ours, .Some("more.plist"), std.json.Value.parse("{ \"B\": \"own\" }")?)?)?
+        assert v.text_at("A") == .Some("file") && v.text_at("B") == .Some("own")
+        assert v.at("C") is .Some(.Real(_)) && v.at("D") is .Some(.List(_))
+        assert no_value(.Null).contains("null")
+    }
+}
+
+fn lay(mut to: Vec<u8>, at: u64, n: u64) { for i in 0..8 { to[at + i] = (n >> (8 * i) & 255).to_u8() } }
+
+/// An ELF file with nothing but a section of names and one that names libraries.
+fn elf(names: [u8], word: u64) -> Vec<u8> {
+    let b: Vec<u8> = [0u8 for _ in 0..400]
+    b[0] = 127; b[1] = 'E'; b[2] = 'L'; b[3] = 'F'; b[4] = 2; b[5] = 1
+    lay(mut b, 40, 200)
+    b[58] = 64; b[60] = 2
+    for i in 0..names.len { b[64 + i] = names[i] }
+    lay(mut b, 224, 64)
+    // The second section: SHT_DYNAMIC, from 128 on, 32 bytes, with the names of the first.
+    b[268] = 6
+    lay(mut b, 288, 128)
+    lay(mut b, 296, 32)
+    lay(mut b, 128, 1)
+    lay(mut b, 136, word)
+    b
+}
+
+test "the libraries that a program names, and files that are damaged" {
+    assert libraries_of(elf(b"\0libgtk-4.so.1\0", 1)) == ["libgtk-4.so.1"]
+    assert libraries_of(elf(b"\0x\0", 0xFFFFFFFFFFFFFFF0)).is_empty() && libraries_of(b"no program").is_empty()
+    let whole = elf(b"\0libc.so.6\0", 1)
+    for n in 0..whole.len() { let _ = libraries_of(whole[0..n]) }
+}

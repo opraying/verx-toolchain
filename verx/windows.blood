@@ -1,0 +1,142 @@
+/// An app for Windows: the program with its icon, version and manifest in it, and beside it all that a clean Windows does not have.
+namespace verx
+
+/// What of the Windows App SDK goes beside the program, and the classes in it.
+fn windows_runtime(p: Project, t: verx_toolchain.Target) -> bundles.WindowsRuntime needs { std.sys.Fs, verx_toolchain.Machine } fails { Failed } {
+    let w = p.config.windows
+    let out = bundles.WindowsRuntime { files: bundles.Tree.new(), served: [] }
+    if w.ui_backend != "winui3" || w.winappsdk_mode == "framework-unpackaged" { return out }
+    if w.winappsdk_mode == "framework" { fail Failed { text: "\"framework\" in \"windows.winappsdk_mode\" is for an .msix, which verx does not make yet", hint: "self-contained takes the runtime along; framework-bootstrap and framework-unpackaged use one that is installed" } }
+    let folder = verx_toolchain.find_winappsdk(w.winappsdk, t.arch()) catch { e => fail trouble(e) }
+    if w.winappsdk_mode == "framework-bootstrap" {
+        let path = "$folder/${bundles.BOOTSTRAP}"
+        if !there(path) { fail Failed { text: "there is no $path", hint: "verx sdk install winappsdk --accept-license brings it" } }
+        out.files.file(bundles.BOOTSTRAP, path, bundles.PROGRAM) catch { e => fail wrong(e) }
+        return out
+    }
+    bundles.read_windows_runtime(folder, w.winappsdk_profile == "full") catch { e => fail wrong(e) }
+}
+
+fn has(t: bundles.Tree, name: str) -> bool {
+    for i in t.items() { if i.path.lower() == name.lower() { return true } }
+    false
+}
+
+/// Of Visual C++, which is no part of Windows. Without it a program ends before its first line.
+fn is_visual_c(name: str) -> bool { let low = name.lower(); low.starts_with("vcruntime") || low.starts_with("msvcp") || low.starts_with("concrt") || low.starts_with("vccorlib") }
+
+fn libraries_in(program: [u8]) -> Vec<str> fails { Failed } {
+    let p = bundles.read_program(program) catch { e => fail wrong(e) }
+    p.libraries.clone()
+}
+
+/// Puts the libraries of Visual C++ that the program asks for beside it, and those that they ask for.
+fn bring_visual_c(program: [u8], t: verx_toolchain.Target, files: bundles.Tree, mut libraries: bundles.Tree) needs { std.sys.Fs, verx_toolchain.Machine } fails { Failed } {
+    let open = libraries_in(program)?
+    while !open.is_empty() {
+        let name = open.pop() ?? ""
+        if !is_visual_c(name) || has(files, name) || has(libraries, name) { continue }
+        let path = verx_toolchain.find_redistributable(name, t.arch()) ?? (fail Failed { text: "the program needs $name, which not every Windows has", hint: "on Windows run vcvars64.bat first, and verx takes it from the build tools of Visual Studio; elsewhere put it beside verx.jsonc and into \"app.assets\"" })
+        open.append_move(libraries_in(read_all(path)?)?)
+        libraries.file(name, path, bundles.PROGRAM) catch { e => fail wrong(e) }
+    }
+}
+
+const WEB_PAGES: str = "Microsoft.Web.WebView2.Core.dll"
+
+fn windows_app(m: Manner, p: Project, b: Built, guests: Option<verx_guest.Made>, stem: str) -> bundles.Tree needs { std.sys.Fs, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    let c = p.config
+    let arch = if b.target.arch() is .X64 { "x64" } else { "arm64" }
+    let program = read_all(b.program)?
+    let files = files_of(p, guests)?
+    let bundles.WindowsRuntime { files: libraries, served } = windows_runtime(p, b.target)?
+    try {
+        let is_for = bundles.read_program(program)?.arch
+        if is_for != arch { fail Failed { text: "${b.program} is for $is_for, and the app for $arch" } }
+        bring_visual_c(program, b.target, files, mut libraries)?
+        if c.windows.ui_backend == "winui3" && std.bytes.find(program, 0, program.len(), std.bytes.of_str(WEB_PAGES)) < program.len() && !has(files, WEB_PAGES) && !has(libraries, WEB_PAGES) {
+            m.step("${b.target.name()}: if the app shows pages of the web, it needs $WEB_PAGES beside it: put it into \"app.assets\"")
+        }
+        // Read by `app_updates_win`. What comes from a store is renewed by the store.
+        if c.app.channel is .Direct && c.app.updates is .Some(u) { files.text(updates.LABEL, updates.Label { id: c.app.id.clone(), version: c.app.version.clone(), number: c.app.build.to_u64(), platform: b.target.name(), oldest: c.windows.min_os.clone(), program: "${c.app.slug}.exe", key: u.key.clone(), url: u.url.clone() }.text())? }
+        let icon: Option<Vec<u8>> = match icon_of(p)? { .Some(i) => .Some(i.ico()?), .None => .None }
+        let says = or_words(c.app.description, c.app.name)
+        let manifest = bundles.Manifest { name: c.app.id.clone(), description: says.clone(), version: c.app.version.clone(), arch, dpi_awareness: c.windows.dpi_awareness.clone(), utf8: c.windows.utf8_codepage, served }
+        let version = bundles.Version { version: c.app.version.clone(), product: c.app.name.clone(), description: says, file: "${c.app.slug}.exe", company: c.app.publisher.clone(), copyright: c.app.copyright.clone() }
+        let data = bundles.stamped(program, bundles.Stamp { manifest: manifest.xml()?, icon: match icon { .Some(i) => .Some(i.clone()), .None => .None }, version, console: c.windows.subsystem == "console" })?
+        bundles.WindowsApp { slug: c.app.slug.clone(), program: .Bytes { data }, icon: move icon, files: move files, libraries: move libraries }.portable(stem)?
+    } catch {
+        bundles.Wrong { text } => fail Failed { text }
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+}
+
+/// `exe` is the folder that the zip has in it.
+fn pack_windows(m: Manner, p: Project, b: Built, guests: Option<verx_guest.Made>, formats: Vec<str>, out: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, bundles.Disk, verx_toolchain.Machine } fails { Failed } {
+    let stem = "${p.config.app.slug}-${p.config.app.version}-${b.target.name()}"
+    let tree = windows_app(m, p, b, guests, stem)?
+    let made: Vec<str> = []
+    for f in formats {
+        try {
+            if f == "zip" { tree.write_zip("$out/$stem.zip")?; made.push("$out/$stem.zip") } else {
+                // The tree has the folder at its top, and what is beside it in `out` stays.
+                tree.write_to("${b.work}/stage")?
+                let alone = bundles.Tree.new()
+                alone.collect("", "${b.work}/stage/$stem")?
+                alone.write_to("$out/$stem")?
+                std.sys.Fs.remove_tree("${b.work}/stage")?
+                made.push("$out/$stem")
+            }
+        } catch {
+            bundles.Wrong { text } => fail Failed { text }
+            std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
+        }
+    }
+    made
+}
+
+/// What a program for Windows says of itself.
+fn see_exe(mut s: Seen, b: [u8]) fails { bundles.Wrong } {
+    let e = bundles.read_program(b)?
+    s.add("name", e.says("ProductName"))
+    s.add("version", e.says("FileVersion"))
+    s.add("architectures", e.arch)
+    s.add("subsystem", if e.console { "console" } else { "windows" })
+    s.add("libraries", if e.libraries.is_empty() { "none" } else { std.text.join(e.libraries, ", ") })
+    let manifest = e.manifest()
+    s.add("manifest", if manifest.is_empty() { "missing" } else { "present" })
+    let classes = manifest.count("<activatableClass ")
+    if classes > 0 { s.add("runtime_classes", "$classes") }
+    // Whether the signature holds is not looked at.
+    s.add("signed", if e.signed { "true" } else { "false" })
+}
+
+fn see_exe_file(path: str, b: [u8]) -> Seen fails { bundles.Wrong } {
+    let s = Seen { kind: "program" }
+    s.add("executable", path)
+    see_exe(mut s, b)?
+    s.add("size", "${b.len}")
+    s
+}
+
+/// An app for Windows in a zip: the program is at its top, or in the one folder there.
+fn see_windows_zip(b: [u8]) -> Seen fails { bundles.Wrong, Failed } {
+    let files = bundles.read_zip(b)?
+    let s = Seen { kind: "windows-zip" }
+    let programs: Vec<str> = [f.path.clone() for f in files if f.path.lower().ends_with(".exe") && f.path.count("/") < 2]
+    if programs.is_empty() { fail Failed { text: "there is no program for Windows in it", hint: "of other zips verx tells nothing", usage: true } }
+    s.add("executable", programs[0])
+    for i in 1..programs.len() { s.warnings.push("there is another program in it, which is not told of here: ${programs[i]}") }
+    let size = 0u64
+    for f in files {
+        size += f.data.len()
+        if f.path == programs[0] { see_exe(mut s, f.data)? }
+        if f.path.ends_with(".wasm") { see_guest(mut s, f.path, f.data) }
+        let name = (std.path.file_name(f.path) ?? "").lower()
+        if name == "microsoft.windowsappruntime.dll" { s.add("winappsdk", "beside the program") }
+        if name == bundles.BOOTSTRAP.lower() { s.add("winappsdk", "an installed one, found by ${bundles.BOOTSTRAP}") }
+    }
+    s.add("size", "$size")
+    s.add("files", "${files.len()}")
+    s
+}

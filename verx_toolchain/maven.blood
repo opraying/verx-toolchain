@@ -1,0 +1,68 @@
+/// What an app for Android has from the net: the libraries of AndroidX and Google that its packages name, and what makes the file for the store.
+namespace verx_toolchain
+
+/// A file that verx keeps in its folder once it was fetched.
+@derive(Eq)
+pub struct Kept { pub name: str, pub url: str, pub sha256: str, pub path: str }
+
+/// A library as `maven.tsv` of a package has it. One that is no `.aar` has classes only.
+@derive(Eq)
+pub struct Library { pub jar: bool, pub file: Kept }
+
+/// Of the version that scripts/android.py was tried with.
+const BUNDLETOOL: str = "1.18.1"
+const BUNDLETOOL_SUM: str = "675786493983787ffa11550bdb7c0715679a44e1643f3ff980a529e9c822595c"
+
+/// What these files list, each once and by name. `lists`: where each is, and its text.
+pub fn libraries_of(lists: [(str, str)], folder: str) -> Vec<Library> fails { Trouble } {
+    let out: Vec<Library> = []
+    for (at, text) in lists {
+        for line in text.split("\n") {
+            if line.trim().is_empty() || line.starts_with("#") { continue }
+            let made = library_of(line.trim(), folder) ?? (fail Trouble { what: "$at has a line that names no library: $line", fix: "scripts/android_libraries.py resolve writes it." })
+            let had = false
+            for l in out {
+                if unversioned(l.file.name) != unversioned(made.file.name) { continue }
+                if l != made { fail Trouble { what: "${l.file.name} and ${made.file.name} are both asked for, or one of them with two sums", fix: "scripts/android_libraries.py resolve chooses one for all packages." } }
+                had = true
+            }
+            if !had { out.push(made) }
+        }
+    }
+    out.sort_by(|a, b| a.file.name.cmp(b.file.name))
+    out
+}
+
+fn unversioned(name: str) -> str { let p = name.split(":"); "${p[0]}:${p[1]}" }
+
+/// `GROUP:NAME:VERSION`, how it is packed, which repository has it, and its SHA-256. Every part goes into an address and into a path.
+fn library_of(line: str, folder: str) -> Option<Library> {
+    let row = line.split("\t")
+    if row.len() != 4 { return .None }
+    let name = row[0].split(":")
+    if name.len() != 3 { return .None }
+    for part in name { if !is_plain(part) { return .None } }
+    for part in name[0].split(".") { if part.is_empty() { return .None } }
+    if row[1] != "aar" && row[1] != "jar" { return .None }
+    let shop = match row[2] { "google" => "https://dl.google.com/dl/android/maven2", "central" => "https://repo.maven.apache.org/maven2", _ => return .None }
+    if row[3].len() != 64 { return .None }
+    for c in std.bytes.of_str(row[3]) { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return .None } }
+    let path = "${name[0].replace(".", "/")}/${name[1]}/${name[2]}/${name[1]}-${name[2]}.${row[1]}"
+    .Some(Library { jar: row[1] == "jar", file: Kept { name: row[0].clone(), url: "$shop/$path", sha256: row[3].clone(), path: "$folder/maven/${row[2]}/$path" } })
+}
+
+/// The program of Google that makes an .aab. It is run with Java.
+pub fn bundletool_in(folder: str) -> Kept {
+    let name = "bundletool-all-$BUNDLETOOL.jar"
+    Kept { name: "bundletool $BUNDLETOOL", url: "https://github.com/google/bundletool/releases/download/$BUNDLETOOL/$name", sha256: BUNDLETOOL_SUM.clone(), path: "$folder/bundletool/$name" }
+}
+
+/// Fetches those of the files that are not here yet, and looks at the sum of each, also of one that was.
+pub fn bring(files: [Kept], folder: str) needs { http.Client, std.sys.Fs } fails { Trouble } {
+    if files.len == 0 { return }
+    let lock = alone("$folder/maven")?
+    defer std.sys.Fs.Lock.release(move lock)
+    for f in files {
+        try { fetch(Remote { url: f.url.clone(), sha256: f.sha256.clone() }, f.path)? } catch { t => fail Trouble { what: "the app needs ${f.name}, and it cannot be fetched: ${t.what}", fix: t.fix } }
+    }
+}

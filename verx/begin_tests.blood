@@ -1,0 +1,17 @@
+namespace verx
+
+test "the workspace of a new app is what the framework says of itself" {
+    let about = "{\"version\":\"0.13.0\",\"least_verx\":\"0.13.0\",\"blood\":\"0.0.25\",\"members\":[\"ui/*\",\"fx\"],\"grants\":[{\"via\":[\"http\",\"tls.io\"],\"caps\":[\"Fs\",\"Net\"]}]}"
+    let text = workspace_for(about)?
+    assert members_of(text) == ["framework/ui/*", "framework/fx"]
+    assert text.contains("toolchain: \"0.0.25\"") && text.contains("Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }")
+    // The app is put in as into any other.
+    assert members_of(with_members(text, ["app", "cmd/macos"]) ?? "") == ["framework/ui/*", "framework/fx", "app", "cmd/macos"]
+    assert (try workspace_for(about.replace("\"least_verx\":\"0.13.0\"", "\"least_verx\":\"99.0.0\""))) is .Err(Failed { text: said, .. }) && said.contains("needs verx 99.0.0")
+    assert (try workspace_for("{\"version\":\"0.1.0\",\"least_verx\":\"0.1.0\"}")) is .Err(Failed { hint, .. }) && hint.contains("--framework-version")
+}
+
+test "the newest release is found by its numbers" {
+    let said = "a1\trefs/tags/v0.9.0\nb2\trefs/tags/v0.13.0\nb3\trefs/tags/v0.13.0^{}\nc4\trefs/tags/v0.14.0-beta.1\nd5\trefs/tags/tested\n"
+    assert newest_in(said) == .Some("v0.13.0") && newest_in("") is .None && newest_in("x\trefs/tags/tested\n") is .None
+}

@@ -1,0 +1,639 @@
+/// How `Wire` and `Crosses` are written. Both walk through a type the same way, once for writing, once for reading, and once for its description.
+namespace crossing
+
+priv struct Names { damaged: std.meta.Def, writer: std.meta.Def, reader: std.meta.Def, put: std.meta.Def, take: std.meta.Def,
+    put_count: std.meta.Def, put_count_of: std.meta.Def, take_count_of: std.meta.Def, put_tag: std.meta.Def, take_tag: std.meta.Def, empty: std.meta.Def, add: std.meta.Def, vec: std.meta.Def, put_piece: std.meta.Def, take_bytes: std.meta.Def }
+priv fn names(s: std.meta.Schema) -> Names fails { std.meta.Refused } {
+    Names {
+        damaged: std.meta.declared_use(s, "crossing.Damaged")?, writer: std.meta.declared_use(s, "crossing.Writer")?, reader: std.meta.declared_use(s, "crossing.Reader")?,
+        put: std.meta.declared_use(s, "crossing.put")?, take: std.meta.declared_use(s, "crossing.take")?,
+        put_count: std.meta.declared_use(s, "crossing.put_count")?,
+        put_count_of: std.meta.declared_use(s, "crossing.put_count_of")?, take_count_of: std.meta.declared_use(s, "crossing.take_count_of")?,
+        put_tag: std.meta.declared_use(s, "crossing.put_tag")?, take_tag: std.meta.declared_use(s, "crossing.take_tag")?, empty: std.meta.declared_use(s, "crossing.empty")?,
+        add: std.meta.declared_use(s, "crossing.add")?, vec: std.meta.declared_use(s, "std.Vec")?,
+        put_piece: std.meta.declared_use(s, "crossing.put_piece")?, take_bytes: std.meta.declared_use(s, "crossing.take_bytes")?,
+    }
+}
+
+/// Where a value, the writer or the reader is.
+@derive(Copy)
+priv enum Place { Param(u32), Local(u64) }
+priv fn local_name(n: u64) -> str { std.meta.numbered("far_", n) }
+priv fn at(mut b: std.meta.Builder, p: Place) -> std.meta.Expr { match p { .Param(i) => std.meta.param(mut b, i), .Local(n) => std.meta.local(mut b, local_name(n)) } }
+
+priv struct Walk {
+    s: std.meta.Schema
+    b: std.meta.Builder
+    n: Names
+    /// Numbers for locals.
+    last: u64 = 0
+    /// The types we are inside of. One that comes again is left to its own `Wire`.
+    path: Vec<str> = []
+    /// The operation or field that is worked on, for a refusal.
+    doing: str = ""
+    /// The type `Wire` is derived for, which is looked into even though it has a `Wire`.
+    own: Option<str> = .None
+}
+priv fn Walk.local(mut k: Walk) -> u64 { k.last += 1; k.last }
+priv fn Walk.no(k: Walk, why: str) -> std.meta.Refused { std.meta.Refused { field: k.doing.clone(), reason: why.clone() } }
+priv fn read(value: std.meta.Expr) -> std.meta.CallArg { std.meta.CallArg { convention: .Read, value } }
+priv fn change(value: std.meta.Expr) -> std.meta.CallArg { std.meta.CallArg { convention: .Inout, value } }
+priv fn give(value: std.meta.Expr) -> std.meta.CallArg { std.meta.CallArg { convention: .Move, value } }
+priv fn Walk.call(mut k: Walk, callee: std.meta.Def, move type_args: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut k.b, .Call { callee, type_args, has_member: false, member: "", args })
+}
+priv fn Walk.sure(mut k: Walk, value: std.meta.Expr) -> std.meta.Expr { std.meta.push_expr(mut k.b, .Propagate { value }) }
+priv fn Walk.block(mut k: Walk, move stmts: Vec<std.meta.Expr>, tail: std.meta.Expr) -> std.meta.Expr {
+    if stmts.is_empty() { return tail }
+    std.meta.push_expr(mut k.b, .Block { stmts, has_tail: true, tail })
+}
+priv fn Walk.hold(mut k: Walk, n: u64, ty: std.meta.Ty, value: std.meta.Expr, body: std.meta.Expr) -> std.meta.Expr { std.meta.push_expr(mut k.b, .Let { ty, value, name: local_name(n), body }) }
+priv fn Walk.bind(mut k: Walk, n: u64) -> std.meta.Pat { std.meta.push_pat(mut k.b, .Bind { name: local_name(n) }) }
+priv fn Walk.damaged(mut k: Walk) -> std.meta.Expr {
+    let value = std.meta.push_expr(mut k.b, .StructInit { ty: k.n.damaged, type_args: [], fields: [] })
+    std.meta.push_expr(mut k.b, .Fail { value })
+}
+priv fn Walk.nothing(mut k: Walk) -> std.meta.Expr { std.meta.unit(mut k.b) }
+
+/// What a type is to us.
+priv enum Sort {
+    Nothing
+    /// It has a `Wire`: numbers, text, and what we are inside of already.
+    Leaf
+    /// `Vec<u8>`: the same bytes as any other list, but in one piece. One by one they took most of the time of a guest.
+    Bytes
+    List(std.meta.Ty)
+    Pair(Vec<std.meta.Ty>)
+    Record(std.meta.Def, Vec<std.meta.Ty>, Vec<std.meta.Field>)
+    Choice(std.meta.Def, Vec<std.meta.Ty>, Vec<std.meta.Variant>)
+}
+
+priv fn Walk.node(k: Walk, ty: std.meta.Ty) -> std.meta.TyNode {
+    // Those that came with the schema, and those that we made of them.
+    if ty.id < k.b.types.len() { k.b.types[ty.id].clone() } else { std.meta.ty_node(k.s, ty) }
+}
+
+priv fn Walk.sort(mut k: Walk, ty: std.meta.Ty) -> Sort fails { std.meta.Refused } {
+    match k.node(ty) {
+        .Unit => .Nothing
+        .Bool | .Str => .Leaf
+        .Scalar { kind } => match kind { .F16 | .Bool => fail k.no("such a number cannot cross"), _ => .Leaf }
+        .Tuple { items } => .Pair(items)
+        .SelfType => .Leaf
+        .Named { def, args } => {
+            let info = std.meta.def_info(k.s, def)
+            if def.id == k.n.vec.id || info.path == "std.Vec" || info.generic_path == "std.Vec" {
+                let of = if args.len() == 1 { args[0] } else { info.type_args[0] }
+                return if k.node(of) is .Scalar { kind: .U8 } { .Bytes } else { .List(of) }
+            }
+            // An `Option` in an `Option` is as good as any; one that has itself in it goes on for ever.
+            if !args.is_empty() && k.path.count({ p => p == info.path }) >= 6 { fail k.no("${info.path} contains itself, or is nested too deeply") }
+            if args.is_empty() && k.path.contains(info.path) { return .Leaf }
+            match std.meta.instantiated_shape(mut k.b, k.s, def, args) {
+                .Struct { linear, fields } => {
+                    if linear { fail k.no("${info.path} is linear: let the host keep it, and send its number") }
+                    if fields.any({ f => f.private || f.refined.is_some() }) { return .Leaf }
+                    .Record(def, args, fields)
+                }
+                .Enum { linear, variants } => {
+                    if linear { fail k.no("${info.path} is linear: let the host keep it, and send its number") }
+                    if variants.any({ v => v.private || v.fields.any({ f => f.private || f.refined.is_some() }) }) { return .Leaf }
+                    .Choice(def, args, variants)
+                }
+                _ => fail k.no("${info.path} cannot cross")
+            }
+        }
+        .Slice { .. } => fail k.no("a slice can only be a parameter")
+        .Closure { .. } | .ClosureFrom { .. } | .Fn { .. } => fail k.no("a function cannot cross")
+        _ => fail k.no("such a type cannot cross")
+    }
+}
+priv fn Walk.enter(mut k: Walk, def: std.meta.Def) fails { std.meta.Refused } {
+    if k.path.len() > 40 { fail k.no("it is nested too deeply") }
+    k.path.push(std.meta.def_info(k.s, def).path.clone())
+}
+
+/// Writes the value at `v`.
+priv fn Walk.puts(mut k: Walk, ty: std.meta.Ty, v: Place, w: Place) -> std.meta.Expr fails { std.meta.Refused } {
+    match k.sort(ty)? {
+        .Nothing => k.nothing()
+        .Leaf => { let (x, to) = (at(mut k.b, v), at(mut k.b, w)); k.call(k.n.put, [ty], [read(x), change(to)]) }
+        .Bytes => { let (x, to) = (at(mut k.b, v), at(mut k.b, w)); k.call(k.n.put_piece, [], [read(x), change(to)]) }
+        .List(of) => {
+            let (x, to) = (at(mut k.b, v), at(mut k.b, w))
+            let counted = k.call(k.n.put_count, [of], [read(x), change(to)])
+            k.each(of, v, w, counted)?
+        }
+        .Pair(items) => {
+            let binds: Vec<std.meta.Pat> = []
+            let stmts: Vec<std.meta.Expr> = []
+            for t in items {
+                let n = k.local()
+                binds.push(k.bind(n))
+                stmts.push(k.puts(t, .Local(n), w)?)
+            }
+            let pat = std.meta.push_pat(mut k.b, .Tuple { items: binds })
+            k.opened(v, pat, stmts)
+        }
+        .Record(def, _, fields) => {
+            k.enter(def)?
+            let parts: Vec<std.meta.PatField> = []
+            let stmts: Vec<std.meta.Expr> = []
+            for f in fields {
+                let n = k.local()
+                parts.push(std.meta.PatField { name: f.name.clone(), pat: k.bind(n) })
+                stmts.push(k.puts(f.ty, .Local(n), w)?)
+            }
+            let _ = k.path.pop() ?? ""
+            // So that a list of them has a byte for each.
+            if stmts.is_empty() { return k.tag(0, w) }
+            let pat = std.meta.push_pat(mut k.b, .Struct { ty: def, fields: parts })
+            k.opened(v, pat, stmts)
+        }
+        .Choice(def, _, variants) => {
+            k.enter(def)?
+            let arms: Vec<std.meta.MatchArm> = []
+            for i in 0..variants.len() {
+                let parts: Vec<std.meta.PatField> = []
+                let stmts: Vec<std.meta.Expr> = [k.tag(i, w)]
+                for f in variants[i].fields {
+                    let n = k.local()
+                    parts.push(std.meta.PatField { name: f.name.clone(), pat: k.bind(n) })
+                    stmts.push(k.puts(f.ty, .Local(n), w)?)
+                }
+                let pat = std.meta.push_pat(mut k.b, .Variant { ty: def, variant: variants[i].name.clone(), fields: parts })
+                let unit = k.nothing()
+                let body = k.block(stmts, unit)
+                arms.push(std.meta.arm(mut k.b, pat, body))
+            }
+            let _ = k.path.pop() ?? ""
+            let x = at(mut k.b, v)
+            std.meta.match_expr(mut k.b, x, arms)
+        }
+    }
+}
+priv fn Walk.tag(mut k: Walk, i: u64, w: Place) -> std.meta.Expr { let (n, to) = (std.meta.u64_lit(mut k.b, i), at(mut k.b, w)); k.call(k.n.put_tag, [], [read(n), change(to)]) }
+priv fn Walk.opened(mut k: Walk, v: Place, pat: std.meta.Pat, move stmts: Vec<std.meta.Expr>) -> std.meta.Expr {
+    let unit = k.nothing()
+    let body = k.block(move stmts, unit)
+    let arm = std.meta.arm(mut k.b, pat, body)
+    let x = at(mut k.b, v)
+    std.meta.match_expr(mut k.b, x, [arm])
+}
+/// After `counted`, each element of the list or slice at `v`.
+priv fn Walk.each(mut k: Walk, of: std.meta.Ty, v: Place, w: Place, counted: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let n = k.local()
+    let body = k.puts(of, .Local(n), w)?
+    let binder = k.bind(n)
+    let seq = at(mut k.b, v)
+    let every = std.meta.push_expr(mut k.b, .For { each: std.meta.ForExpr { ty: of, source: .Seq { access: .Read, seq }, else_body: .None, binder, body } })
+    let unit = k.nothing()
+    k.block([counted, every], unit)
+}
+
+/// Reads one, and passes on `Damaged`.
+priv fn Walk.takes(mut k: Walk, ty: std.meta.Ty, r: Place) -> std.meta.Expr fails { std.meta.Refused } {
+    match k.sort(ty)? {
+        .Nothing => k.nothing()
+        .Leaf => { let from = at(mut k.b, r); let one = k.call(k.n.take, [ty], [change(from)]); k.sure(one) }
+        .Bytes => { let from = at(mut k.b, r); let one = k.call(k.n.take_bytes, [], [change(from)]); k.sure(one) }
+        .List(of) => {
+            let (out, n) = (k.local(), k.local())
+            let one = k.takes(of, r)?
+            let to = at(mut k.b, .Local(out))
+            let body = k.call(k.n.add, [of], [change(to), give(one)])
+            let (start, end) = (std.meta.u64_lit(mut k.b, 0), at(mut k.b, .Local(n)))
+            let u64_ty = std.meta.u64_ty(mut k.b)
+            let binder = std.meta.push_pat(mut k.b, .Wildcard)
+            let every = std.meta.push_expr(mut k.b, .For { each: std.meta.ForExpr { ty: u64_ty, source: .Range { start, end }, else_body: .None, binder, body } })
+            let all = at(mut k.b, .Local(out))
+            let rest = k.block([every], all)
+            let from = at(mut k.b, r)
+            let count = k.call(k.n.take_count_of, [of], [change(from)])
+            let sure = k.sure(count)
+            let counted = k.hold(n, u64_ty, sure, rest)
+            let none = k.call(k.n.empty, [of], [])
+            k.hold(out, ty, none, counted)
+        }
+        .Pair(items) => {
+            let at_: Vec<u64> = [k.local() for _ in items]
+            let parts: Vec<std.meta.Expr> = [at(mut k.b, .Local(n)) for n in at_]
+            let body = std.meta.push_expr(mut k.b, .Tuple { items: parts })
+            k.in_turn(at_, items, r, body)?
+        }
+        .Record(def, args, fields) => {
+            k.enter(def)?
+            let at_: Vec<u64> = [k.local() for _ in fields]
+            let inits: Vec<std.meta.FieldInit> = []
+            for i in 0..fields.len() { inits.push(std.meta.FieldInit { name: fields[i].name.clone(), value: at(mut k.b, .Local(at_[i])) }) }
+            let made = std.meta.push_expr(mut k.b, .StructInit { ty: def, type_args: args, fields: inits })
+            let out = if fields.is_empty() {
+                let from = at(mut k.b, r)
+                let skipped = k.call(k.n.take_tag, [], [change(from)])
+                let sure = k.sure(skipped)
+                let u64_ty = std.meta.u64_ty(mut k.b)
+                let n = k.local()
+                k.hold(n, u64_ty, sure, made)
+            } else { k.in_turn(at_, [f.ty for f in fields], r, made)? }
+            let _ = k.path.pop() ?? ""
+            out
+        }
+        .Choice(def, args, variants) => {
+            k.enter(def)?
+            let arms: Vec<std.meta.MatchArm> = []
+            for i in 0..variants.len() {
+                let fields = variants[i].fields
+                let at_: Vec<u64> = [k.local() for _ in fields]
+                let inits: Vec<std.meta.FieldInit> = []
+                for j in 0..fields.len() { inits.push(std.meta.FieldInit { name: fields[j].name.clone(), value: at(mut k.b, .Local(at_[j])) }) }
+                let made = if std.meta.is_positional(fields.view_of()) { std.meta.positional_variant(mut k.b, def, variants[i].name, inits) } else {
+                    std.meta.push_expr(mut k.b, .EnumInit { ty: def, type_args: args.clone(), variant: variants[i].name.clone(), fields: inits })
+                }
+                let body = k.in_turn(at_, [f.ty for f in fields], r, made)?
+                let pat = std.meta.push_pat(mut k.b, .U64 { value: i })
+                arms.push(std.meta.arm(mut k.b, pat, body))
+            }
+            let _ = k.path.pop() ?? ""
+            let other = std.meta.push_pat(mut k.b, .Wildcard)
+            let bad = k.damaged()
+            arms.push(std.meta.arm(mut k.b, other, bad))
+            let from = at(mut k.b, r)
+            let tag = k.call(k.n.take_tag, [], [change(from)])
+            let sure = k.sure(tag)
+            std.meta.match_expr(mut k.b, sure, arms)
+        }
+    }
+}
+priv fn Walk.in_turn(mut k: Walk, at_: [u64], types: [std.meta.Ty], r: Place, body: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let out = body
+    let values: Vec<std.meta.Expr> = []
+    for t in types { values.push(k.takes(t, r)?) }
+    let i = types.len()
+    while i > 0 { i -= 1; out = k.hold(at_[i], types[i], values[i], out) }
+    out
+}
+
+/// The type in words, down to numbers and text: the sum of them, as if they stood in one text. Written out, the types of `webgpu` alone took all the memory that a deriver has.
+priv fn Walk.says(mut k: Walk, ty: std.meta.Ty, mut out: u64) fails { std.meta.Refused } {
+    match k.node(ty) {
+        .Slice { elem } => { say(mut out, "["); k.says(elem, mut out)?; say(mut out, "]"); return }
+        .Bool => { say(mut out, "bool"); return }
+        .Str => { say(mut out, "str"); return }
+        .Scalar { kind } => { say(mut out, match kind { .U8 => "u8", .U16 => "u16", .U32 => "u32", .U64 => "u64", .I8 => "i8", .I16 => "i16", .I32 => "i32", .I64 => "i64", .F32 => "f32", .F64 => "f64", _ => "?" }); return }
+        _ => {}
+    }
+    match k.sort(ty)? {
+        .Nothing => { say(mut out, "()") }
+        // It is described where we are inside of it, or it writes itself.
+        .Leaf => {
+            if !(k.node(ty) is .Named { .. }) { say(mut out, "Self"); return }
+            if k.node(ty) is .Named { def, args } {
+                let path = std.meta.def_info(k.s, def).path.clone()
+                say(mut out, "${path}")
+                if k.path.contains(path) { return }
+                // One that writes itself since it has private fields. Those count too: with others it is another type. What cannot be described (it writes something else than
+                // its fields) goes by its name.
+                let (inside, depth) = (out, k.path.len())
+                if (try k.says_inside(def, args, mut inside)) is .Ok(_) { out = inside }
+                while k.path.len() > depth { let _ = k.path.pop() ?? "" }
+            }
+        }
+        .List(of) => { say(mut out, "["); k.says(of, mut out)?; say(mut out, "]") }
+        // As it always was: the numbers of the operations are made of this.
+        .Bytes => { say(mut out, "[u8]") }
+        .Pair(items) => { say(mut out, "("); for t in items { k.says(t, mut out)?; say(mut out, ",") }; say(mut out, ")") }
+        .Record(def, _, fields) => {
+            k.enter(def)?
+            say(mut out, "{")
+            for f in fields { say(mut out, "${f.name}:"); k.says(f.ty, mut out)?; say(mut out, ",") }
+            say(mut out, "}")
+            let _ = k.path.pop() ?? ""
+        }
+        .Choice(def, _, variants) => {
+            k.enter(def)?
+            say(mut out, "<")
+            for v in variants {
+                say(mut out, "${v.name}(")
+                for f in v.fields { say(mut out, "${f.name}:"); k.says(f.ty, mut out)?; say(mut out, ",") }
+                say(mut out, ")")
+            }
+            say(mut out, ">")
+            let _ = k.path.pop() ?? ""
+        }
+    }
+}
+priv fn Walk.says_inside(mut k: Walk, def: std.meta.Def, args: [std.meta.Ty], mut out: u64) fails { std.meta.Refused } {
+    k.enter(def)?
+    match std.meta.instantiated_shape(mut k.b, k.s, def, args.to_vec()) {
+        .Struct { fields, .. } => k.says_fields(fields, mut out)?
+        .Enum { variants, .. } => for v in variants { say(mut out, "|${v.name}"); k.says_fields(v.fields, mut out)? }
+        _ => fail k.no("it has no fields")
+    }
+    let _ = k.path.pop() ?? ""
+}
+priv fn Walk.says_fields(mut k: Walk, fields: [std.meta.Field], mut out: u64) fails { std.meta.Refused } {
+    say(mut out, "{")
+    for f in fields { say(mut out, "${f.name}:"); k.says(f.ty, mut out)?; say(mut out, ",") }
+    say(mut out, "}")
+}
+priv const NO_WORDS: u64 = 0xcbf2_9ce4_8422_2325
+@overflow(wrap)
+priv fn say(mut sum: u64, text: str) { for x in std.bytes.of_str(text) { sum = (sum ^ x.to_u64()) * 0x0000_0100_0000_01B3u64 } }
+
+/// What the guest's end is made of.
+priv struct Way { begin: std.meta.Def, send: std.meta.Def, send_with: std.meta.Def, broken: std.meta.Def, writer_ty: std.meta.Ty, reader_ty: std.meta.Ty, bool_ty: std.meta.Ty,
+    /// `absent`, `some` and `none`, where the host may say that it has no such operation.
+    maybe: Option<(std.meta.Def, std.meta.Def, std.meta.Def)> }
+priv fn Walk.found(mut k: Walk, y: Way, ty: std.meta.Ty, value: std.meta.Expr) -> std.meta.Expr {
+    let sure = k.or_broken(y.broken, ty, value)
+    if y.maybe is .Some((_, some_, _)) { k.call(some_, [ty], [give(sure)]) } else { sure }
+}
+/// Write, send, read.
+priv fn Walk.guest_end(mut k: Walk, sig: std.meta.FnSig, beside: Option<u64>, failure: Option<std.meta.Ty>, number_: u64, y: Way) -> std.meta.Expr fails { std.meta.Refused } { k.guest_side(sig, beside, failure, number_, y, .None)? }
+/// `deaf`: does nothing with the answer, and then nothing that reads it is in the guest.
+priv fn Walk.guest_side(mut k: Walk, sig: std.meta.FnSig, beside: Option<u64>, failure: Option<std.meta.Ty>, number_: u64, y: Way, deaf: Option<std.meta.Def>) -> std.meta.Expr fails { std.meta.Refused } {
+    let (w, r, well) = (k.local(), k.local(), k.local())
+    let steps: Vec<std.meta.Expr> = []
+    for i in 0..sig.params.len() {
+        if beside == .Some(i) { continue }
+        let p = sig.params[i]
+        k.doing = "${sig.name}.${p.name}"
+        match k.node(p.ty) {
+            .Slice { elem } => {
+                let (v, to) = (std.meta.param(mut k.b, i.to_u32()), at(mut k.b, .Local(w)))
+                let counted = k.call(k.n.put_count_of, [elem], [read(v), change(to)])
+                steps.push(k.each(elem, .Param(i.to_u32()), .Local(w), counted)?)
+            }
+            _ => steps.push(k.puts(p.ty, .Param(i.to_u32()), .Local(w))?)
+        }
+    }
+    k.doing = sig.name.clone()
+    if deaf is .Some(heard_) {
+        let mine_w = at(mut k.b, .Local(w))
+        let sent = match beside {
+            .Some(i) => { let lies = std.meta.param(mut k.b, i.to_u32()); k.call(y.send_with, [], [read(mine_w), read(lies)]) }
+            .None => k.call(y.send, [], [read(mine_w)])
+        }
+        let end = k.call(heard_, [], [read(sent)])
+        let all = k.block(steps, end)
+        let number = std.meta.u64_lit(mut k.b, number_)
+        let first = k.call(y.begin, [], [read(number)])
+        return k.hold(w, y.writer_ty, first, all)
+    }
+    let good = k.takes(sig.return_type, .Local(r))?
+    let tail = match failure {
+        .Some(e) => {
+            let value = k.takes(e, .Local(r))?
+            // `Damaged` must not get mixed up with the failure of the service, so the failure is made first.
+            let (wrong, x) = (k.local(), k.local())
+            let _ = x
+            let v = at(mut k.b, .Local(wrong))
+            let bad = std.meta.push_expr(mut k.b, .Fail { value: v })
+            let caught = k.or_broken(y.broken, e, value)
+            let held = k.hold(wrong, e, caught, bad)
+            let fine = k.found(y, sig.return_type, good)
+            let cond = at(mut k.b, .Local(well))
+            std.meta.push_expr(mut k.b, .If { cond, then_branch: fine, else_branch: held })
+        }
+        .None => k.found(y, sig.return_type, good)
+    }
+    let from = at(mut k.b, .Local(r))
+    let one = k.call(k.n.take, [y.bool_ty], [change(from)])
+    let sure = k.sure(one)
+    let flag = k.or_broken(y.broken, y.bool_ty, sure)
+    let judged = k.hold(well, y.bool_ty, flag, tail)
+    let mine_w = at(mut k.b, .Local(w))
+    let sent = match beside {
+        .Some(i) => { let lies = std.meta.param(mut k.b, i.to_u32()); k.call(y.send_with, [], [read(mine_w), read(lies)]) }
+        .None => k.call(y.send, [], [read(mine_w)])
+    }
+    let told = if y.maybe is .Some((absent_, _, none_)) {
+        let answer = at(mut k.b, .Local(r))
+        let missing_ = k.call(absent_, [], [read(answer)])
+        let nothing_ = k.call(none_, [sig.return_type], [])
+        std.meta.push_expr(mut k.b, .If { cond: missing_, then_branch: nothing_, else_branch: judged })
+    } else { judged }
+    let read_ = k.hold(r, y.reader_ty, sent, told)
+    let asked = k.block(steps, read_)
+    let number = std.meta.u64_lit(mut k.b, number_)
+    let first = k.call(y.begin, [], [read(number)])
+    k.hold(w, y.writer_ty, first, asked)
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_wire(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let k = Walk { s: s.clone(), b: std.meta.builder(s), n: names(s)?, doing: std.meta.def_info(s, s.target).name.clone() }
+    let own = std.meta.named_ty(mut k.b, s.target)
+    // Private fields are no hindrance here: this is written where the type is.
+    let puts = k.own_puts(own)?
+    let takes = k.own_takes(own)?
+    let words = Describe.new(s)
+    let sum = NO_WORDS
+    // Its own number for the type: one of another builder means some other type, or none.
+    words.says(std.meta.named_ty(mut words.b, s.target), mut sum, 0)
+    let kind = std.meta.u64_lit(mut k.b, sum)
+    std.meta.emit(k.b, [
+        std.meta.ImplFn { name: "kind", overflow: .Default, body: kind },
+        std.meta.ImplFn { name: "put", overflow: .Default, body: puts },
+        std.meta.ImplFn { name: "take", overflow: .Default, body: takes },
+    ])
+}
+priv fn bare(fields: [std.meta.Field]) -> Vec<std.meta.Field> { [std.meta.Field { private: false, ..f.clone() } for f in fields] }
+priv fn Walk.unlock(mut k: Walk) {
+    let info = k.s.defs[k.s.target.id].clone()
+    let shape = match info.shape {
+        .Struct { linear, fields } => std.meta.DefShape.Struct { linear, fields: bare(fields) }
+        .Enum { linear, variants } => std.meta.DefShape.Enum { linear, variants: [std.meta.Variant { private: false, fields: bare(v.fields), ..v.clone() } for v in variants] }
+        other => other
+    }
+    k.s.defs[k.s.target.id] = std.meta.DefInfo { shape, ..info.clone() }
+}
+priv fn Walk.own_puts(mut k: Walk, own: std.meta.Ty) -> std.meta.Expr fails { std.meta.Refused } { k.unlock(); k.puts(own, .Param(0), .Param(1))? }
+priv fn Walk.own_takes(mut k: Walk, own: std.meta.Ty) -> std.meta.Expr fails { std.meta.Refused } { k.takes(own, .Param(0))? }
+
+@budget(max_steps: 60000000)
+pub fn derive_crosses(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let ops = match info.shape { .Service { ops, mounts, .. } => { if !mounts.is_empty() { fail std.meta.Refused { field: mounts[0].name.clone(), reason: "a service in a service cannot cross" } }; ops }, _ => fail std.meta.Refused { field: "", reason: "only a service can cross" } }
+    let k = Walk { s: s.clone(), b: std.meta.builder(s), n: names(s)? }
+    let line = std.meta.declared_use(s, "crossing.Line")?
+    let op_def = std.meta.declared_use(s, "crossing.Op")?
+    let begin_ = std.meta.declared_use(s, "crossing.begin")?
+    let send_ = std.meta.declared_use(s, "crossing.send")?
+    let send_with = std.meta.declared_use(s, "crossing.send_with")?
+    let answer_ = std.meta.declared_use(s, "crossing.answer")?
+    let done_ = std.meta.declared_use(s, "crossing.done")?
+    let broken_ = std.meta.declared_use(s, "crossing.broken")?
+    let tried_ = std.meta.declared_use(s, "crossing.tried")?
+    let tried_with = std.meta.declared_use(s, "crossing.tried_with")?
+    let absent_ = std.meta.declared_use(s, "crossing.absent")?
+    let some_ = std.meta.declared_use(s, "crossing.some")?
+    let none_ = std.meta.declared_use(s, "crossing.none")?
+    let far_away = std.meta.declared_use(s, "crossing.far_away")?
+    let option = std.meta.declared_use(s, "std.Option")?
+    let only_looks_ = std.meta.declared_use(s, "crossing.only_looks")?
+    let known_ = std.meta.declared_use(s, "crossing.known")?
+    let heard_ = std.meta.declared_use(s, "crossing.heard")?
+    let unit_ty = std.meta.push_ty(mut k.b, .Unit)
+    let offered_ = std.meta.declared_use(s, "crossing.offered")?
+    let offers = std.meta.declared_use(s, "crossing.Offers")?
+    let offers_ty = std.meta.named_ty(mut k.b, offers)
+    let line_ty = std.meta.named_ty(mut k.b, line)
+    let reader_ty = std.meta.named_ty(mut k.b, k.n.reader)
+    let writer_ty = std.meta.named_ty(mut k.b, k.n.writer)
+    let self_ty = std.meta.named_ty(mut k.b, s.target)
+    let op_ty = std.meta.named_ty(mut k.b, op_def)
+    let u8_ty = std.meta.push_ty(mut k.b, .Scalar { kind: .U8 })
+    let bytes_ty = std.meta.push_ty(mut k.b, .Named { def: k.n.vec, args: [u8_ty] })
+    let ops_ty = std.meta.push_ty(mut k.b, .Named { def: k.n.vec, args: [op_ty] })
+    let slice_ty = std.meta.push_ty(mut k.b, .Slice { elem: u8_ty })
+    let bool_ty = std.meta.push_ty(mut k.b, .Bool)
+    let u64_ty = std.meta.u64_ty(mut k.b)
+    let far: Vec<std.meta.ImplFn> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    let mine: Vec<std.meta.MatchArm> = []
+    let looked: Vec<std.meta.MatchArm> = []
+    let listed: Vec<std.meta.ListItem> = []
+    let has_it: Vec<std.meta.Item> = []
+    for op in ops {
+        let sig = op.sig
+        k.doing = sig.name.clone()
+        if sig.fails.len() > 1 { fail k.no("it can fail in more than one way: make one enum of them") }
+        // The name of it, for all time.
+        let words = NO_WORDS
+        say(mut words, "${info.path}.${sig.name}(")
+        let beside: Option<u64> = .None
+        for i in 0..sig.params.len() {
+            let p = sig.params[i]
+            k.doing = "${sig.name}.${p.name}"
+            if p.convention is .Inout { fail k.no("a `mut` parameter cannot cross: give back the new value") }
+            if beside.is_none() { if k.node(p.ty) is .Slice { elem } { if k.node(elem) is .Scalar { kind: .U8 } { beside = .Some(i) } } }
+            k.says(p.ty, mut words)?
+            say(mut words, ",")
+        }
+        k.doing = sig.name.clone()
+        say(mut words, ")")
+        k.says(sig.return_type, mut words)?
+        let failure: Option<std.meta.Ty> = if sig.fails.is_empty() { .None } else { .Some(std.meta.named_ty(mut k.b, sig.fails[0])) }
+        if failure is .Some(e) { say(mut words, "!"); k.says(e, mut words)? }
+        let id = words
+
+        // The guest's end.
+        let far_body = k.guest_end(sig, beside, failure, id, Way { begin: begin_, send: send_, send_with, broken: broken_, writer_ty, reader_ty, bool_ty, maybe: .None })?
+        far.push(std.meta.ImplFn { name: sig.name.clone(), overflow: .Default, body: far_body })
+
+        // Done, whatever comes of it.
+        let tells = k.guest_side(sig, beside, .None, id, Way { begin: begin_, send: send_, send_with, broken: broken_, writer_ty, reader_ty, bool_ty, maybe: .None }, .Some(heard_))?
+        has_it.push(.Fn { name: "${info.name}.Tell.${sig.name}", params: sig.params.clone(), return_type: unit_ty, needs: [line_ty], overflow: .Default, body: tells })
+
+        // Asked and used at once. In a guest the host decides, natively the service there is.
+        k.doing = sig.name.clone()
+        let there = k.guest_end(sig, beside, failure, id ^ ASKED, Way { begin: begin_, send: tried_, send_with: tried_with, broken: broken_, writer_ty, reader_ty, bool_ty, maybe: .Some((absent_, some_, none_)) })?
+        let own: Vec<std.meta.CallArg> = []
+        for i in 0..sig.params.len() { let v = std.meta.param(mut k.b, i.to_u32()); own.push(if sig.params[i].convention is .Move { give(v) } else { read(v) }) }
+        let called = std.meta.push_expr(mut k.b, .Call { callee: s.target, type_args: [], has_member: true, member: sig.name.clone(), args: own })
+        if failure.is_some() { called = k.sure(called) }
+        let got_it = k.call(some_, [sig.return_type], [give(called)])
+        let lacks_it = k.call(none_, [sig.return_type], [])
+        let number4 = std.meta.u64_lit(mut k.b, id ^ ASKED)
+        let whether = k.call(offered_, [], [read(number4)])
+        let here = std.meta.push_expr(mut k.b, .If { cond: whether, then_branch: got_it, else_branch: lacks_it })
+        let is_far = k.call(far_away, [], [])
+        let either = std.meta.push_expr(mut k.b, .If { cond: is_far, then_branch: there, else_branch: here })
+        let maybe_ty = std.meta.push_ty(mut k.b, .Named { def: option, args: [sig.return_type] })
+        has_it.push(.Fn { name: "${info.name}.Try.${sig.name}", params: sig.params.clone(), return_type: maybe_ty, needs: [self_ty, offers_ty], overflow: .Default, body: either })
+
+        // The host's end: read, do, write.
+        let held: Vec<u64> = [k.local() for _ in sig.params]
+        let args: Vec<std.meta.CallArg> = []
+        for i in 0..sig.params.len() {
+            args.push(if beside == .Some(i) { read(std.meta.param(mut k.b, 2u32)) } else {
+                let v = at(mut k.b, .Local(held[i]))
+                if sig.params[i].convention is .Move { give(v) } else { read(v) }
+            })
+        }
+        let does = std.meta.push_expr(mut k.b, .Call { callee: s.target, type_args: [], has_member: true, member: sig.name.clone(), args })
+        let (value, out) = (k.local(), k.local())
+        let wrote = k.puts(sig.return_type, .Local(value), .Local(out))?
+        let done = k.answered(answer_, done_, writer_ty, true, out, wrote)
+        let body = match failure {
+            .Some(e) => {
+                let run = k.sure(does)
+                let kept = k.hold(value, sig.return_type, run, done)
+                let (wrong, bad) = (k.local(), k.local())
+                let said = k.puts(e, .Local(wrong), .Local(bad))?
+                let told = k.answered(answer_, done_, writer_ty, false, bad, said)
+                let pat = k.bind(wrong)
+                let arm = std.meta.arm(mut k.b, pat, told)
+                std.meta.push_expr(mut k.b, .Try { body: kept, arms: [arm], pass_on: false })
+            }
+            .None => k.hold(value, sig.return_type, does, done)
+        }
+        let i = sig.params.len()
+        while i > 0 {
+            i -= 1
+            if beside == .Some(i) { continue }
+            let ty = match k.node(sig.params[i].ty) { .Slice { elem } => std.meta.push_ty(mut k.b, .Named { def: k.n.vec, args: [elem] }), _ => sig.params[i].ty }
+            let got = k.takes(ty, .Param(1))?
+            body = k.hold(held[i], ty, got, body)
+        }
+        let pat = std.meta.push_pat(mut k.b, .U64 { value: id })
+        arms.push(std.meta.arm(mut k.b, pat, body))
+        let pat2 = std.meta.push_pat(mut k.b, .U64 { value: id })
+        let yes = std.meta.bool_lit(mut k.b, true)
+        // A function for each, and not one with a parameter: so only what the app asks about is in a guest.
+        let number3 = std.meta.u64_lit(mut k.b, id ^ ASKED)
+        let asks = k.call(offered_, [], [read(number3)])
+        has_it.push(.Fn { name: "${info.name}.Has.${sig.name}", params: [], return_type: bool_ty, needs: [offers_ty], overflow: .Default, body: asks })
+        mine.push(std.meta.arm(mut k.b, pat2, yes))
+        let pat3 = std.meta.push_pat(mut k.b, .U64 { value: id })
+        let is_known = k.call(known_, [], [])
+        looked.push(std.meta.arm(mut k.b, pat3, is_known))
+        let (name, number2) = (std.meta.str_lit(mut k.b, "${info.path}.${sig.name}"), std.meta.u64_lit(mut k.b, id))
+        listed.push(.Value { expr: std.meta.push_expr(mut k.b, .StructInit { ty: op_def, type_args: [], fields: [std.meta.FieldInit { name: "name", value: name }, std.meta.FieldInit { name: "id", value: number2 }] }) })
+    }
+    let rest = std.meta.push_pat(mut k.b, .Wildcard)
+    let bad = k.damaged()
+    arms.push(std.meta.arm(mut k.b, rest, bad))
+    let which = std.meta.param(mut k.b, 0u32)
+    let does_it = std.meta.match_expr(mut k.b, which, arms)
+    let rest3 = std.meta.push_pat(mut k.b, .Wildcard)
+    let bad3 = k.damaged()
+    looked.push(std.meta.arm(mut k.b, rest3, bad3))
+    let which3 = std.meta.param(mut k.b, 0u32)
+    let looks_ = std.meta.match_expr(mut k.b, which3, looked)
+    let from3 = std.meta.param(mut k.b, 1u32)
+    let only = k.call(only_looks_, [], [read(from3)])
+    let replies = std.meta.push_expr(mut k.b, .If { cond: only, then_branch: looks_, else_branch: does_it })
+    let rest2 = std.meta.push_pat(mut k.b, .Wildcard)
+    let no = std.meta.bool_lit(mut k.b, false)
+    mine.push(std.meta.arm(mut k.b, rest2, no))
+    let which2 = std.meta.param(mut k.b, 0u32)
+    let has = std.meta.match_expr(mut k.b, which2, mine)
+    let all = std.meta.push_expr(mut k.b, .List { items: listed, clause: .None })
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Layer { name: "${info.name}.Far", params: [], needs: [line_ty], ops: far, target: .None },
+        std.meta.Item.Fn { name: "${info.name}.reply", params: [param_of("id", u64_ty, .Read), param_of("r", reader_ty, .Inout), param_of("beside", slice_ty, .Read)], return_type: bytes_ty, needs: [self_ty], overflow: .Default, body: replies },
+        std.meta.Item.Fn { name: "${info.name}.ops", params: [], return_type: ops_ty, needs: [], overflow: .Default, body: all },
+        std.meta.Item.Fn { name: "${info.name}.answers", params: [param_of("id", u64_ty, .Read)], return_type: bool_ty, needs: [], overflow: .Default, body: has },
+    ]
+    for one in move has_it { items.push(move one) }
+    std.meta.items(k.b, items)
+}
+priv fn param_of(name: str, ty: std.meta.Ty, convention: std.meta.Convention) -> std.meta.ParamSig { std.meta.ParamSig { name: name.clone(), ty, convention, attrs: [], refined: .None } }
+priv fn Walk.or_broken(mut k: Walk, broken_: std.meta.Def, ty: std.meta.Ty, body: std.meta.Expr) -> std.meta.Expr {
+    // Nothing is read, so nothing can be wrong.
+    if k.node(ty) is .Unit { return body }
+    let pat = std.meta.push_pat(mut k.b, .Wildcard)
+    let end = k.call(broken_, [ty], [])
+    let arm = std.meta.arm(mut k.b, pat, end)
+    std.meta.push_expr(mut k.b, .Try { body, arms: [arm], pass_on: false })
+}
+priv fn Walk.answered(mut k: Walk, answer_: std.meta.Def, done_: std.meta.Def, writer_ty: std.meta.Ty, well: bool, out: u64, wrote: std.meta.Expr) -> std.meta.Expr {
+    let o = at(mut k.b, .Local(out))
+    let end = k.call(done_, [], [give(o)])
+    let both = k.block([wrote], end)
+    let flag = std.meta.bool_lit(mut k.b, well)
+    let begun = k.call(answer_, [], [read(flag)])
+    k.hold(out, writer_ty, begun, both)
+}

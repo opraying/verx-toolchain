@@ -1,0 +1,40 @@
+namespace verx_toolchain
+
+fn bare() -> Drawn { Drawn { host: Host { system: .Linux, arch: .X64 }, variables: [("PATH", "/usr/bin"), ("HOME", "/root")] } }
+
+fn names(r: Report) -> str { std.text.join([p.name.clone() for p in r.probes], " ") }
+
+test "an empty machine lacks everything, and each line says what to do" {
+    let r = provide { Machine.Drawing(bare()) } { doctor(.None, "0.0.23") }
+    assert !r.ok && r.matrix.len() == 11
+    // Its own libraries are enough for a program for itself.
+    for p in r.probes { if p.name != "linux-x64" { assert !p.ok && p.fix != "" } }
+    for m in r.matrix { if m.target != "linux-x64" { assert m.build == "missing" && m.fix != "" } }
+}
+
+test "for one target only what it needs is looked at" {
+    let a = provide { Machine.Drawing(bare()) } { doctor(.Some(.AndroidArm64), "") }
+    assert names(a) == "blood llvm-clang wasm-ld android-ndk android-build-tools android-platform adb java"
+    assert a.matrix.len() == 1
+    let w = provide { Machine.Drawing(bare()) } { doctor(.Some(.Wasm32), "") }
+    assert names(w) == "blood llvm-clang wasm-ld"
+}
+
+test "another Blood than the workspace asks for is only a warning" {
+    let it = bare()
+    it.files = [("/usr/bin/blood", "")]
+    it.programs = [("/usr/bin/blood --version", "blood 0.0.22 (#1)")]
+    let r = provide { Machine.Drawing(it) } { doctor(.Some(.Wasm32), "0.0.23") }
+    assert r.probes[0].state == "warn" && r.blood == "blood 0.0.22 (#1)"
+    let same = provide { Machine.Drawing(it) } { doctor(.Some(.Wasm32), "0.0.22") }
+    assert same.probes[0].ok
+}
+
+test "the JSON has the fields that mx had" {
+    let r = provide { Machine.Drawing(bare()) } { doctor(.Some(.LinuxX64), "") }
+    let json = std.json.encode(r)
+    for f in ["ok", "host_os", "host_arch", "summary_ok", "summary_warn", "probes", "matrix", "name", "category", "path", "version", "detail", "target", "build", "pack", "run", "fix"] { assert json.contains("\"$f\":") }
+    let list = std.json.encode(provide { Machine.Drawing(bare()) } { sdk_list(.Some(.AndroidArm64)) })
+    for f in ["count", "installed", "sdks", "id", "target", "path", "version", "detail", "install_hint"] { assert list.contains("\"$f\":") }
+    assert !list.contains("\"blood\"")
+}

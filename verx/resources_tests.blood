@@ -1,0 +1,233 @@
+namespace verx
+
+// Small files, with no more than their heads.
+
+fn high(n: u64, bytes: u64) -> Vec<u8> { [(if bytes - 1 - i < 8 { n >> (8 * (bytes - 1 - i)) & 255 } else { 0 }).to_u8() for i in 0..bytes] }
+
+fn low(n: u64, bytes: u64) -> Vec<u8> { [(n >> (8 * i) & 255).to_u8() for i in 0..bytes] }
+
+fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { for b in p { out.push(b) } }
+    out
+}
+
+fn png(w: u64, h: u64) -> Vec<u8> { joined([[137, 80, 78, 71, 13, 10, 26, 10], high(13, 4), b"IHDR".to_vec(), high(w, 4), high(h, 4), [8, 6, 0, 0, 0], [0, 0, 0, 0]]) }
+
+fn gif(w: u64, h: u64) -> Vec<u8> { joined([b"GIF89a".to_vec(), low(w, 2), low(h, 2), [0, 0, 0]]) }
+
+fn riff(chunk: [u8], body: Vec<u8>) -> Vec<u8> { joined([b"RIFF".to_vec(), low(body.len() + 12, 4), b"WEBP".to_vec(), chunk.to_vec(), low(body.len(), 4), body.clone()]) }
+
+fn vp8(w: u64, h: u64) -> Vec<u8> { riff(b"VP8 ", joined([[16, 0, 0, 157, 1, 42], low(w, 2), low(h, 2)])) }
+
+fn vp8l(w: u64, h: u64) -> Vec<u8> { riff(b"VP8L", joined([[47], low(w - 1 + (h - 1) * 16384 + 268435456, 4)])) }
+
+fn vp8x(w: u64, h: u64) -> Vec<u8> { riff(b"VP8X", joined([[16, 0, 0, 0], low(w - 1, 3), low(h - 1, 3)])) }
+
+/// With a table before the size, whose mark lies among those of frames, one that has a size of a thumbnail in it, and marks that stand alone.
+fn jpeg(w: u64, h: u64, frame: u8 = 192) -> Vec<u8> {
+    joined([[255, 216, 255, 224, 0, 4, 1, 2, 255, 196, 0, 5, 9, 9, 9, 255, 1, 255, 225, 0, 13, 255, 192, 0, 11, 8, 0, 1, 0, 1, 1, 1, 255, 255, 255], [frame], high(11, 2), [8], high(h, 2), high(w, 2), [1, 1, 17, 0]])
+}
+
+fn told_of(name: str, b: [u8]) -> str { try { let (_, w, h) = look_into(name, name.split(".")[1], b)?; "$w × $h" } catch { f => "${f.text}; ${f.hint}" } }
+
+test "the size of every kind of picture, from its head" {
+    assert told_of("a.png", png(24, 48)) == "24 × 48" && told_of("a.gif", gif(300, 2)) == "300 × 2"
+    assert told_of("a.webp", vp8(1000, 700)) == "1000 × 700" && told_of("a.webp", vp8l(16384, 1)) == "16384 × 1" && told_of("a.webp", vp8x(20000, 257)) == "20000 × 257"
+    // The two highest bits of a side say how it is to be stretched.
+    assert told_of("a.webp", vp8(1000 + 16384, 700 + 32768)) == "1000 × 700"
+    for frame in [192u8, 193, 194, 195, 197, 198, 199, 201, 202, 203, 205, 206, 207] { assert told_of("a.jpeg", jpeg(640, 480, frame)) == "640 × 480" }
+    for table in [196u8, 200, 204, 218, 217] { assert told_of("a.jpg", jpeg(640, 480, table)).contains("cut off or damaged") }
+}
+
+test "a picture that is cut off anywhere in its head, or other bytes, is refused and nothing worse" {
+    let all: Vec<(str, Vec<u8>)> = [("a.png", png(24, 48)), ("a.gif", gif(3, 2)), ("a.webp", vp8(10, 7)), ("a.webp", vp8l(10, 7)), ("a.webp", vp8x(10, 7)), ("a.jpg", jpeg(6, 4))]
+    let dice = std.rand.seeded(20261228)
+    for (name, whole) in all {
+        for n in 0..whole.len() { assert !told_of(name, whole[0..n]).contains(" × ") }
+        for _ in 0..3000 {
+            let other = whole.clone()
+            for _ in 0..1 + dice.below(4) { other[dice.below(other.len())] = dice.below(256).to_u8() }
+            let _ = told_of(name, other[0..dice.below(other.len() + 1)])
+            let _ = size_in(other, .Jpeg)
+        }
+    }
+    for _ in 0..3000 {
+        let noise = [dice.below(256).to_u8() for _ in 0..dice.below(80)]
+        for k in [PictureKind.Png, .Jpeg, .WebP, .Gif] { let _ = size_in(noise, k) }
+        let _ = told_of("a.png", noise)
+        // Only marks, some with a length.
+        let marks = [if dice.below(3) == 0 { dice.below(256).to_u8() } else { 255u8 } for _ in 0..80]
+        let _ = size_in(marks, .Jpeg)
+    }
+}
+
+test "no size, one too large, and a name that says another kind" {
+    assert told_of("a.png", png(0, 5)).contains("no size") && told_of("a.gif", gif(5, 0)).contains("no size") && told_of("a.jpg", jpeg(6, 0)).contains("no size")
+    assert told_of("a.png", png(20000, 1)) == "20000 × 1" && told_of("a.png", png(20001, 1)).contains("20000 pixels at most") && told_of("a.png", png(1, 4294967295)).contains("at most")
+    assert told_of("a.png", jpeg(6, 4)).contains("JPEG") && told_of("a.png", jpeg(6, 4)).contains(".jpg") && told_of("a.dat", gif(6, 4)).contains(".gif")
+    assert told_of("a.jpg", b"<svg/>").contains("is no JPEG") && told_of("a.ttf", b"\0\x01").contains("app.assets")
+}
+
+test "names for the code" {
+    assert constant_of("logo") == "logo" && constant_of("icons/arrow-left") == "icons_arrow_left" && constant_of("2x4 Holz") == "_2x4_holz" && constant_of("Grün") == "gr_n"
+    assert constant_of("-") == "" && constant_of("图") == ""
+    assert scale_of("a/logo@2x") == .Some(("a/logo", 2)) && scale_of("logo@3x") == .Some(("logo", 3)) && scale_of("me@home") == .Some(("me@home", 1)) && scale_of("max") == .Some(("max", 1))
+    assert scale_of("logo@4x") is .None && scale_of("logo@1.5x") is .None
+}
+
+// Whole folders.
+
+const WITH_PICTURES: str = "{ \"schema_version\": 1, \"app\": { \"name\": \"My Demo\", \"id\": \"org.example.demo\", \"resources\": \"art\" }, \"entry\": { \"macos\": \"cmd/macos\" } }"
+
+fn lay_file(path: str, b: Vec<u8>) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/") ?? ()
+    std.sys.Fs.write(path, b) ?? ()
+}
+
+/// An app in a workspace, with these files in its folder of pictures.
+fn drawn_app(files: Vec<(str, Vec<u8>)>, members: str = "\"apps/demo/*\"") -> Project needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/w/apps/demo/art")?
+    put("/w/workspace.blood", "Workspace {\n    // members: [\"no\"]\n    members: [\"core/*\", // \"apps/demo/art\"\n        $members]\n}\n")
+    put("/w/apps/demo/verx.jsonc", WITH_PICTURES)
+    for (path, b) in files { lay_file("/w/apps/demo/art/$path", b.clone()) }
+    Project.open(place("/w/apps/demo"))?
+}
+
+/// What is said against them.
+fn against(files: Vec<(str, Vec<u8>)>) -> str {
+    provide { std.sys.MemFs } {
+        try { let p = drawn_app(files)?; let _ = p.resources(false)?; "" } catch { Failed { text, hint, .. } => "$text; $hint", std.sys.IoError { path, .. } => path }
+    }
+}
+
+fn says_all(said: str, words: Vec<str>) -> bool { words.all({ w => said.contains(w) }) }
+
+const QUIET: Manner = Manner { json: true, colored: false }
+
+test "the package and the list, by name, and the same every time" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let p = drawn_app([("logo@2x.png", png(48, 49)), ("logo.png", png(24, 24)), ("icons/arrow-left@3x.webp", vp8l(30, 60)), ("a$$b.gif", gif(7, 5)), (".DS_Store", b"x".to_vec()), (".git/x", b"x".to_vec()), ("notes.blood", b"x".to_vec())])?
+        let done = p.renew(QUIET, true)?
+        assert done.written == ["/w/apps/demo/art/package.blood", "/w/apps/demo/art/assets.blood"]
+        let names = std.sys.Fs.read_text("/w/apps/demo/art/assets.blood")?
+        assert names == "/// Generated by verx from the pictures in art, see \"app.resources\" in verx.jsonc. Never by hand: verx build writes it anew.\nnamespace my_demo_assets\n\npub const a_b: ui_host.Asset = ui_host.Asset { name: \"a$$$$b.gif\", width: 7.0, height: 5.0 }\npub const icons_arrow_left: ui_host.Asset = ui_host.Asset { name: \"icons/arrow-left.webp\", width: 10.0, height: 20.0 }\npub const logo: ui_host.Asset = ui_host.Asset { name: \"logo.png\", width: 24.0, height: 24.0 }\n"
+        let package = std.sys.Fs.read_text("/w/apps/demo/art/package.blood")?
+        assert package.starts_with(BY_VERX) && says_all(package, ["name: \"my_demo_assets\"", "Dep { name: \"ui_host\" }"]) && !package.contains("apps/demo")
+        let list = std.json.Value.parse(done.list)?
+        assert list.get_view("format") is .Some(_)
+        let sum = std.enc.hex_str(std.crypto.sha256(png(24, 24)))
+        assert done.list.starts_with("{\"format\":1,\"files\":[{\"name\":\"a$$b.gif\",\"kind\":\"image\",\"width\":7,\"height\":5,\"scales\":[{\"scale\":1,\"path\":\"a$$b.gif\",\"size\":13,")
+        assert done.list.contains("{\"name\":\"logo.png\",\"kind\":\"image\",\"width\":24,\"height\":24,\"scales\":[{\"scale\":1,\"path\":\"logo.png\",\"size\":33,\"sha256\":\"$sum\"},{\"scale\":2,\"path\":\"logo@2x.png\",")
+        // Written only if it is different, and then the whole.
+        let again = p.renew(QUIET, true)?
+        assert again.written.is_empty() && again.list == done.list
+        lay_file("/w/apps/demo/art/assets.blood", std.bytes.of_str(names.replace("\n", "\r\n")))
+        assert p.renew(QUIET)?.written.is_empty()
+        lay_file("/w/apps/demo/art/new.png", png(1, 1))
+        assert p.renew(QUIET)?.written == ["/w/apps/demo/art/assets.blood"] && std.sys.Fs.read_text("/w/apps/demo/art/assets.blood")?.contains("pub const new:")
+    }
+}
+
+test "verx check says that the package is old, and writes nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let p = drawn_app([("logo.png", png(24, 24))])?
+        let f = Findings {}
+        f.pictures(p)
+        assert f.count(.Error) == 2 && f.all[0].hint.contains("verx build") && !there("/w/apps/demo/art/assets.blood")
+        let _ = p.renew(QUIET)?
+        let g = Findings {}
+        g.pictures(p)
+        assert g.count(.Error) == 0 && g.all[0].message.contains("1 pictures")
+        lay_file("/w/apps/demo/art/logo.png", png(25, 24))
+        let h = Findings {}
+        h.pictures(p)
+        assert h.count(.Error) == 1 && h.all[0].message.contains("art/assets.blood")
+        lay_file("/w/apps/demo/art/logo.png", b"no".to_vec())
+        let k = Findings {}
+        k.pictures(p)
+        assert k.count(.Error) == 1 && k.all[0].message.contains("art/logo.png")
+    }
+}
+
+test "what cannot be in the folder is named" {
+    assert says_all(against([("a.svg", b"<svg/>".to_vec())]), ["art/a.svg", "SVG", "not taken yet"]) && against([("b/a.PDF", b"%PDF".to_vec())]).contains("art/b/a.PDF")
+    assert says_all(against([("a.txt", b"x".to_vec())]), ["art/a.txt", "app.assets"]) && against([("README", b"x".to_vec())]).contains("app.assets")
+    assert against([("a.png", [])]).contains("art/a.png") && against([("a@4x.png", png(4, 4))]).contains("scale")
+    assert against([("a.PNG", png(4, 4))]).is_empty() && against([]).is_empty()
+}
+
+test "two files with one name, and a name that is no name" {
+    assert says_all(against([("logo.png", png(4, 4)), ("logo.jpg", jpeg(4, 4))]), ["art/logo.png", "art/logo.jpg", "\"logo\""])
+    assert says_all(against([("a-b.png", png(4, 4)), ("a_b.png", png(4, 4))]), ["art/a-b.png", "art/a_b.png"])
+    assert says_all(against([("a/b.png", png(4, 4)), ("a_b@2x.png", png(4, 4))]), ["art/a/b.png", "art/a_b@2x.png"])
+    assert says_all(against([("match.png", png(4, 4))]), ["art/match.png", "word of Blood"]) && against([("ui-host.png", png(4, 4)), ("copy.png", png(4, 4))]).is_empty()
+    assert against([("-.png", png(4, 4))]).contains("no name") && against([("a/@2x.png", png(4, 4))]).contains("no name")
+}
+
+test "the scales of a picture fit each other" {
+    assert against([("a.png", png(5, 5)), ("a@2x.png", png(9, 11)), ("a@3x.png", png(15, 16))]).is_empty()
+    assert says_all(against([("a.png", png(5, 5)), ("a@2x.png", png(12, 10))]), ["art/a@2x.png", "12 × 10", "10 × 10"])
+    assert says_all(against([("a@2x.png", png(9, 10))]), ["art/a@2x.png", "divided by 2"]) && against([("a@3x.png", png(9, 10))]).contains("divided by 3")
+    assert against([("a@2x.png", png(10, 10)), ("a@3x.png", png(16, 14))]).is_empty()
+    assert says_all(against([("a.png", png(5, 5)), ("a@2x.gif", gif(10, 10))]), ["art/a.png is a PNG", "art/a@2x.gif a GIF", "one kind"])
+}
+
+fn not_renewed(p: Project) -> str needs { std.sys.Fs, std.sys.Stdio } { try { let _ = p.renew(QUIET)?; "" } catch { f => "${f.text}; ${f.hint}" } }
+
+test "the folder has to be there, its own, and a member of the workspace" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let p = drawn_app([], "\"apps/demo\"")?
+        assert says_all(not_renewed(p), ["no member", "\"apps/demo/art\"", "my_demo_assets"])
+        let q = drawn_app([])?
+        put("/w/apps/demo/art/package.blood", "Package {}")
+        assert says_all(not_renewed(q), ["art/package.blood", "verx did not write it"]) && std.sys.Fs.read_text("/w/apps/demo/art/package.blood")? == "Package {}"
+        q.config.app.resources = .Some("none")
+        assert not_renewed(q).contains("no such folder")
+        q.config.app.resources = .None
+        assert not_renewed(q).is_empty() && q.resources(true)? is .None
+    }
+    assert covers(["apps/*"], "apps/a") && !covers(["apps/*"], "apps/a/b") && covers(["apps/**"], "apps/a/b") && covers(["**"], "a/b") && !covers(["*"], "a/b") && covers(["a/b/"], "a/b") && !covers(["a/*/c"], "a/b/c")
+    assert !covers(["apps/*"], "apps/.a") && !covers(["app"], "apps") && !covers(["apps/*"], "appsa")
+}
+
+test "the pictures and their list are in the app, and nothing of Blood is" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let p = drawn_app([("logo@2x.png", png(48, 48)), ("icons/a.webp", vp8(8, 8))])?
+        let _ = p.renew(QUIET)?
+        let tree = files_of(p, .None)?
+        assert [i.path.clone() for i in tree.items()] == ["assets/icons/a.webp", "assets/logo@2x.png", "assets/assets.json"]
+        let list = match tree.find("assets/assets.json") { .Some(i) => match i.source { .Bytes { data } => std.bytes.to_str(data) ?? "", _ => "" }, .None => "" }
+        assert list == p.renew(QUIET, true)?.list && says_all(list, ["\"name\":\"logo.png\"", "\"path\":\"logo@2x.png\""])
+        p.config.entry.server = .Some("cmd/server")
+        assert files_of(p.clone().as_server()?, .None)?.is_empty()
+    }
+}
+
+layer Rightless: bundles.Disk {
+    fn link(_to: str, path: str) fails { std.sys.IoError } { fail std.sys.IoError { path: path.clone(), kind: .Denied } }
+    fn allow(_file: std.os.Fd, _mode: u32) {}
+}
+
+test "the pictures alone, into a folder that is new, empty or was made so before" {
+    provide { std.sys.Host, Rightless } {
+        let top = "${std.sys.Fs.resolve("tmp")?}/verx-assets"
+        if there(top) { std.sys.Fs.remove_tree(top)? }
+        std.sys.Fs.make_dir_all("$top/app")?
+        std.sys.Fs.write("$top/workspace.blood", std.bytes.of_str("Workspace { members: [\"app/art\"] }"))?
+        std.sys.Fs.write("$top/app/verx.jsonc", std.bytes.of_str(WITH_PICTURES))?
+        lay_file("$top/app/art/icons/a.png", png(8, 8))
+        let p = Project.open(place("$top/app"))?
+        p.write_pictures("$top/out/deep/it")?
+        assert std.sys.Fs.read("$top/out/deep/it/icons/a.png")? == png(8, 8)
+        assert std.sys.Fs.read_text("$top/out/deep/it/assets.json")? == p.renew(QUIET, true)?.list
+        // What is gone from the app goes there too.
+        std.sys.Fs.rename("$top/app/art/icons/a.png", "$top/app/art/b.png")?
+        p.write_pictures("$top/out/deep/it")?
+        assert !there("$top/out/deep/it/icons") && there("$top/out/deep/it/b.png")
+        // Somebody's own.
+        let said = try { p.write_pictures("$top/app")?; "" } catch { f => f.text }
+        assert said.contains("verx did not make it") && there("$top/app/art/b.png")
+        std.sys.Fs.remove_tree(top)?
+    }
+}

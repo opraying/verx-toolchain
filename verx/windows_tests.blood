@@ -1,0 +1,105 @@
+namespace verx
+
+/// Nothing here has rights or links.
+layer PlainDisk: bundles.Disk {
+    fn link(_to: str, path: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, path) }
+    fn allow(_file: std.os.Fd, _mode: u32) fails { std.sys.IoError } {}
+}
+
+/// A program for Windows with one section, which asks for one library.
+fn tiny_exe(machine: u32, library: str) -> Vec<u8> {
+    let b: Vec<u8> = [0u8 for _ in 0..0x400]
+    b[0] = 'M'
+    b[1] = 'Z'
+    for (at, n) in [(60u64, 0x80u32), (0x80, 0x4550), (0x84, 0x10000 + machine), (0x94, 0x2200F0), (0x98, 0x20B), (0xA8, 0x1000), (0xB8, 0x1000), (0xBC, 0x200), (0xD0, 0x2000), (0xD4, 0x200), (0xDC, 3), (0x104, 16), (0x110, 0x1100), (0x114, 40)] { b.put_u32_le(at, n) }
+    for (at, n) in [(8u64, 0x200u32), (12, 0x1000), (16, 0x200), (20, 0x200), (36, 0x60000020)] { b.put_u32_le(0x188 + at, n) }
+    b.put_u32_le(0x30C, 0x1180)
+    for i in 0..library.len() { b[0x380 + i] = library.byte(i) }
+    b
+}
+
+fn windows_config(more: str, app: str = "") -> verx_config.Config fails { verx_config.Wrong } {
+    verx_config.read("{ \"schema_version\": 1, \"app\": { $app \"name\": \"Demo App\", \"slug\": \"demo\", \"id\": \"org.example.demo\", \"version\": \"1.2.0\", \"assets\": [\"notes.txt\"] }, \"entry\": { \"default\": \"cmd/any\" }, \"windows\": { $more } }")?
+}
+
+const PACKAGE_SAYS: str = "<Package><Extensions><Extension><InProcessServer><Path>Microsoft.UI.Xaml.dll</Path><ActivatableClass ActivatableClassId=\"Microsoft.UI.Xaml.Application\" ThreadingModel=\"both\"/></InProcessServer></Extension></Extensions></Package>"
+
+/// Packs a program that is made up, with the runtime in `/rt` if `runtime`, and answers what went wrong.
+fn packed_windows(more: str, program: Vec<u8>, runtime: bool, formats: Vec<str>, app: str = "") -> str needs { std.sys.Fs, std.sys.Stdio } fails { verx_config.Wrong, std.sys.IoError } {
+    for d in ["/app/work", "/out", "/rt"] { std.sys.Fs.make_dir_all(d)? }
+    std.sys.Fs.write("/app/work/demo.exe", program)?
+    put("/app/notes.txt", "n")
+    for name in ["Microsoft.UI.Xaml.dll", "Microsoft.WindowsAppRuntime.dll", "resources.pri", bundles.BOOTSTRAP, WEB_PAGES] { put("/rt/$name", name) }
+    put("/rt/AppxManifest.xml", PACKAGE_SAYS)
+    let p = Project { folder: "/app", config: windows_config(more, app)? }
+    let it = verx_toolchain.Drawn { host: verx_toolchain.Host { system: .Linux, arch: .X64 }, variables: [("VERX_SDK_DIR", "/kept")] }
+    if runtime {
+        it.variables.push(("WINAPPSDK_DIR", "/rt"))
+        it.files.push(("/rt/AppxManifest.xml", PACKAGE_SAYS))
+    }
+    provide { verx_toolchain.Machine.Drawing(it), PlainDisk } {
+        try { let _ = pack_windows(Manner { json: true, colored: false }, p, Built { target: .WindowsX64, program: "/app/work/demo.exe", work: "/app/work" }, .None, formats, "/out")?; "" } catch { f => "${f.text}; ${f.hint}" }
+    }
+}
+
+fn in_zip() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, bundles.Wrong } {
+    let out: Vec<str> = [f.path.clone() for f in bundles.read_zip(std.sys.Fs.read("/out/demo-1.2.0-windows-x64.zip")?)?]
+    out.sort()
+    out
+}
+
+test "a plain app for Windows, as a folder and as a zip, says what it is" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert packed_windows("\"formats\": [\"exe\", \"zip\"]", tiny_exe(0x8664, "KERNEL32.dll"), false, ["exe", "zip"])? == ""
+        let top = "demo-1.2.0-windows-x64"
+        assert in_zip()? == ["$top/demo.exe", "$top/notes.txt"]
+        assert std.sys.Fs.read_text("/out/$top/notes.txt")? == "n" && !there("/app/work/stage")
+        let s = see("/out/$top.zip", NOW)?
+        for f in [("name", "Demo App"), ("version", "1.2.0.0"), ("architectures", "x64"), ("subsystem", "windows"), ("libraries", "KERNEL32.dll"), ("manifest", "present"), ("signed", "false"), ("executable", "$top/demo.exe"), ("runtime_classes", "")] { assert s.field(f.0) == f.1 }
+        assert see("/out/$top/demo.exe", NOW)?.field("name") == "Demo App"
+        put("/other.txt", "x")
+        let t = bundles.Tree.new()
+        t.file("a.txt", "/other.txt")?
+        t.write_zip("/other.zip")?
+        assert not_seen("/other.zip").contains("no program for Windows")
+    }
+}
+
+test "the runtime goes along as the file says" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let top = "demo-1.2.0-windows-x64"
+        let exe = tiny_exe(0x8664, "KERNEL32.dll")
+        assert packed_windows("\"ui_backend\": \"winui3\"", exe, true, ["zip"])? == ""
+        assert in_zip()? == ["$top/Microsoft.UI.Xaml.dll", "$top/$WEB_PAGES", "$top/Microsoft.WindowsAppRuntime.dll", "$top/demo.exe", "$top/notes.txt", "$top/resources.pri"]
+        let s = see("/out/$top.zip", NOW)?
+        assert s.field("runtime_classes") == "1" && s.field("winappsdk") == "beside the program"
+        assert packed_windows("\"ui_backend\": \"winui3\", \"winappsdk_mode\": \"framework-bootstrap\"", exe, true, ["zip"])? == ""
+        assert in_zip()? == ["$top/${bundles.BOOTSTRAP}", "$top/demo.exe", "$top/notes.txt"] && see("/out/$top.zip", NOW)?.field("runtime_classes").is_empty()
+        assert packed_windows("\"ui_backend\": \"winui3\", \"winappsdk_mode\": \"framework-unpackaged\"", exe, false, ["zip"])? == ""
+        assert in_zip()? == ["$top/demo.exe", "$top/notes.txt"]
+        assert packed_windows("\"ui_backend\": \"winui3\"", exe, false, ["zip"])?.contains("verx sdk install winappsdk --arch x64")
+        assert packed_windows("\"ui_backend\": \"winui3\", \"winappsdk_mode\": \"framework\"", exe, true, ["zip"])?.contains(".msix")
+    }
+}
+
+test "what would not start on a clean Windows is not packed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert packed_windows("", tiny_exe(0x8664, "VCRUNTIME140.dll"), false, ["zip"])?.contains("needs VCRUNTIME140.dll")
+        assert packed_windows("", tiny_exe(0xAA64, "KERNEL32.dll"), false, ["zip"])?.contains("is for arm64")
+        let c = windows_config("")?
+        assert (try { let _ = formats_of(c, .WindowsX64, .Some("msix"))?; "" } catch { f => f.text.clone() }).contains(".msix")
+        assert formats_of(c, .WindowsArm64, .None)? == ["exe", "zip"]
+    }
+}
+
+test "an app with updates has a label beside its program, and one from the store has none" {
+    let with = "\"build_number\": 7, \"updates\": { \"key\": \"k\", \"url\": \"https://a.b/demo.release\" },"
+    for (more, store) in [("", false), ("\"channel\": \"store\",", true)] {
+        provide { std.sys.MemFs, std.sys.Stdio.Null } {
+            assert packed_windows("\"min_os\": \"10.0.22000\"", tiny_exe(0x8664, "KERNEL32.dll"), false, ["exe"], "$with $more")? == ""
+            let path = "/out/demo-1.2.0-windows-x64/${updates.LABEL}"
+            assert there(path) != store
+            if !store { assert updates.Label.of(std.sys.Fs.read_text(path)?) == .Some(updates.Label { id: "org.example.demo", version: "1.2.0", number: 7, platform: "windows-x64", oldest: "10.0.22000", program: "demo.exe", key: "k", url: "https://a.b/demo.release" }) }
+        }
+    }
+}

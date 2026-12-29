@@ -1,0 +1,318 @@
+/// Makes the guests of an app, and lets them out only if all of them are well.
+namespace verx_guest
+
+/// What is needed on this machine. `wasm_ld`: that of LLVM 23 or newer, on Linux 20. `clang`: 19 or newer; a Mac needs none, for Blood finds one itself.
+pub struct Tools { pub blood: str, pub wasm_ld: str, pub clang: Option<str> = .None }
+
+pub struct Plan {
+    pub guest: verx_config.Guest
+    /// The name of files.
+    pub name: str
+    /// The workspace of Blood that the packages are in.
+    pub workspace: str
+    /// Where everything goes: the guests to `files/`, `NAME.ops` beside it, the rest to `work/`.
+    pub out: str
+    /// The folder of the app: `guest.releases` is seen from there.
+    pub app: str
+    /// The package that answers for the app, if there is no `guest.check`; and a folder that is a member of the workspace, where the program is written then.
+    pub host: str = ""
+    pub check_folder: str = ""
+    /// The program that checks the guests is built quickly: while one works on them.
+    pub quick: bool = false
+    /// More files like those in `guest.releases`.
+    pub shipped: Vec<str> = []
+}
+
+pub struct Module {
+    pub file: str
+    pub package: str
+    pub path: str
+    pub size: u64
+    pub needs: Vec<crossing.Op>
+    /// What it can do without.
+    pub may: Vec<crossing.Op>
+    /// How many operations its services have.
+    pub all: u64
+    pub shares: Vec<(str, u64)>
+    /// The build with all names, to read where a guest ended.
+    pub symbols: str
+    pub native: Vec<str>
+}
+
+pub struct Made {
+    pub modules: Vec<Module>
+    pub files: str
+    /// The file that says what this version has: keep it with what is given out.
+    pub ops: str
+    pub has: Vec<crossing.Op>
+    pub notes: Vec<str>
+}
+
+/// The guest before it is known what it asks for.
+struct Built { file: str, package: str, whole: Vec<u8>, parts: Parts, packed: Packed }
+
+pub fn make(plan: Plan, tools: Tools) -> Made needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Troubles } {
+    let (work, files) = ("${plan.out}/work", "${plan.out}/files")
+    // Before the work begins.
+    let before = releases(plan)?
+    let roots = [m.package.clone() for m in plan.guest.modules]
+    if plan.guest.check is .None { roots.push(plan.host.clone()) }
+    let known = Known.load(plan.workspace, tools.blood, roots) catch { t => fail Troubles { all: [t] } }
+    // Nothing of an earlier time stays: neither a guest that is wrong now nor one that the app no longer has.
+    emptied(files)?
+    folder("$work/new")?
+    let table = table_in(plan, tools, work)?
+
+    let wrong: Vec<Trouble> = []
+    let built: Vec<Built> = []
+    for m in plan.guest.modules {
+        try { built.push(build(plan, tools, known, m, work, table)?) } catch { Troubles { all } => { for t in all { wrong.push(in_file(m.file, t)) } } }
+    }
+    if !wrong.is_empty() { fail Troubles { all: wrong } }
+
+    let check = checker(plan, known)?
+    let program = "$work/check${if std.os.windows() { ".exe" } else { "" }}"
+    let words: Vec<str> = ["build", check.clone(), "-o", program.clone()]
+    if plan.quick { words.push("--dev") }
+    blood(plan, tools, words, [])?
+    let fresh = ["$work/new/${b.file}" for b in built]
+    let seen = look(check, program, fresh)?
+    let asks: Vec<Asked> = []
+    for i in 0..built.len() {
+        let b = built[i]
+        let a = asked(b.whole.view_of(), b.parts, seen.guests[i].needs.view_of())
+        for t in judge(known, b.file, b.package, a, seen.guests[i], seen.has.view_of(), forgotten(b.whole.view_of(), b.parts, sources_of(known, b.package).view_of(), seen.guests[i].needs.view_of(), seen.has.view_of()), before, plan.guest.needs, check) { wrong.push(t.clone()) }
+        asks.push(a)
+    }
+    // Whatever the guests need: the app says that it has it, also in NAME.ops, to guests that come later.
+    let all = unanswered(seen, check)
+    for t in wrong { all.push(t.clone()) }
+    if !all.is_empty() { fail Troubles { all } }
+
+    // Now the files as they are shipped, and once more what the app makes of them.
+    for i in 0..built.len() { put(fresh[i], with_needs(built[i].packed.bytes.view_of(), asks[i].needs.view_of(), asks[i].may.view_of()))? }
+    let again = look(check, program, fresh)?
+    for i in 0..built.len() {
+        let g = again.guests[i]
+        if !g.wrong.is_empty() || !same(g.needs.view_of(), asks[i].needs.view_of()) || !same(g.may.view_of(), asks[i].may.view_of()) {
+            fail one("${built[i].file} is not read as it was written: ${std.text.join(g.wrong, ", ")}", "This is a mistake of verx or of guest_host, not of the app")
+        }
+    }
+    folder(files)?
+    let out = Made { modules: [], files: files.clone(), ops: "${plan.out}/${plan.name}.ops", has: [o.clone() for o in seen.has], notes: [] }
+    for i in 0..built.len() {
+        let b = built[i]
+        let path = "$files/${b.file}"
+        std.sys.Fs.rename(fresh[i], path) catch { e => fail disk(path, e) }
+        let there = std.sys.Fs.stat(path) catch { e => fail disk(path, e) }
+        for n in b.packed.notes { out.notes.push("${b.file}: $n") }
+        let may = asks[i].may
+        let missing = lacks(may.view_of(), seen.has.view_of())
+        if !missing.is_empty() { out.notes.push("${b.file} does without ${std.text.join(missing, ", ")} in this app") }
+        for r in before { let gone = lacks(may.view_of(), r.has.view_of()); if !gone.is_empty() { out.notes.push("${b.file} does without ${std.text.join(gone, ", ")} in the app of ${r.path}") } }
+        out.modules.push(Module { file: b.file.clone(), package: b.package.clone(), path, size: there.len, needs: asks[i].needs.clone(), may: may.clone(), all: seen.guests[i].needs.len(),
+            shares: shares(b.parts, known.inside(b.package).view_of()), symbols: "$work/${b.package}.symbols.wasm", native: b.packed.native.clone() })
+    }
+    put(out.ops, std.bytes.of_str(write_ops(seen.has.view_of())))?
+    out
+}
+
+/// What one version of the app had.
+pub struct Release { pub path: str, pub has: Vec<crossing.Op> }
+
+/// All there is to say against a guest that was compiled. `forgot`: see `forgotten`. `allowed`: `guest.needs` of the app. `check`: the program that says what the app has.
+pub fn judge(k: Known, file: str, package: str, a: Asked, g: Guest, has: [crossing.Op], forgot: Vec<str>, before: Vec<Release>, allowed: Vec<str>, check: str) -> Vec<Trouble> {
+    let out: Vec<Trouble> = []
+    for n in a.both {
+        if allowed.contains(n) { continue }
+        let i = last_dot(n) ?? continue
+        let places = k.places(package, n)
+        let at = if places.is_empty() { " somewhere in its code" } else { std.text.join(["\n    $p" for p in places], "") }
+        out.push(trouble("$file asks whether there is $n, and uses it without asking too, so no app that lacks it could open this guest.",
+            "Use ${n[0..i]}.Try.${n[i + 1..n.len()]} everywhere, or put $n under \"guest.needs\" in verx.jsonc if the guest cannot do without it. Used without asking:$at"))
+    }
+    for w in g.wrong { out.push(trouble("$file: our interpreter cannot run it: $w", if w.contains("no function") { "A guest exports guest_needs and guest_call: see guest_side" } else { "" })) }
+    for n in lacks(a.needs.view_of(), has) { out.push(trouble("$file needs $n, which the app does not have", "Name it in what $check gives to guest_check, and answer it")) }
+    if g.wrong.is_empty() { for n in forgot { out.push(trouble("$file asks for $n, but its guest_needs does not say so", "Name the ops() of that service in guest_needs of $package")) } }
+    for r in before { for n in lacks(a.needs.view_of(), r.has.view_of()) { out.push(trouble("$file cannot go to the app of ${r.path}: that has no $n", "Ask with Try or Has, so that the guest can do without it there")) } }
+    out
+}
+
+fn unanswered(seen: Seen, check: str) -> Vec<Trouble> {
+    [trouble("the app says that it has $n, and does not answer it", "Hand it to ${service_of(n)}.reply where $check answers, or leave it out of what that says it has") for n in seen.silent]
+}
+
+fn same(a: [crossing.Op], b: [crossing.Op]) -> bool {
+    if a.len() != b.len() { return false }
+    for o in a { if !is_in(o.id, b) { return false } }
+    true
+}
+fn in_file(file: str, t: Trouble) -> Trouble { trouble("$file: ${t.what}", t.fix) }
+fn sources_of(k: Known, package: str) -> Vec<Source> { match k.find(package) { .Some(p) => p.sources.clone(), .None => [] } }
+
+/// The one guest of an app that runs, after a change of its code: only compiled, for the app says by itself what it lacks. `.None` if it was never made in full, or if Blood refuses it: then `make` says all
+/// there is to say. What is given out always comes from `make`.
+pub fn remake(plan: Plan, tools: Tools) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Troubles } {
+    if plan.guest.modules.len() != 1 || std.os.windows() { return .None }
+    let (m, work) = (plan.guest.modules[0].clone(), "${plan.out}/work")
+    let linker = "$work/${m.package}/linker.sh"
+    if !(std.sys.Fs.exists(linker) ?? false) { return .None }
+    let symbols = "$work/${m.package}.symbols.wasm"
+    let _ = try std.sys.Fs.remove(symbols)
+    if !is_well(compiled(plan, tools, m.package, symbols, [("BLOOD_WASM_LD", linker)])?) { return .None }
+    let whole = std.sys.Fs.read(symbols) catch { e => fail disk(symbols, e) }
+    let parts = Parts.read(whole.view_of()) catch { _ => return .None }
+    let table = Natives.read(std.sys.Fs.read_text("$work/$TABLE") catch { _ => return .None }) catch { _ => return .None }
+    let packed = pack(whole.view_of(), parts, table) catch { _ => return .None }
+    let path = "$work/new/${m.file}"
+    folder("$work/new")?
+    put(path, packed.bytes.clone())?
+    .Some(path)
+}
+
+fn compiled(plan: Plan, tools: Tools, package: str, to: str, linker: Vec<(str, str)>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { Troubles } {
+    // Never `--dev`: that leaves in what nobody calls, and the guest would ask for operations that it does not need.
+    run(plan, tools, ["build", package.clone(), "--cdylib", "--target", "wasm32-unknown-unknown", "--symbols", "-o", to.clone()], linker)?
+}
+
+/// Which functions the interpreter does itself. The table is kept beside the work: `remake` has no time to ask Blood where the interpreter lies.
+fn table_in(plan: Plan, tools: Tools, work: str) -> Natives needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Troubles } {
+    let text = table_of(plan.workspace, tools.blood) catch { t => fail Troubles { all: [t] } }
+    let table = Natives.read(text) catch { t => fail Troubles { all: [t] } }
+    put("$work/$TABLE", std.bytes.of_str(text))?
+    table
+}
+
+fn build(plan: Plan, tools: Tools, known: Known, m: verx_config.Module, work: str, table: Natives) -> Built needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Troubles } {
+    for (name, said) in known.strange { if name == m.package { fail one("Blood knows no package $name", said) } }
+    let hosts = line_to_host(known, m.package) catch { t => fail Troubles { all: [t] } }
+    let symbols = "$work/${m.package}.symbols.wasm"
+    let _ = try std.sys.Fs.remove(symbols)
+    let done = compiled(plan, tools, m.package, symbols, linker_for(tools, hosts, "$work/${m.package}")?)?
+    if !is_well(done) { fail refused(known, m.package, done.stdout) }
+    let whole = std.sys.Fs.read(symbols) catch { e => fail disk(symbols, e) }
+    try {
+        let parts = Parts.read(whole.view_of())?
+        let packed = pack(whole.view_of(), parts, table)?
+        put("$work/new/${m.file}", packed.bytes.clone())?
+        Built { file: m.file.clone(), package: m.package.clone(), whole, parts, packed }
+    } catch {
+        Damaged {} => fail one("what Blood made of ${m.package} is no Wasm that is understood here", "Is ${tools.wasm_ld} the linker that this Blood wants?")
+        Trouble { what, fix } => fail one(what, fix)
+        Troubles { all } => fail Troubles { all: all.clone() }
+    }
+}
+
+/// The linker lets these functions be missing, which the host has. Any other one is an error. Blood takes the path of a linker and no words for it, so there is a small one before it.
+fn linker_for(tools: Tools, hosts: Vec<str>, folder_: str) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process } fails { Troubles } {
+    folder(folder_)?
+    let names = "$folder_/host.names"
+    put(names, std.bytes.of_str("${std.text.join(hosts, "\n")}\n"))?
+    if std.os.windows() {
+        // Blood starts programs there, no scripts: this program is the linker too, see `stand_in`.
+        let me = std.sys.Process.self_path() catch { e => fail disk("this program", e) }
+        return [("BLOOD_WASM_LD", me), (LINKER, tools.wasm_ld.clone()), (NAMES, names)]
+    }
+    let path = "$folder_/linker.sh"
+    let _ = try std.sys.Fs.remove(path)
+    let text = "#!/bin/sh\nexec ${quoted(tools.wasm_ld)} --error-limit=0 ${quoted("--allow-undefined-file=$names")} \"$$@\"\n"
+    try {
+        let f = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+        let wrote = try std.sys.Fs.write_all(f, std.bytes.of_str(text).view_of())
+        std.sys.Fs.close(move f)?
+        if wrote is .Err(e) { fail e }
+    } catch { e => fail disk(path, e) }
+    [("BLOOD_WASM_LD", path)]
+}
+const LINKER: str = "VERX_WASM_LD"
+const NAMES: str = "VERX_HOST_NAMES"
+fn quoted(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// The first thing in `main` of a program that makes guests on Windows: there Blood starts it once more as the linker. If this answers something, end with that.
+pub fn stand_in() -> Option<u8> needs { std.sys.Env, std.sys.Process } {
+    let linker = std.sys.Env.var(LINKER) ?? return .None
+    let c = std.sys.command(linker)
+    c.args = ["--error-limit=0", "--allow-undefined-file=${std.sys.Env.var(NAMES) ?? ""}"]
+    for a in std.os.args() { c.args.push(a.clone()) }
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    let done = std.sys.Process.run_status(c) catch { _ => return .Some(127) }
+    match done.status { .Code { code } => .Some(code), _ => .Some(125) }
+}
+
+/// The name of the program that says what the app has; it is written first if the app has none.
+fn checker(plan: Plan, known: Known) -> str needs { std.sys.Fs } fails { Troubles } {
+    if plan.guest.check is .Some(own) { return own.clone() }
+    let c = check_program(known, plan.host) catch { t => fail Troubles { all: [t] } }
+    folder(plan.check_folder)?
+    keep("${plan.check_folder}/package.blood", c.manifest)?
+    keep("${plan.check_folder}/main.blood", c.source)?
+    "${c.package}.main"
+}
+
+/// What the app says of the guests, by that program.
+fn look(check: str, program: str, files: Vec<str>) -> Seen needs { std.sys.Process } fails { Troubles } {
+    let c = std.sys.command(program)
+    c.args = files.clone()
+    c.stderr = .MergeStdout
+    let done = std.sys.Process.run_status(c) catch { e => fail disk(program, e) }
+    read_check(check, done.stdout, is_well(done), files.len()) catch { t => fail Troubles { all: [t] } }
+}
+
+/// Every `.ops` in the folder that the app keeps them in, however deep, and those that were named.
+fn releases(plan: Plan) -> Vec<Release> needs { std.sys.Fs } fails { Troubles } {
+    let paths = plan.shipped.clone()
+    if plan.guest.releases is .Some(at) {
+        let whole = std.path.join(plan.app, at)
+        if !(std.sys.Fs.exists(whole) ?? false) { fail one("there is no folder $whole", "\"guest.releases\" names it; make it, or leave that out until a version is given out") }
+        find_ops(whole, mut paths)
+    }
+    let out: Vec<Release> = []
+    for path in paths {
+        let text = std.sys.Fs.read_text(path) catch { _ => fail Troubles { all: [no_ops(path)] } }
+        out.push(Release { path: path.clone(), has: read_ops(path, text) catch { t => fail Troubles { all: [t] } } })
+    }
+    out
+}
+fn find_ops(at: str, mut into: Vec<str>) needs { std.sys.Fs } {
+    let there = [(e.name.clone(), e.kind is .Dir) for e in std.sys.Fs.list(at) catch { _ => return }]
+    there.sort()
+    for (name, is_folder) in there { if is_folder { find_ops("$at/$name", mut into) } else if name.ends_with(".ops") { into.push("$at/$name") } }
+}
+
+fn blood(plan: Plan, tools: Tools, words: Vec<str>, more: Vec<(str, str)>) needs { std.sys.Env, std.sys.Process } fails { Troubles } {
+    let done = run(plan, tools, words, more)?
+    if !is_well(done) { fail one(done.stdout.trim(), "") }
+}
+fn is_well(o: std.sys.Output) -> bool { o.status is .Code { code } && code == 0 }
+
+/// `blood run verx.main` says this to all below it. Another `blood` would take it for itself then, whatever the workspace asks for.
+const ACTIVE: str = "BLOOD_TOOLCHAIN_ACTIVE"
+
+/// Blood in the workspace, with what this machine has to build C.
+fn run(plan: Plan, tools: Tools, words: Vec<str>, more: Vec<(str, str)>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { Troubles } {
+    let c = std.sys.command(tools.blood)
+    c.args = ["--no-color"]
+    for w in words { c.args.push(w.clone()) }
+    c.cwd = plan.workspace.clone()
+    c.stderr = .MergeStdout
+    let extra = more.clone()
+    if tools.clang is .Some(path) { extra.push(("BLOOD_CC", path.clone())) }
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() { if key != ACTIVE && !names(extra).contains(key) { env.push("$key=$value") } }
+    for (key, value) in extra { env.push("$key=$value") }
+    c.env = .Some(env)
+    std.sys.Process.run_status(c) catch { e => fail disk(tools.blood, e) }
+}
+
+fn names(pairs: Vec<(str, str)>) -> Vec<str> { [p.0.clone() for p in pairs] }
+fn disk(path: str, e: std.sys.IoError) -> Troubles { one("$path: $e", "") }
+fn folder(path: str) needs { std.sys.Fs } fails { Troubles } { std.sys.Fs.make_dir_all(path) catch { e => fail disk(path, e) } }
+fn emptied(path: str) needs { std.sys.Fs } fails { Troubles } { if std.sys.Fs.exists(path) ?? false { std.sys.Fs.remove_tree(path) catch { e => fail disk(path, e) } } }
+fn put(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Troubles } { std.sys.Fs.write(path, bytes) catch { e => fail disk(path, e) } }
+/// Only if it is another text: Blood compiles what is newer.
+fn keep(path: str, text: str) needs { std.sys.Fs } fails { Troubles } {
+    let there: Option<str> = try std.sys.Fs.read_text(path)
+    if there is .Some(was) && was == text { return }
+    put(path, std.bytes.of_str(text))?
+}

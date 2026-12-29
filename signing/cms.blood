@@ -1,0 +1,56 @@
+/// The signature with a certificate: a CMS message about the code directory, with two attributes of Apple's that
+/// name its hash once more. With a time stamp if `Stamps` gives one.
+namespace signing
+
+const SIGNED_DATA: str = "1.2.840.113549.1.7.2"
+const PLAIN_DATA: str = "1.2.840.113549.1.7.1"
+const CONTENT_TYPE: str = "1.2.840.113549.1.9.3"
+const MESSAGE_HASH: str = "1.2.840.113549.1.9.4"
+const SIGNING_TIME: str = "1.2.840.113549.1.9.5"
+const RSA_WITH_SHA256: str = "1.2.840.113549.1.1.11"
+/// Apple's: the cdhash in a property list, and the whole hash with its kind.
+const APPLE_HASHES: str = "1.2.840.113635.100.9.1"
+const APPLE_HASHES_2: str = "1.2.840.113635.100.9.2"
+
+fn attribute(id: str, move value: Vec<u8>) -> Vec<u8> { der(DER_SEQUENCE, [oid(id), der(DER_SET, [value])]) }
+
+/// Signs a code directory.
+fn cms_of(who: Identity, directory: [u8]) -> Vec<u8> needs { Stamps } fails { SignError } {
+    let hash = std.crypto.sha256(directory).to_vec()
+    let list = plist.dict([("cdhashes", .List([.Data(hash.view_of()[0..20].to_vec())]))])
+    let text = try { plist.write_xml(list)? } catch { plist.BadPlist { why } => fail bad(why) }
+    let about: Vec<Vec<u8>> = [
+        attribute(CONTENT_TYPE, oid(PLAIN_DATA))
+        attribute(SIGNING_TIME, der_time(who.signed_at))
+        attribute(MESSAGE_HASH, der(DER_OCTETS, [hash.clone()]))
+        attribute(APPLE_HASHES_2, der(DER_SEQUENCE, [oid(SHA256), der(DER_OCTETS, [hash.clone()])]))
+        attribute(APPLE_HASHES, der(DER_OCTETS, [std.bytes.of_str(text)]))
+    ]
+    // A set in DER is sorted by its bytes.
+    about.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => std.bytes.cmp(a, b) }
+    // What is signed is the set as such; in the message it has another tag.
+    let signature = who.key.sign(std.crypto.sha256(der(DER_SET, about)))?
+    let one = der(DER_INTEGER, [b"\x01"])
+    let stamp = stamp_for(signature)?
+    let said: Vec<Vec<u8>> = [
+        one.clone(), der(DER_SEQUENCE, [who.chain[0].issuer.clone(), who.chain[0].serial.clone()]), algorithm(SHA256)
+        der(DER_FIRST, about), algorithm(RSA_WITH_SHA256), der(DER_OCTETS, [signature])
+    ]
+    // Beside what is signed: it is about the signature.
+    if stamp is .Some(token) { said.push(der(DER_SECOND, [attribute(STAMP, token.clone())])) }
+    let signer = der(DER_SEQUENCE, said)
+    let certificates: Vec<Vec<u8>> = [c.der.clone() for c in who.chain]
+    let message = der(DER_SEQUENCE, [
+        one, der(DER_SET, [algorithm(SHA256)]), der(DER_SEQUENCE, [oid(PLAIN_DATA)])
+        der(DER_FIRST, certificates), der(DER_SET, [signer])
+    ])
+    der(DER_SEQUENCE, [oid(SIGNED_DATA), der(DER_FIRST, [message])])
+}
+
+/// How much room is left for the message, whose size counts in the directory it is about. codesign leaves as much.
+fn cms_room(who: Identity) -> u64 {
+    // A time stamp is about 4300.
+    let size: u64 = 10_000 + who.key.size()
+    for c in who.chain { size += c.der.len() }
+    std.num.max(size, 18_000)
+}

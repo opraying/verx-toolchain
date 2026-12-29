@@ -1,0 +1,48 @@
+namespace crossing.keeps_tests
+
+/// The same app at three times. The types of a field are named alike in all of them, as they are when code is changed.
+@derive(bind.Pack, Eq)
+enum Size { Small, Large(u64) }
+@derive(bind.Pack, Eq)
+enum Size2 { Large(u64), Small }
+@derive(bind.Pack, Eq)
+struct Row { priv id: u64, name: str }
+
+@derive(crossing.Keeps)
+struct Form { name: str = "", age: u64 = 0, tags: Vec<str> = [], size: Size = .Small }
+@derive(crossing.Keeps)
+struct Before { form: Form = Form {}, rows: Vec<Row> = [], at: Option<(i64, bool)> = .None, @crossing.Keeps(anew: true) busy: bool = false, old: str = "" }
+
+@derive(crossing.Keeps)
+struct Form2 { nick: str = "none", name: str = "", age: str = "?", tags: Vec<str> = [], size: Size2 = .Small }
+@derive(crossing.Keeps)
+struct After { count: u64 = 7, at: Option<(i64, bool)> = .None, rows: Vec<Row> = [], form: Form2 = Form2 {}, @crossing.Keeps(anew: true) busy: bool = false }
+
+fn filled() -> Before { Before { form: Form { name: "Ada", age: 36, tags: ["a", "b"], size: .Large(3) }, rows: [Row { id: 4, name: "x" }], at: .Some((-2, true)), busy: true, old: "o" } }
+
+test "the same type gets all of it back, but for what is to begin anew" {
+    let now = Before {}
+    let f = crossing.taken(mut now, crossing.kept(filled()))
+    assert f.is_whole() && now.form.name == "Ada" && now.form.age == 36 && now.form.tags == ["a", "b"] && now.form.size == .Large(3)
+    assert now.rows == [Row { id: 4, name: "x" }] && now.at == .Some((-2, true)) && now.old == "o" && !now.busy
+}
+
+test "another version gets what still fits, wherever it stands, and what does not is named" {
+    let now = After {}
+    let f = crossing.taken(mut now, crossing.kept(filled()))
+    assert now.count == 7 && now.at == .Some((-2, true)) && now.rows.len() == 1 && now.form.name == "Ada" && now.form.nick == "none" && now.form.tags == ["a", "b"]
+    assert now.form.age == "?" && now.form.size == .Small
+    assert !f.is_whole() && f.lost == ["form.age has another type now", "form.size has another type now", "old is no longer there"]
+}
+
+test "a part that is cut short, too long or full of nonsense changes nothing" {
+    for how in 0..3 {
+        let parts = crossing.kept(filled())
+        for i in 0..parts.len() { if parts[i].name == "rows" {
+            match how { 0 => { let n = parts[i].bytes.len() - 1; parts[i].bytes.truncate(n) }, 1 => parts[i].bytes.push(0), _ => parts[i].bytes = [255, 255, 255, 255, 255, 255, 255, 255, 255, 127] }
+        } }
+        let now = Before {}
+        let f = crossing.taken(mut now, move parts)
+        assert now.rows.is_empty() && now.form.name == "Ada" && f.lost == ["rows cannot be read"]
+    }
+}

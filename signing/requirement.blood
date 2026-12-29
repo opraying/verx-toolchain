@@ -1,0 +1,102 @@
+/// The designated requirement: what a later version of the code has to fulfil to count as the same app. It stands in
+/// the signature as a small program, and in the seal around the code as text.
+namespace signing
+
+const REQUIREMENT: u32 = 0xFADE_0C00
+
+const OP_IDENTIFIER: u32 = 2
+const OP_CERTIFICATE_HASH: u32 = 4
+const OP_AND: u32 = 6
+const OP_CERTIFICATE_FIELD: u32 = 11
+const OP_CERTIFICATE_MARK: u32 = 14
+const OP_APPLE: u32 = 15
+const MATCH_THERE: u32 = 0
+const MATCH_EQUAL: u32 = 1
+
+struct Demand { code: Vec<u8>, text: str }
+
+/// The same that codesign makes: by Apple's marks and the name or team, or by the hash of a certificate of one's own.
+fn demand_of(who: Identity, identifier: str) -> Demand {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(1)
+    out.push_u32_be(OP_AND)
+    out.push_u32_be(OP_IDENTIFIER)
+    push_data(mut out, identifier)
+    let leaf = who.chain[0]
+    let first = "identifier ${word(identifier)} and"
+    let text = match who.kind {
+        .Apple => {
+            for op in [OP_AND, OP_APPLE, OP_AND] { out.push_u32_be(op) }
+            push_field(mut out, "subject.CN", leaf.name)
+            push_mark(mut out, 1, MARK_RELATIONS_CA)
+            "$first anchor apple generic and certificate leaf[subject.CN] = ${word(leaf.name)} and certificate 1[field.$MARK_RELATIONS_CA] /* exists */"
+        },
+        .DeveloperId => {
+            for op in [OP_AND, OP_APPLE, OP_AND] { out.push_u32_be(op) }
+            push_mark(mut out, 1, MARK_DEVELOPER_ID_CA)
+            out.push_u32_be(OP_AND)
+            push_mark(mut out, 0, MARK_DEVELOPER_ID)
+            push_field(mut out, "subject.OU", leaf.unit)
+            "$first anchor apple generic and certificate 1[field.$MARK_DEVELOPER_ID_CA] /* exists */ and certificate leaf[field.$MARK_DEVELOPER_ID] /* exists */ and certificate leaf[subject.OU] = ${word(leaf.unit)}"
+        },
+        .Own => {
+            let (place, called) = own_anchor(who.chain)
+            let hash = std.crypto.sha1(who.chain[place].der)
+            out.push_u32_be(OP_CERTIFICATE_HASH)
+            out.push_u32_be(if called == "root" { 0xFFFF_FFFF } else { place.to_u32() })
+            push_data(mut out, hash)
+            "$first certificate $called = H\"${std.enc.hex_str(hash)}\""
+        },
+    }
+    Demand { code: blob(REQUIREMENT, out.view_of()), text: text }
+}
+
+/// The highest certificate of the same organization, and what it is called.
+fn own_anchor(chain: Vec<Certificate>) -> (u64, str) {
+    let at: u64 = 0
+    if chain[0].organization is .Some(own) {
+        while at + 1 < chain.len() && chain[at + 1].organization == .Some(own.clone()) { at += 1 }
+        if at + 1 == chain.len() { return (at, "root") }
+    }
+    (at, if at == 0 { "leaf" } else { "$at" })
+}
+
+/// All requirements of some code: only this one, whose kind is 3.
+fn requirements(d: Demand) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for n in [1u32, 3, 20] { out.push_u32_be(n) }
+    out.push_bytes(d.code)
+    blob(REQUIREMENTS, out.view_of())
+}
+
+fn push_data(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_u32_be(bytes.len.to_u32())
+    out.push_bytes(bytes)
+    out.resize(binfmt.align_up(out.len(), 4), 0)
+}
+
+fn push_field(mut out: std.bytes.Bytes, field: str, value: str) {
+    out.push_u32_be(OP_CERTIFICATE_FIELD)
+    out.push_u32_be(0)
+    push_data(mut out, field)
+    out.push_u32_be(MATCH_EQUAL)
+    push_data(mut out, value)
+}
+
+fn push_mark(mut out: std.bytes.Bytes, certificate: u32, mark: str) {
+    out.push_u32_be(OP_CERTIFICATE_MARK)
+    out.push_u32_be(certificate)
+    push_data(mut out, oid_bytes(mark))
+    out.push_u32_be(MATCH_THERE)
+}
+
+/// A text as the language of requirements has it: bare, in quotes, or as hex if not all of it is ASCII that can be seen.
+fn word(text: str) -> str {
+    let bare = !begins_with_digit(text) && !text.is_empty()
+    for b in std.bytes.of_str(text) {
+        let plain = b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+        if !plain { bare = false }
+        if b < 32 || b > 126 || b == '"' || b == '\\' { return "0x${std.enc.hex_str(std.bytes.of_str(text))}" }
+    }
+    if bare { text.clone() } else { "\"$text\"" }
+}

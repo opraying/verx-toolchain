@@ -1,0 +1,70 @@
+/// What is signed and how. The files of an app are a list in memory, so an app for a Mac can be made where
+/// there are no symbolic links; `disk.blood` reads and writes a folder.
+namespace signing
+
+/// Why something could not be signed, joined or read.
+@derive(Eq, Show)
+pub struct SignError { pub path: str, pub why: str }
+
+/// One file of a bundle, by its path in it: `Contents/MacOS/Demo`. Folders are not listed.
+@derive(Eq)
+pub struct Entry { pub path: str, pub content: Content, pub executable: bool = false }
+
+@derive(Eq)
+pub enum Content { File(Vec<u8>), Link(str) }
+
+/// Entitlements in XML for one program or bundle, by its path in the app; the app itself is `""`.
+pub struct Rights { pub path: str, pub xml: Vec<u8> }
+
+pub struct Options {
+    /// The hardened runtime, which notarization asks for.
+    pub hardened: bool = false
+    /// Code that is not named here gets none, even if it had some before.
+    pub rights: Vec<Rights> = []
+    /// Who signs. Without one the signature is ad hoc: good on a Mac and in the simulator, not on an iPhone.
+    pub identity: Option<Identity> = .None
+}
+
+/// What does not match its signature.
+@derive(Eq, Show)
+pub struct Problem { pub path: str, pub why: str }
+
+fn under(base: str, path: str) -> str { if base == "" { path.clone() } else if path == "" { base.clone() } else { "$base/$path" } }
+
+fn rights_for(options: Options, path: str) -> Vec<u8> {
+    for r in options.rights { if r.path == path { return r.xml.clone() } }
+    []
+}
+
+/// The place of the first file whose path is not before `path`. The list is sorted by the bytes of its paths.
+fn lower(files: Vec<Entry>, path: str) -> u64 {
+    let from: u64 = 0
+    let to = files.len()
+    while from < to {
+        let mid = from + (to - from) / 2
+        if std.bytes.cmp(files[mid].path, path) is .Less { from = mid + 1 } else { to = mid }
+    }
+    from
+}
+
+fn find(files: Vec<Entry>, path: str) -> Option<u64> {
+    let at = lower(files, path)
+    if at < files.len() && files[at].path == path { .Some(at) } else { .None }
+}
+
+/// The files below a folder: from the first to behind the last. `0` is the character after `/`.
+fn below(files: Vec<Entry>, folder: str) -> (u64, u64) {
+    if folder == "" { (0, files.len()) } else { (lower(files, "$folder/"), lower(files, "${folder}0")) }
+}
+
+fn has_folder(files: Vec<Entry>, folder: str) -> bool {
+    let (from, to) = below(files, folder)
+    from < to
+}
+
+fn sort_files(mut files: Vec<Entry>) fails { SignError } {
+    files.sort_by { (a: Entry, b: Entry) -> Ordering => std.bytes.cmp(a.path, b.path) }
+    for i in 1..files.len() {
+        if files[i].path == files[i - 1].path { fail SignError { path: files[i].path.clone(), why: "it is in the list twice; remove one" } }
+    }
+}

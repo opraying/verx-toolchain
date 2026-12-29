@@ -1,0 +1,207 @@
+/// Makes the app again whenever something of it is changed, and opens it in the place of the one before.
+namespace verx
+
+@derive(cli.Command)
+struct DevArgs {
+    place: Place
+    common: Common
+    @cli.Command(short: "t", value_name: "TARGET", help: "One system (default: this one), or server for the server of the app")
+    target: Option<str>
+    @cli.Command(short: "d", value_name: "ID", help: "Which simulator, iPhone or iPad, by its id or name (default: one that is on)")
+    device: Option<str>
+    @cli.Command(help: "Small and fast, instead of quickly built")
+    release: bool
+    @cli.Command(help: "Make and open it once, and do not wait for changes")
+    once: bool
+    @cli.Command(help: "Only make it, and open nothing")
+    no_run: bool
+    @cli.Command(positional: true, value_name: "WORD", help: "Words for the app, after --")
+    words: Vec<str>
+}
+
+fn file_name(path: str) -> str { let parts = path.split("/"); parts[parts.len() - 1].clone() }
+
+/// Whether a change of this file, as seen from the workspace, can be a change of an app. What editors leave beside a file is not.
+fn is_source(path: str) -> bool {
+    let name = file_name(path)
+    if name.starts_with(".") || name.ends_with("~") || name.ends_with(".swp") || name.starts_with("#") { return false }
+    for hidden in ["/.verx/", "/.git/", "/.scratch/", "/dist/", "/.blood/"] { if "/$path".contains(hidden) { return false } }
+    true
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+fn stop(move app: Option<std.sys.IoChild>, server: bool) needs { std.sys.Process } { match move app { .Some(c) => if server { stop_server(move c, 1500) } else { std.sys.IoChild.abort(move c) }, .None => {} } }
+
+/// What was changed since, when nothing more is changed for a moment; and whether the system lost count, so that it may be anything. It also looks after the app, which may be closed meanwhile.
+fn changes(mut w: watch.Watch, m: Manner, home: str, mut app: Option<std.sys.IoChild>, mut closed: bool) -> (Vec<str>, bool) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let out: Vec<str> = []
+    let batch: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    loop {
+        let n = try { w.next_batch(mut batch, if out.is_empty() && lost.is_empty() { 300 } else { 60 })? } catch { std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind }) }
+        for e in batch { if is_source(if e.path.starts_with("$home/") { e.path[home.len() + 1..e.path.len()].clone() } else { e.path.clone() }) && !out.contains(e.path) { out.push(e.path.clone()) } }
+        batch.clear()
+        let _ = w.take_overflow(mut lost)
+        if n == 0 && (!out.is_empty() || !lost.is_empty()) { return (out, !lost.is_empty()) }
+        app = match move app {
+            .Some(c) => {
+                let child = move c
+                let done: Option<std.sys.Exit> = std.sys.IoChild.try_wait(mut child) catch { std.sys.IoError { .. } => .None }
+                if done is .Some(_) && !closed { closed = true; m.step("the app was closed; it opens again with the next change") }
+                .Some(move child)
+            }
+            .None => .None
+        }
+    }
+}
+
+/// What verx was given, and this.
+fn env_with(name: str, value: str) -> Vec<str> needs { std.sys.Env } {
+    let out = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != name]
+    out.push("$name=$value")
+    out
+}
+
+/// In the same group as verx, so that Ctrl-C ends both.
+fn open_here(app: str, p: Project, words: [str], live: Live) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { Failed } {
+    let c = std.sys.command("$app/Contents/MacOS/${p.config.app.slug}")
+    c.args = [w.clone() for w in words]
+    c.env = .Some(env_with("VERX_DEV", live.folder))
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch { e => fail unwritten(e) }
+}
+
+fn has_one_guest(p: Project) -> bool { match p.config.guest { .Some(g) => g.modules.len() == 1, .None => false } }
+
+/// Takes changed sources over, and lets go of what was made of them. They are added to `other`.
+fn Held.follow(mut held: Held, near: Near, changed: [str], mut fresh: Vec<Fresh>, mut other: Vec<str>) needs { std.sys.Fs } fails { Failed } {
+    for path in near.follow(changed, mut fresh)? {
+        other.push(path.clone())
+        if below(near.program, path) { held.program = .None }
+        if below(near.guests, path) { held.guests = .None }
+    }
+}
+
+fn dev(m: Manner, o: DevArgs) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
+    let asked = asked_of(o.target)?
+    let server = !asked.servers.is_empty() || !asked.hosts.is_empty()
+    let to_phone = asked.apps.len() == 1 && asked.apps[0] is .IosArm64 && verx_toolchain.Machine.host().system is .MacOs
+    let t = if server { server_here(asked)? } else if to_phone { verx_toolchain.Target.IosArm64 } else { opens_here(asked.apps)? }
+    let p = Project.open_for(o.place, server)?
+    // Before the first making, which is long, and not with every change.
+    let phone: Option<Device> = if to_phone && !o.no_run { .Some(phone_for(p, o.device, .None)?) } else { .None }
+    if server { has_secrets(p.config)? }
+    let folder = whole(p.folder)?
+    let out = "$folder/.verx/dev"
+    // What the pictures were when the app was made.
+    let pictures = p.renew(m, true)?.list
+    let _ = p.serves(m)?
+    let near = Near.make(p, t)?
+    let held = Held { near: .Some(near.clone()) }
+    m.step("${near.packages.len()} packages are watched")
+    let w = watch.Watch.open(watch.Config { ignore: [".git", ".scratch", ".verx", "dist", "blood-src", "tmp"], coalesce_ms: 50, gitignore: false }) catch { e => fail unwritten(e) }
+    defer watch.Watch.close(move w)
+    if w.attach(near.home) is .None { fail Failed { text: "${near.home} cannot be watched" } }
+    let app: Option<std.sys.IoChild> = .None
+    defer stop(move app, server)
+    let closed = true
+    let live = Live.new(folder)
+    // Only the guest is another, and the app that is open can take it.
+    let only_guest = false
+    // What the app has now, and what alone is other in it since.
+    let given: Option<str> = .None
+    let fresh: Vec<Fresh> = []
+    // Whether words may be in tables: not if Blood takes this app only without.
+    let tables = p.config.entry.model is .Guest
+    if tables { near.set_words(true)? }
+    loop {
+        let began = now_ms()
+        // A mistake is told, and the app from before stays open.
+        let quick = false
+        if only_guest && !fresh.is_empty() && given is .Some(path) {
+            try {
+                if let_in(path, fresh)? {
+                    let but = live.give(path)?
+                    m.step("the app has its new words after ${now_ms() - began} ms, nothing was compiled$but")
+                    quick = true
+                }
+            } catch { f => { let _ = m.fail(f) } }
+        }
+        fresh = []
+        if !quick { given = .None }
+        // Blood refused it. Without the tables it is the source as it was written, so either that goes, or what it says is of that.
+        let plainly = false
+        if quick {} else if only_guest {
+            try {
+                let path = match remake_guest(p, near)? {
+                    // Its full making comes with the next app.
+                    .Some(path) => path
+                    .None => { let made = make_guests(m, p, true, .Some(near.clone()))?; let path = match made { .Some(g) => g.modules[0].path.clone(), .None => fail Failed { text: "there is no guest" } }; held.guests = move made; path }
+                }
+                let compiled = now_ms() - began
+                let but = live.give(path)?
+                given = .Some(path.clone())
+                m.step("the app has its new guest after ${now_ms() - began} ms, $compiled of them to compile it$but")
+            } catch { f => { if near.worded.is_empty() { let _ = m.fail(f) } else { plainly = true } } }
+        } else { try {
+            let made = if server { server_again(m, p, t, o.release, mut held)? } else { packed(m, p, [t], .Some("app"), o.release, out, mut held)? }
+            if !o.no_run {
+                live.clear()?
+                if t is .IosSimArm64 { in_simulator(m, p, made[0].1, o.device, o.words, .Some(live.folder.clone()))?; closed = false } else {
+                    // A device has the app until the new one is there. It cannot look into the folder for a new guest: the app is made again then.
+                    if phone is .Some(d) { install(m, p, made[0].1, d)? }
+                    stop(move app, server)
+                    let why: Option<Failed> = .None
+                    app = try { .Some(if server { open_server(p, made[0].1, o.words, false)? } else if phone is .Some(d) { open_there(p, d, o.words)? } else { open_here(made[0].1, p, o.words, live)? }) } catch { f => { why = .Some(f); .None } }
+                    if why is .Some(f) { closed = true; fail f.clone() }
+                    closed = false
+                }
+            }
+            given = match held.guests { .Some(g) if !g.modules.is_empty() => .Some(g.modules[0].path.clone()), _ => .None }
+            m.step("ready in ${now_ms() - began} ms")
+        } catch { f => { if !near.worded.is_empty() { plainly = true } else { let _ = m.fail(f); if o.once { return f.code() } } } } }
+        if plainly { near.set_words(false)?; held.guests = .None; if !only_guest { held.program = .None }; continue }
+        if tables && near.worded.is_empty() {
+            if given is .Some(_) { tables = false; m.step("a change of words is compiled too: Blood refuses this app with its words in tables") } else { near.set_words(true)? }
+        }
+        if o.once { return 0u8 }
+        loop {
+            let (changed, lost) = changes(mut w, m, near.home, mut app, mut closed)?
+            if lost { for path in near.files() { if !changed.contains(path) { changed.push(path.clone()) } } }
+            let again = false
+            // Pictures and the like, which no package has.
+            let other: Vec<str> = []
+            // Files of the pictures, and among them those that verx writes. Whether they are others is seen by what is in them.
+            let drawn = [path.clone() for path in changed if p.holds(folder, path)]
+            let pictured = false
+            for path in changed {
+                if near.is_other(path) || path == "${near.home}/workspace.blood" || path == "$folder/verx.jsonc" { again = true; other.push(path.clone()) }
+                else if path.starts_with("$folder/") && near.place(path) is .None && !p.holds(folder, path) { other.push(path.clone()) }
+            }
+            try {
+                if !other.is_empty() { p = Project.open_for(o.place, server)? }
+                let sources = [path.clone() for path in changed if !p.holds(folder, path)]
+                held.follow(near, sources, mut fresh, mut other)?
+                if again || lost || !drawn.is_empty() {
+                    let before = pictures.clone()
+                    // If one is wrong now, the next change of them counts.
+                    pictures = "-"
+                    let now = p.renew(m, true)?
+                    pictures = now.list.clone()
+                    if now.list != before { pictured = true; other.push(if drawn.is_empty() { "the pictures" } else { drawn[0].clone() }) }
+                    let named = [path.clone() for path in drawn if path.ends_with(".blood")]
+                    for path in now.written { if !named.contains(path) { named.push(path.clone()) } }
+                    held.follow(near, named, mut fresh, mut other)?
+                }
+                // Before the copy is made anew, which then has them.
+                if again { for path in p.serves(m)? { other.push(path.clone()) } }
+                if again { near = Near.make(p, t)?; if tables { near.set_words(true)? }; held = Held { near: .Some(near.clone()) } }
+            } catch { f => { let _ = m.fail(f); continue } }
+            if other.is_empty() { continue }
+            only_guest = !again && !pictured && !closed && held.program is .Some(_) && held.guests is .None && other.all({ path => below(near.guests, path) }) && has_one_guest(p) && live.hears()
+            if fresh.len() != other.len() { fresh = [] }
+            m.step("changed: ${file_name(other[0])}${if other.len() > 1 { " and ${other.len() - 1} more" } else { "" }}")
+            break
+        }
+    }
+}

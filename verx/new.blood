@@ -1,0 +1,204 @@
+/// A new app: the part that is the same everywhere, and what starts it on a Mac, and on an iPhone or iPad.
+namespace verx
+
+@derive(cli.Command)
+struct NewArgs {
+    common: Common
+    @cli.Command(positional: true, value_name: "DIR", help: "Its folder. In no workspace of Blood yet, it becomes a repository of its own, with the framework in it")
+    folder: str
+    @cli.Command(value_name: "NAME", help: "What people call it (default: that of the folder)")
+    name: Option<str>
+    @cli.Command(value_name: "ID", help: "Its id for the systems, such as org.example.notes")
+    id: Option<str>
+    @cli.Command(value_name: "ADDRESS", help: "Make a repository of its own, also in a workspace, with the framework that git gets there")
+    framework: Option<str>
+    @cli.Command(value_name: "TAG", help: "And which version of it, a tag or a branch (default: the newest release)")
+    framework_version: Option<str>
+}
+
+/// The name of packages and files. Nothing if no letter is left at its beginning.
+fn package_name(name: str) -> Option<str> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(name.lower()) {
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) { out.push(b) } else if !out.is_empty() && out[out.len() - 1] != 95u8 { out.push(95u8) }
+    }
+    while !out.is_empty() && out[out.len() - 1] == 95u8 { out.truncate(out.len() - 1) }
+    if out.is_empty() || out[0] < 97u8 { return .None }
+    .Some(std.bytes.to_str(out) ?? "")
+}
+
+/// What a new app consists of: the files, each with its place in the folder.
+fn new_files(name: str, package: str, id: str) -> Vec<(str, str)> {
+    let said = std.json.encode(name)
+    [
+        ("verx.jsonc", verx_config.fresh(name, package.replace("_", "-"), id, false, ["macos", "ios"]))
+        (".gitignore", ".verx/\ndist/\n")
+        ("app/package.blood", "/// What the app shows and does, the same on every system.
+Package {
+    name: \"$package\"
+    version: \"0.1.0\"
+    deps: [
+        Dep { name: \"ui\" }
+        Dep { name: \"ui_host\" }
+        Dep { name: \"ui_kit\" }
+    ]
+}
+")
+        ("app/app.blood", "namespace $package
+
+pub const TITLE: str = $said
+
+pub struct Model { count: i64 = 0 }
+
+pub enum Msg { More, Less }
+
+pub fn start() -> Model { Model {} }
+
+impl ui.Component<Msg, ()> for Model {
+    fn view(m: Model, mut u: ui.Ui) -> Option<Msg> {
+        let msg: Option<Msg> = .None
+        u.col(\"h-full items-center justify-center gap-4 p-8 bg-background\") { mut u =>
+            u.heading(1, TITLE, \"text-2xl font-semibold text-foreground\")
+            u.text(\"$${m.count}\", \"text-5xl font-semibold tabular-nums text-foreground\")
+            u.row(\"gap-2\") { mut u =>
+                if ui_kit.button(mut u, ui_kit.Button { label: \"Less\", kind: .Outline, disabled: m.count == 0 }) { msg = .Some(.Less) }
+                if ui_kit.button(mut u, ui_kit.Button { label: \"More\" }) { msg = .Some(.More) }
+            }
+        }
+        msg
+    }
+
+    fn update(mut m: Model, move msg: Msg, mut _todo: ui_host.Todo<()>) { match msg { .More => m.count += 1, .Less => m.count -= 1 } }
+
+    fn themes(_m: Model, mut t: ui_host.Themes) { t.window(ui_kit.skin(\"default\"), .None) }
+}
+")
+        ("app/app_tests.blood", "namespace $package
+
+test \"it counts\" {
+    provide { ui_host.Platform.Fake } {
+        let w = ui.window(start(), 480.0, 360.0, 2.0)
+        w.render()
+        w.send(.More)
+        w.send(.More)
+        w.send(.Less)
+        w.render()
+        assert w.app.model.count == 1 && w.scene.problems.is_empty()
+    }
+}
+")
+        ("cmd/macos/package.blood", "/// The app on a Mac.
+Package {
+    name: \"${package}_macos\"
+    version: \"0.1.0\"
+    entry: \"${package}_macos.main\"
+    deps: [
+        Dep { name: \"$package\" }
+        Dep { name: \"ui\" }
+        Dep { name: \"ui_appkit\", allow_ffi: true }
+        Dep { name: \"ui_host\" }
+    ]
+    caps: [Stdio]
+    ffi: Ffi { symbols: [] }
+}
+")
+        ("cmd/macos/main.blood", "namespace ${package}_macos
+
+pub fn main() {
+    provide { std.Unsafe, std.sys.Host, ui_appkit.Kit } {
+        provide { ui_appkit.AppKit } {
+            let app = ui.window($package.start(), 480.0, 360.0, 2.0)
+            ui_appkit.run(mut app, ui_host.Shell { title: $package.TITLE, least_width: 320.0, least_height: 240.0 }) { _ => .None }
+        }
+    }
+}
+")
+        ("cmd/ios/package.blood", "/// The app on an iPhone and an iPad.
+Package {
+    name: \"${package}_ios\"
+    version: \"0.1.0\"
+    deps: [
+        Dep { name: \"$package\" }
+        Dep { name: \"ui\" }
+        Dep { name: \"ui_uikit\", allow_ffi: true }
+    ]
+    caps: [Stdio]
+    ffi: Ffi { symbols: [\"app_main\"] }
+}
+")
+        ("cmd/ios/main.blood", "namespace ${package}_ios
+
+/// UIKit opens it once it has started.
+layer Phone: ui_uikit.Page needs { ui_uikit.Kit, std.Unsafe, std.sys.Stdio } {
+    fn open(stage: ui_uikit.Stage) {
+        let app = ui.window($package.start(), 390.0, 800.0, 3.0)
+        provide { ui_uikit.UIKit } { ui_uikit.run(mut app, stage) { _ => .None } }
+    }
+}
+
+@export(\"app_main\")
+pub fn app_main() -> i32 { provide { std.Unsafe, std.sys.Host, ui_uikit.Kit } { provide { Phone } { ui_uikit.start() } } }
+")
+    ]
+}
+
+/// The members of a workspace with these too, or nothing if the file does not say them as it usually does.
+fn with_members(text: str, more: [str]) -> Option<str> {
+    let parts = text.split("members: [")
+    if parts.len() != 2 { return .None }
+    let rest = parts[1].split("]")
+    if rest.len() < 2 { return .None }
+    let said = [std.json.encode(m) for m in more if !rest[0].contains(std.json.encode(m))]
+    if said.is_empty() { return .Some(text.clone()) }
+    let last = rest[0].trim()
+    let there = if last.is_empty() || last.ends_with(",") { rest[0].clone() } else { "${rest[0]}, " }
+    let tail: Vec<str> = [rest[i].clone() for i in 1..rest.len()]
+    .Some("${parts[0]}members: [$there${std.text.join(said, ", ")}]${std.text.join(tail, "]")}")
+}
+
+/// Whether a folder, which need not be there, is in a workspace.
+fn is_in_workspace(folder: str) -> bool needs { std.sys.Fs } { try { let _ = workspace_of(folder)?; true } catch { _ => false } }
+
+fn new(m: Manner, o: NewArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    let asked = o.folder.clone()
+    while asked.len() > 1 && asked.ends_with("/") { asked = asked[0..asked.len() - 1].clone() }
+    // This folder, as in a repository that was just cloned: its name is that of the app.
+    let written = asked.clone()
+    if asked == "." || asked == ".." || asked.ends_with("/.") || asked.ends_with("/..") { asked = whole(asked)? }
+    let words = asked.split("/")
+    let name = or(o.name, words[words.len() - 1])
+    let package = package_name(name) ?? fail Failed { text: "\"$name\" makes no name for a package", hint: "it has to begin with a letter from a to z: say one with --name", usage: true }
+    if there("$asked/verx.jsonc") { fail Failed { text: "there is an app in $asked already", usage: true } }
+    let id = or(o.id, "com.example.${package.replace("_", "-")}")
+    let above = if words.len() == 1 { "." } else { let some: Vec<str> = [words[i].clone() for i in 0..words.len() - 1]; let joined = std.text.join(some, "/"); if joined.is_empty() { "/" } else { joined } }
+    if !there(above) { fail Failed { text: "there is no folder $above to put it in", usage: true } }
+    let folder = "${whole(above)?}/${words[words.len() - 1]}"
+    let files = new_files(name, package, id)
+    // Nothing of anybody's is written over.
+    for (path, _) in files { if there("$folder/$path") { fail Failed { text: "$folder/$path is there already", hint: "take another folder", usage: true } } }
+    // Who names a framework wants it for this app, whatever lies above.
+    let alone = o.framework is .Some(_) || !is_in_workspace(folder)
+    if alone { begin(m, folder, or(o.framework, FRAMEWORK), o.framework_version.clone())? }
+    else if o.framework_version is .Some(_) { fail Failed { text: "$folder is in a workspace already, which has its framework", hint: "with --framework it gets one of its own", usage: true } }
+    let (workspace, at) = workspace_of(folder)?
+    let list = "$workspace/workspace.blood"
+    let members = [if at == "." { p.clone() } else { "$at/$p" } for p in ["app", "cmd/macos", "cmd/ios"]]
+    try {
+        let text = std.sys.Fs.read_text(list)?
+        let more = with_members(text, members) ?? fail Failed { text: "verx does not find the members in $list", hint: "add ${std.text.join(members, " and ")} there first" }
+        for (path, body) in files {
+            std.sys.Fs.make_dir_all(std.path.parent("$folder/$path") ?? "/")?
+            std.sys.Fs.write_atomic("$folder/$path", body)?
+        }
+        if more != text { std.sys.Fs.write_atomic(list, more)? }
+    } catch {
+        std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
+        std.Malformed { .. } => fail Failed { text: "$list is no text" }
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+    if m.json { report("{ \"ok\": true, \"dir\": ${quoted(folder)}, \"id\": ${quoted(id)}, \"package\": ${quoted(package)} }")? } else {
+        report("$folder")?
+        m.step("a new app, $name ($id). To open it: verx run -C $written, or with -t ios-sim-arm64 in a simulator")
+    }
+    0u8
+}

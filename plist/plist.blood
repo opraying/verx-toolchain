@@ -1,0 +1,76 @@
+/// Property lists: the values of Info.plist, of entitlements and of what codesign writes.
+namespace plist
+
+/// One value. A dictionary keeps the order its keys were written in; two are equal in any order.
+@derive(Eq, Show)
+pub enum Value {
+    Flag(bool)
+    Int(i64)
+    Real(f64)
+    Text(str)
+    /// Whole seconds since 1970, UTC.
+    Date(i64)
+    Data(Vec<u8>)
+    List(Vec<Value>)
+    Dict(std.OrderedMap<str, Value>)
+}
+
+/// Why something is no property list, or cannot become one. The caller knows the file, and names it.
+@derive(Eq, Show)
+pub struct BadPlist { pub why: str }
+
+// More than any real list has. They end a list that was made to be endless.
+const MAX_DEPTH: u64 = 128
+const MAX_VALUES: u64 = 1_000_000
+
+/// A dictionary of these keys, in this order. The last of two equal keys counts.
+pub fn dict(move pairs: Vec<(str, Value)>) -> Value {
+    let out: std.OrderedMap<str, Value> = std.OrderedMap.new()
+    for p in move pairs {
+        let (key, value) = p
+        out.insert(key, value)
+    }
+    .Dict(out)
+}
+
+/// Reads a property list, XML or binary.
+pub fn read(bytes: [u8]) -> Value fails { BadPlist } {
+    if bytes.len >= 8 && std.bytes.eq(bytes[0..8], b"bplist00") { return read_binary(bytes)? }
+    read_xml(bytes)?
+}
+
+/// What stands at `key`, if this is a dictionary that has it.
+pub fn Value.at(v: Value, key: str) -> Option<view Value> {
+    if v is .Dict(d) { d.get_view(key) } else { .None }
+}
+
+/// The text at `key`.
+pub fn Value.text_at(v: Value, key: str) -> Option<str> {
+    if v.at(key) is .Some(found) {
+        if found is .Text(t) { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// Whether `key` is there and true.
+pub fn Value.is_true(v: Value, key: str) -> bool {
+    if v.at(key) is .Some(found) { found is .Flag(true) } else { false }
+}
+
+/// Lays `over` on `base`: dictionaries are merged key by key, all else of `over` takes the place of what was there.
+pub fn merge(mut base: Value, over: Value) {
+    let below = std.mem.replace(mut base, .Flag(false))
+    if over is .Dict(more) {
+        if move below is .Dict(kept) {
+            more.for_each { key, value =>
+                // Taken out by a stand-in and not removed, so that the key keeps its place.
+                let one = kept.replace(key.clone(), .Flag(false)) ?? .Flag(false)
+                merge(mut one, value)
+                kept.insert(key.clone(), one)
+            }
+            base = .Dict(kept)
+            return
+        }
+    }
+    base = over.clone()
+}

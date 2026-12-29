@@ -1,0 +1,40 @@
+/// The folder of an app and what its file says.
+namespace verx
+
+const FILE: str = "verx.jsonc"
+
+struct Project {
+    folder: str
+    config: verx_config.Config
+    /// Why its packages call what Apple wants explained.
+    privacy: Vec<verx_config.Access> = []
+    /// Set in the project of an extension, see `Project.extensions`.
+    extension: Option<verx_config.Extension> = .None
+}
+
+fn beside(folder: str, name: str) -> str { if folder == "." || folder.is_empty() { name.clone() } else { "$folder/$name" } }
+
+fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+fn Project.open(place: Place) -> Project needs { std.sys.Fs } fails { Failed } {
+    let (folder, file) = match place.manifest {
+        .Some(m) => (verx_config.slashed(or(place.project, folder_of(m))), verx_config.slashed(m))
+        .None => { let f = verx_config.slashed(or(place.project, ".")); let at = beside(f, FILE); (f, at) }
+    }
+    if !there(file) {
+        let old = beside(folder, "mx.jsonc")
+        fail Failed { text: "there is no $file", hint: if there(old) { "$old has the same sections: name it $FILE, and verx check says what has to change" } else { "say which folder has the app with -C" }, usage: true }
+    }
+    let text = try { std.sys.Fs.read_text(file)? } catch { _ => fail Failed { text: "$file cannot be read as text", usage: true } }
+    let config = try { verx_config.read(text)? } catch { w => fail Failed { text: "$file: ${w.text}", usage: true } }
+    let v = place.variant ?? ""
+    if !v.is_empty() { config = try { (move config).variant(v)? } catch { w => fail Failed { text: "$file: ${w.text}", usage: true } } }
+    Project { folder, config }
+}
+
+fn folder_of(named: str) -> str {
+    let path = verx_config.slashed(named)
+    let end = 0u64
+    for i in 0..path.len() { if path.byte(i) == 47u8 { end = i } }
+    if end == 0 { "." } else { path[0..end].clone() }
+}

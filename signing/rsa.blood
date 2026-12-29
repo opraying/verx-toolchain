@@ -1,0 +1,95 @@
+/// RSA signatures of SHA-256 hashes in the old form (PKCS #1 v1.5), the only one that Apple's signatures have.
+/// `pkg/tls` signs with RSA too, but in the newer form only.
+///
+/// **Not in constant time**, and the key stays in memory after use: who can measure this process closely or read its
+/// memory may learn the key. That is fit for signing on one's own machine, not for a server that signs for others.
+namespace signing
+
+struct RsaKey {
+    n: std.bigint.BigInt
+    e: std.bigint.BigInt
+    p: std.bigint.BigInt
+    q: std.bigint.BigInt
+    dp: std.bigint.BigInt
+    dq: std.bigint.BigInt
+    inverse: std.bigint.BigInt
+}
+
+/// Reads the private key from a PEM file, in the form of PKCS #8 or of PKCS #1.
+fn read_key(file: [u8]) -> RsaKey fails { SignError } {
+    if is_p12(file) { fail bad("a .p12 file, which is not read here; ${p12_help("FILE.p12")}") }
+    for b in blocks_of(file)? {
+        if !b.label.ends_with("PRIVATE KEY") { continue }
+        if b.encrypted || b.label == "ENCRYPTED PRIVATE KEY" { fail bad("the key in it is encrypted, which is not read here; decrypt it: umask 077; openssl rsa -in FILE -out key.pem") }
+        let der = b.bytes.view_of()
+        let key = match b.label {
+            "RSA PRIVATE KEY" => key_of(der, 0, der.len)
+            "PRIVATE KEY" => wrapped_key(der)
+            _ => Option<RsaKey>.None
+        }
+        if move key is .Some(k) {
+            if k.p.mul(k.q) != k.n || k.p <= std.bigint.BigInt.one() || k.q <= std.bigint.BigInt.one() { fail bad("the key in it is damaged; export it again") }
+            return k
+        }
+        fail bad("the key in it is damaged or not RSA; Apple's certificates for signing have RSA keys")
+    }
+    fail bad("no private key in it (-----BEGIN PRIVATE KEY-----)")
+}
+
+fn wrapped_key(src: [u8]) -> Option<RsaKey> {
+    let parts = inside(src, piece_at(src, 0, src.len)?)?
+    if parts.len() < 3 || parts[2].tag != DER_OCTETS { return .None }
+    if !is_oid(src, first_in(src, parts[1])?, RSA_KEY) { return .None }
+    key_of(src, parts[2].body, parts[2].end)
+}
+
+fn key_of(src: [u8], from: u64, end: u64) -> Option<RsaKey> {
+    let parts = inside(src, piece_at(src, from, end)?)?
+    if parts.len() < 9 { return .None }
+    .Some(RsaKey {
+        n: number_of(src, parts[1])?, e: number_of(src, parts[2])?, p: number_of(src, parts[4])?, q: number_of(src, parts[5])?
+        dp: number_of(src, parts[6])?, dq: number_of(src, parts[7])?, inverse: number_of(src, parts[8])?
+    })
+}
+
+/// `base` to the power of `e`, modulo `n`.
+fn power(base: std.bigint.BigInt, e: std.bigint.BigInt, n: std.bigint.BigInt) -> std.bigint.BigInt fails { std.DivByZero } {
+    let out = std.bigint.BigInt.one()
+    let first = base.rem(n)?
+    for digit in std.bytes.of_str(e.to_str_radix(2)) {
+        out = out.mul(out).rem(n)?
+        if digit == '1' { out = out.mul(first).rem(n)? }
+    }
+    out
+}
+
+fn RsaKey.size(k: RsaKey) -> u64 { (k.n.bit_len() + 7) / 8 }
+
+/// Signs a SHA-256 hash.
+fn RsaKey.sign(k: RsaKey, hash: [u8]) -> Vec<u8> fails { SignError } {
+    let size = k.size()
+    let named = der(DER_SEQUENCE, [algorithm(SHA256), der(DER_OCTETS, [hash.to_vec()])])
+    if size < named.len() + 11 { fail bad("the key is too short; make one of 2048 bits") }
+    let padded = std.bytes.Bytes.new()
+    padded.push_bytes(b"\x00\x01")
+    for _ in 0..size - named.len() - 3 { padded.push_byte(0xFF) }
+    padded.push_byte(0)
+    padded.push_bytes(named)
+    let m = std.bigint.BigInt.parse_radix(std.enc.hex_str(padded.view_of()), 16) ?? (fail bad("the hash cannot be signed"))
+    let s = k.root(m) ?? (fail bad("the key is damaged; export it again"))
+    let hex = s.to_str_radix(16)
+    while hex.len() < size * 2 { hex = "0$hex" }
+    std.enc.hex_decode_vec(hex) ?? (fail bad("the key is damaged; export it again"))
+}
+
+/// What gives `m` again with the public key. Worked out modulo each of the two primes, which is four times as fast.
+/// It is tried with the public key before it is given out: one that went wrong in one half would tell the key.
+fn RsaKey.root(k: RsaKey, m: std.bigint.BigInt) -> Option<std.bigint.BigInt> {
+    let a = power(m, k.dp, k.p) ?? (return .None)
+    let b = power(m, k.dq, k.q) ?? (return .None)
+    let gap = a.sub(b.rem(k.p) ?? (return .None))
+    if gap.is_neg() { gap = gap.add(k.p) }
+    let s = b.add((gap.mul(k.inverse).rem(k.p) ?? (return .None)).mul(k.q))
+    let again = power(s, k.e, k.n) ?? (return .None)
+    if again == m { .Some(s) } else { .None }
+}

@@ -1,0 +1,156 @@
+/// Disk images of macOS read without mounting them: the runs of the image, then the file system in it. What `dmg.blood` writes is read,
+/// and what `hdiutil` makes with zlib and HFS+. Newer images often have APFS or are compressed with LZFSE; for those a Mac has to mount them.
+namespace bundles
+
+/// The files on the disk of a .dmg, and what the disk is called.
+pub struct Disc { pub name: str, pub files: Vec<Found> }
+
+fn unread(why: str) -> Wrong { wrong("the disk image $why, which verx cannot read without mounting it") }
+
+pub fn read_dmg(b: [u8]) -> Disc fails { Wrong } {
+    if b.len < 512 { fail damaged("disk image") }
+    if b[0..8] == b"encrcdsa" || b[0..8] == b"cdsaencr" { fail unread("has a password") }
+    let end = b[b.len - 512..b.len]
+    if end[0..4] != b"koly" { fail unread("does not end as a compressed one does") }
+    let (at, size) = (be_at(end, 216, 8) ?? 0, be_at(end, 224, 8) ?? 0)
+    let list = part(b, at, size) ?? (fail damaged("disk image"))
+    if list.is_empty() { fail unread("has no list of its parts") }
+    for table in tables(list)? {
+        // Only the part with files has a sign of its file system in it; others are lists of the parts, or free.
+        let disk = runs_of(b, table)?
+        if part(disk, 1024, 2) is .Some(sign) && (sign == b"H+" || sign == b"HX") { return volume_of(disk)? ?? (fail damaged("disk in the image")) }
+        if part(disk, 32, 4) is .Some(sign) && sign == b"NXSB" { fail unread("has the file system APFS") }
+    }
+    fail unread("has a file system that is not known here")
+}
+
+/// The tables with the runs, in the text at the end: there is one `<data>` for each part of the disk, below the key `blkx`.
+fn tables(list: [u8]) -> Vec<Vec<u8>> fails { Wrong } {
+    let text = std.text.from_utf8_lossy(list)
+    let from = text.find("<key>blkx</key>") ?? (fail damaged("disk image"))
+    let after = text[from..].clone()
+    let rest = after.split("</array>")[0].clone()
+    let out: Vec<Vec<u8>> = []
+    for piece in rest.split("<data>") {
+        if out.is_empty() && piece.starts_with("<key>blkx") { continue }
+        let plain = ""
+        for word in piece.split("</data>")[0].split_whitespace() { plain.push(word) }
+        out.push(std.enc.base64_decode_vec(plain, .Standard) catch { _ => fail damaged("disk image") })
+    }
+    out
+}
+
+/// One part of the disk as it is when mounted.
+fn runs_of(b: [u8], table: [u8]) -> Vec<u8> fails { Wrong } {
+    let bad = damaged("disk image")
+    if (part(table, 0, 4) ?? b"") != b"mish" { fail bad }
+    let sectors = be_at(table, 16, 8) ?? 0
+    if sectors > MOST_READ / SECTOR { fail wrong("the disk image has more than 2 GB in it") }
+    let base = be_at(table, 24, 8) ?? 0
+    let count = be_at(table, 200, 4) ?? 0
+    let out: Vec<u8> = Vec.with_capacity(sectors * SECTOR)
+    for i in 0..count {
+        let row = part(table, 204 + 40 * i, 40) ?? (fail bad)
+        let (kind, size, at, long) = (be_at(row, 0, 4) ?? 0, (be_at(row, 16, 8) ?? 0), be_at(row, 24, 8) ?? 0, be_at(row, 32, 8) ?? 0)
+        if kind == 0xFFFFFFFF { break }
+        // A remark.
+        if kind == 0x7FFFFFFE { continue }
+        if size > sectors || out.len() / SECTOR + size > sectors { fail bad }
+        let room = size * SECTOR
+        if kind == 0 || kind == 2 { zeros(mut out, room); continue }
+        let body = part(b, base + at, long) ?? (fail bad)
+        if kind == 1 {
+            out.push_bytes(body)
+            if body.len < room { zeros(mut out, room - body.len) }
+        } else if kind == 0x80000005 {
+            let plain = std.compress.deflate.inflate_zlib(body, std.compress.deflate.Options { max_out: room }) catch { _ => fail bad }
+            if plain.len() != room { fail bad }
+            out.push_bytes(plain)
+        } else {
+            fail unread("is compressed with ${match kind { 0x80000004 => "ADC", 0x80000006 => "bzip2", 0x80000007 => "LZFSE", 0x80000008 => "LZMA", _ => "something unknown" }}")
+        }
+    }
+    out
+}
+
+/// A thing in the catalog, before its path is known.
+struct Listed { parent: u64, name: str, mode: u32, size: u64, at: Vec<(u64, u64)> }
+
+/// Every file of a disk with HFS+: all leaves of the catalog, one after the other.
+fn volume_of(disk: [u8]) -> Option<Disc> fails { Wrong } {
+    let head = part(disk, 1024, 512)?
+    let block = be_at(head, 40, 4)?
+    let catalog = (fork_of(disk, block, extents(head, 272)?, be_at(head, 272, 8)?)?)?
+    let node = be_at(catalog, 32, 2)?
+    if node < 512 { return .None }
+    let folders: Map<u64, (u64, str)> = Map.new()
+    let files: Vec<Listed> = []
+    let (next, seen) = (be_at(catalog, 24, 4)?, 0u64)
+    while next != 0 {
+        seen += 1
+        let n = part(catalog, next * node, node)?
+        // A ring of nodes would never end.
+        if seen > catalog.len() / node || n[8] != 255 { return .None }
+        for i in 0..be_at(n, 10, 2)? {
+            let at = be_at(n, node - 2 * (i + 1), 2)?
+            let row = part(n, at, node - at)?
+            let long = be_at(row, 6, 2)?
+            let units: Vec<u16> = []
+            for k in 0..long { units.push(be_at(row, 8 + 2 * k, 2)?.to_u16()) }
+            let name = std.utf16.utf16_to_utf8_lossy(units).replace("/", ":")
+            let parent = be_at(row, 2, 4)?
+            let from = at + 2 + be_at(row, 0, 2)?
+            match be_at(n, from, 2)? {
+                1 => folders.insert(be_at(n, from + 8, 4)?, (parent, name))
+                2 => {
+                    if be_at(n, from + 41, 1)? & 0x20 != 0 { fail unread("has files that the file system compressed") }
+                    if part(n, from + 48, 8)? == b"hlnkhfs+" { fail unread("has files with several names") }
+                    files.push(Listed { parent, name, mode: be_at(n, from + 42, 2)?.to_u32(), size: be_at(n, from + 88, 8)?, at: extents(n, from + 88)? })
+                }
+                // The way back from a number to its name.
+                _ => {}
+            }
+        }
+        next = be_at(n, 0, 4)?
+    }
+    let d = Disc { name: match folders.get_view(2) { .Some(top) => top.1.clone(), .None => "" }, files: [] }
+    let sum = 0u64
+    for f in files {
+        let path = f.name.clone()
+        let (up, deep) = (f.parent, 0u64)
+        while up != 2 {
+            let above = folders.get_view(up)?
+            path = "${above.1}/$path"
+            up = above.0
+            deep += 1
+            if deep > 200 { return .None }
+        }
+        // What the Mac keeps for itself.
+        if path.starts_with(".") || path.starts_with("\0") { continue }
+        sum += f.size
+        if sum > MOST_READ { return .None }
+        let data = (fork_of(disk, block, f.at, f.size)?)?
+        let kind = f.mode & 0o170000
+        d.files.push(if kind == 0o120000 { Found { path, link: .Some(std.text.from_utf8_lossy(data)), mode: f.mode & 0o777 } } else { Found { path, mode: f.mode & 0o777, data } })
+    }
+    .Some(d)
+}
+
+/// The eight places that are named beside the size of a file.
+fn extents(b: [u8], fork: u64) -> Option<Vec<(u64, u64)>> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..8 { out.push((be_at(b, fork + 16 + 8 * i, 4)?, be_at(b, fork + 20 + 8 * i, 4)?)) }
+    .Some(out)
+}
+
+fn fork_of(disk: [u8], block: u64, at: Vec<(u64, u64)>, size: u64) -> Option<Vec<u8>> fails { Wrong } {
+    let out: Vec<u8> = []
+    if size > disk.len { return .None }
+    for a in at {
+        let left = size - out.len()
+        if left == 0 { break }
+        out.push_bytes(part(disk, a.0 * block, std.num.min(left, a.1 * block))?)
+    }
+    if out.len() < size { fail unread("has a file in more than eight pieces") }
+    .Some(out)
+}

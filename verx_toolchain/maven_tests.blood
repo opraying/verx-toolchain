@@ -1,0 +1,39 @@
+namespace verx_toolchain
+
+fn line_for(name: str, packing: str, shop: str, text: str) -> str { "$name\t$packing\t$shop\t${sum(text)}\n" }
+
+test "the libraries of all packages, each once and by name, from their two repositories" {
+    let one = "# why\n${line_for("com.x.y:zeta:1.0", "jar", "central", "z")}${line_for("com.x.y:alpha:2.0", "aar", "google", "a")}"
+    let all = libraries_of([("one", one), ("two", line_for("com.x.y:alpha:2.0", "aar", "google", "a"))], "/kept")?
+    assert [l.file.url.clone() for l in all] == ["https://dl.google.com/dl/android/maven2/com/x/y/alpha/2.0/alpha-2.0.aar", "https://repo.maven.apache.org/maven2/com/x/y/zeta/1.0/zeta-1.0.jar"]
+    assert all[0].file.path == "/kept/maven/google/com/x/y/alpha/2.0/alpha-2.0.aar" && !all[0].jar && all[1].jar
+}
+
+/// Why a list with this line is refused beside another one.
+fn said(line: str) -> str { try { let _ = libraries_of([("here", line_for("com.x:a:1", "aar", "google", "a")), ("there", line.clone())], "/kept")?; "" } catch { t => t.what } }
+
+test "a list that leads elsewhere, or to two versions, is refused" {
+    for line in [line_for("com.x:../a:1", "aar", "google", "a"), line_for("com..x:a:1", "aar", "google", "a"), line_for("com.x:b:1/2", "aar", "google", "a"), line_for("com.x:b", "aar", "google", "a"), line_for("com.x:b:1", "apk", "google", "a"), line_for("com.x:b:1", "aar", "https://x.example", "a"), "com.x:b:1\taar\tgoogle\tabc"] {
+        assert said(line).starts_with("there has a line that names no library")
+    }
+    assert said(line_for("com.x:a:2", "aar", "google", "b")).starts_with("com.x:a:1 and com.x:a:2 are both asked for")
+    assert said(line_for("com.x:a:1", "aar", "google", "other")).contains("two sums")
+}
+
+test "a library is fetched once, and one that is not what it was is not taken" {
+    provide { std.sys.MemFs(), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/dl/android/maven2/com/x/a/1/a-1.aar", 200, "a")
+        let files = [l.file.clone() for l in libraries_of([("here", line_for("com.x:a:1", "aar", "google", "a"))], "/kept")?]
+        bring(files, "/kept")?
+        bring(files, "/kept")?
+        assert std.sys.Fs.read_text(files[0].path)? == "a" && http.ClientStubCtrl.request_count() == 1
+        // Somebody changed it, and the net has another one too.
+        std.sys.Fs.write(files[0].path, std.bytes.of_str("b"))?
+        http.ClientStubCtrl.on_get("/dl/android/maven2/com/x/c/1/c-1.aar", 200, "other")
+        let wrong = [l.file.clone() for l in libraries_of([("here", line_for("com.x:c:1", "aar", "google", "c"))], "/kept")?]
+        bring(files, "/kept")?
+        assert std.sys.Fs.read_text(files[0].path)? == "a"
+        let why = try { bring(wrong, "/kept")?; "" } catch { t => t.what }
+        assert why.starts_with("the app needs com.x:c:1, and it cannot be fetched: ") && why.contains("SHA-256") && !std.sys.Fs.exists(wrong[0].path)?
+    }
+}

@@ -1,0 +1,157 @@
+/// The server of an app as Wasm, for Node, Bun and Cloudflare: see docs/GUEST_SERVERS.md. What answers is the same as in the program of server.blood; who listens is another.
+namespace verx
+
+@derive(Eq)
+enum JsHost { Node, Bun, Cloudflare }
+
+fn JsHost.word(h: JsHost) -> str { match h { .Node => "node", .Bun => "bun", .Cloudflare => "cloudflare" } }
+fn JsHost.name(h: JsHost) -> str { "server-${h.word()}" }
+/// Node takes a file for a module by its ending, and wrangler looks for the name that its file has.
+fn JsHost.file(h: JsHost, c: verx_config.Config) -> str { match h { .Node => "${server_file(c)}.mjs", .Bun => "${server_file(c)}.js", .Cloudflare => "worker.js" } }
+fn host_named(word: str) -> Option<JsHost> { for h in [JsHost.Node, JsHost.Bun, JsHost.Cloudflare] { if h.name() == word { return .Some(h) } }; .None }
+
+/// The files in TypeScript that the app names, each with its host.
+fn starts_of(hosts: verx_config.Hosts) -> Vec<(JsHost, str)> {
+    let out: Vec<(JsHost, str)> = []
+    if hosts.node is .Some(f) { out.push((JsHost.Node, f.clone())) }
+    if hosts.bun is .Some(f) { out.push((JsHost.Bun, f.clone())) }
+    if hosts.cloudflare is .Some(f) { out.push((JsHost.Cloudflare, f.clone())) }
+    out
+}
+
+fn start_for(p: Project, h: JsHost) -> (str, str) fails { Failed } {
+    let hosts = p.config.server.hosts.clone() ?? fail Failed { text: "the app has no server for ${h.word()}", hint: "\"server.hosts\" names the package that is it as Wasm, and for ${h.word()} the file in TypeScript that begins there", usage: true }
+    for (one, file) in starts_of(hosts) { if one == h { return (hosts.guest.clone(), file.clone()) } }
+    fail Failed { text: "\"server.hosts\" has nothing for ${h.word()}", hint: "it needs the file in TypeScript that begins there, such as \"${h.word()}\": \"cmd/${h.word()}/main.ts\"", usage: true }
+}
+
+/// One Wasm for all hosts.
+fn make_server_guest(m: Manner, p: Project, release: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    let hosts = p.config.server.hosts.clone() ?? fail Failed { text: "the app has no \"server.hosts\"", usage: true }
+    let folder = whole(p.folder)?
+    let at = beside(folder, hosts.guest)
+    let package = package_in(at)
+    if package.is_empty() { fail Failed { text: "\"server.hosts.guest\" is ${hosts.guest}, but there is no package in that folder" } }
+    let (workspace, _) = workspace_of(whole(at)?)?
+    m.step("server: making app.wasm of $package")
+    let work = "$folder/.verx/server-guest"
+    let made = try { verx_guest.make_server(workspace, package, guest_tools()?, verx_toolchain.find_js("bun")?, work, "$work/app.wasm")? } catch {
+        verx_guest.Troubles { all } => fail troubles(all)
+        verx_toolchain.Trouble { what, fix } => fail trouble(verx_toolchain.Trouble { what, fix })
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+    m.step("server: app.wasm, ${made.size} bytes, asks its host for ${std.text.join(verx_guest.services(made.needs), ", ")}")
+    if !made.may.is_empty() { m.step("server: it can do without ${std.text.join(verx_guest.services(made.may), ", ")}") }
+    for n in made.notes { m.step("server: $n") }
+    if release { m.step("server: the names for `verx symbolize` are in ${keep_guest_names(folder, made.path, made.symbols)?}") }
+    made.path
+}
+
+/// How bun makes one file of all that the start of a host needs. The Wasm stays a file beside it, and what only Cloudflare has is found there.
+fn bundle_words(h: JsHost, from: str, to: str, release: bool) -> Vec<str> {
+    let words: Vec<str> = ["build", from.clone(), "--target", match h { .Node => "node", .Bun => "bun", .Cloudflare => "browser" }, "--format", "esm", "--external", "*.wasm", "--outfile", to.clone()]
+    if h == .Cloudflare { words.append_cloned(["--external", "cloudflare:*", "--external", "node:*"]) }
+    if release { words.push("--minify") }
+    words
+}
+
+/// The folder with all that the host needs: the file it starts, the Wasm and what else the server reads. Nothing of an earlier time stays in it.
+fn make_host(m: Manner, p: Project, h: JsHost, wasm: str, release: bool, to: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    let (_, start) = start_for(p, h)?
+    let from = beside(whole(p.folder)?, start)
+    if !there(from) { fail Failed { text: "\"server.hosts.${h.word()}\" is $start, but there is no such file" } }
+    m.step("${h.name()}: making ${h.file(p.config)} of $start")
+    let bun = verx_toolchain.find_js("bun") catch { t => fail trouble(t) }
+    try {
+        if there(to) { std.sys.Fs.remove_tree(to)? }
+        std.sys.Fs.make_dir_all(to)?
+    } catch { e => fail unwritten(e) }
+    let line: Vec<str> = [bun]
+    line.append_move(bundle_words(h, from, "$to/${h.file(p.config)}", release))
+    let _ = told_by(line)?
+    try {
+        std.sys.Fs.write_atomic("$to/app.wasm", std.sys.Fs.read(wasm)?)?
+        // What Cloudflare is to give the Worker is the app's to say; its "main" is worker.js.
+        if h == .Cloudflare {
+            for name in ["wrangler.jsonc", "wrangler.toml"] {
+                let beside_it = std.path.join(std.path.parent(from) ?? "/", name)
+                if there(beside_it) { std.sys.Fs.write_atomic("$to/$name", std.sys.Fs.read(beside_it)?)? }
+            }
+        }
+    } catch { e => fail unwritten(e) }
+}
+
+fn pack_hosts(m: Manner, p: Project, hosts: [JsHost], only: Option<str>, release: bool, out: str) -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    let made: Vec<(str, str)> = []
+    if hosts.is_empty() { return made }
+    let formats = server_formats(p.config, only)?
+    // Before the work begins.
+    for h in hosts { let _ = start_for(p, h)? }
+    for a in p.config.server.assets { if !there(beside(p.folder, a)) { fail Failed { text: "\"server.assets\" names $a, but there is no such file" } } }
+    let wasm = make_server_guest(m, p, release)?
+    for h in hosts {
+        let folder = "$out/${h.name()}"
+        let whole_at = "$folder/${server_file(p.config)}"
+        make_host(m, p, h, wasm, release, whole_at)?
+        // Cloudflare's tools take a folder.
+        if h == .Cloudflare || formats.contains("program") {
+            if h != .Cloudflare && !p.config.server.assets.is_empty() { m.step("${h.name()}: the folder is without the files of \"server.assets\"; the tar.gz has them") }
+            made.push((h.name(), whole_at.clone()))
+        }
+        if h != .Cloudflare && formats.contains("tar.gz") {
+            let stem = "${server_file(p.config)}-${p.config.app.version}-${h.word()}"
+            // It is started in this folder, so the files that it reads are there too.
+            try {
+                let t = bundles.Tree.new()
+                t.collect(stem, whole_at)?
+                for a in p.config.server.assets { t.collect("$stem/$a", beside(p.folder, a))? }
+                t.write_tar_gz("$folder/$stem.tar.gz")?
+            } catch { w => fail wrong(w) }
+            made.push((h.name(), "$folder/$stem.tar.gz"))
+        }
+        if h == .Cloudflare && !there("$whole_at/wrangler.jsonc") && !there("$whole_at/wrangler.toml") { m.step("${h.name()}: there is no wrangler.jsonc beside the file in TypeScript, so what the Worker is given has to be said when it is put up") }
+        let names = needed_at(p.config, h)
+        if !names.is_empty() { m.step("${h.name()}: where it runs, its environment has to have ${std.text.join(names, ", ")}${if h == .Cloudflare { "; its other settings and what is bound to it are in the file in TypeScript" } else { "" }}") }
+    }
+    made
+}
+
+fn needed_there(c: verx_config.Config) -> Vec<str> {
+    let names = [e.key.clone() for e in c.server.env]
+    for s in c.server.secrets { names.push(s.clone()) }
+    names
+}
+
+/// A Worker has no port and no folder: of what a program is told it needs the secrets alone.
+fn needed_at(c: verx_config.Config, h: JsHost) -> Vec<str> { if h == .Cloudflare { [s.clone() for s in c.server.secrets] } else { needed_there(c) } }
+
+/// Runs it here with node or bun, as `run_server` runs the program.
+fn run_host(m: Manner, o: RunArgs, h: JsHost) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    if o.device is .Some(_) { fail Failed { text: "a server runs on this machine, not on a device", usage: true } }
+    if h == .Cloudflare { fail Failed { text: "verx does not run a Worker", hint: "verx pack -t server-cloudflare makes its folder, and wrangler dev runs that; server-node runs the same Wasm here", usage: true } }
+    let p = Project.open(o.place)?
+    has_secrets(p.config)?
+    let _ = start_for(p, h)?
+    let js = verx_toolchain.find_js(h.word()) catch { t => fail trouble(t) }
+    let folder = whole(p.folder)?
+    let at = if o.no_build { "$folder/dist/${h.name()}/${server_file(p.config)}" } else { "$folder/.verx/${h.name()}" }
+    if o.no_build {
+        if !there("$at/${h.file(p.config)}") { fail Failed { text: "there is no $at", hint: "verx pack -f program -t ${h.name()} makes it", usage: true } }
+    } else { make_host(m, p, h, make_server_guest(m, p, o.release)?, o.release, at)? }
+    let words: Vec<str> = ["$at/${h.file(p.config)}"]
+    words.append_cloned(o.words)
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail unwritten(e) }
+    defer { signals.close() ?? () }
+    let child = open_server(p, js, words, true)?
+    m.step("the server of ${p.config.app.name} runs in ${h.word()}; Ctrl-C ends it")
+    attend(move child, signals)?
+}
+
+/// What `server.hosts` names is there.
+fn Findings.hosts(mut f: Findings, p: Project) needs { std.sys.Fs } {
+    let hosts = p.config.server.hosts.clone() ?? return
+    if there(beside(p.folder, "${hosts.guest}/package.blood")) { f.ok("server", "as Wasm: ${hosts.guest}") } else { f.error("server", "\"server.hosts.guest\" is ${hosts.guest}, but there is no package in that folder", "it needs a package.blood") }
+    for (h, file) in starts_of(hosts) {
+        if there(beside(p.folder, file)) { f.ok("server", "${h.word()}: $file") } else { f.error("server", "\"server.hosts.${h.word()}\" is $file, but there is no such file", "") }
+    }
+}

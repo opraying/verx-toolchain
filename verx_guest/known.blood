@@ -1,0 +1,160 @@
+/// What Blood knows of the packages that an app is made of. `Known.load` asks it, everything else only looks at the answer.
+namespace verx_guest
+
+pub struct Package {
+    pub name: str
+    pub deps: Vec<str> = []
+    /// Where it lies, without links on the way.
+    pub folder: str = ""
+    pub caps: Vec<str> = []
+    pub allow_ffi: bool = false
+    /// Paths as seen from its folder, with slashes.
+    pub sources: Vec<Source> = []
+    /// The folder as seen from the workspace; of a package from elsewhere, its name.
+    pub shown: str = ""
+}
+
+pub struct Known {
+    pub packages: Vec<Package>
+    /// Names that Blood does not know, and what it said.
+    pub strange: Vec<(str, str)> = []
+}
+
+pub fn Known.find(k: Known, name: str) -> Option<Package> { for p in k.packages { if p.name == name { return .Some(p.clone()) } }; .None }
+
+/// All packages that this one leads to, each with the shortest way there. Itself first.
+pub fn Known.ways(k: Known, name: str) -> Vec<Vec<str>> {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..k.packages.len() { index.insert(k.packages[i].name.clone(), i) }
+    let seen: Map<str, bool> = Map.new()
+    seen.insert(name.clone(), true)
+    let out: Vec<Vec<str>> = [[name.clone()]]
+    let at: u64 = 0
+    while at < out.len() {
+        let way = out[at].clone()
+        at += 1
+        let i = index.lookup(way[way.len() - 1]) ?? continue
+        for d in k.packages[i].deps {
+            if seen.contains(d) { continue }
+            seen.insert(d.clone(), true)
+            let on = way.clone()
+            on.push(d.clone())
+            out.push(on)
+        }
+    }
+    out
+}
+
+fn end_of(way: Vec<str>) -> str { way[way.len() - 1].clone() }
+fn arrows(way: Vec<str>) -> str { std.text.join(way, " -> ") }
+
+/// The names of all of them.
+pub fn Known.inside(k: Known, name: str) -> Vec<str> { [end_of(w) for w in k.ways(name)] }
+
+/// The services of a package that can be on the other side of a line.
+fn Known.services(k: Known, name: str) -> Vec<str> {
+    let p = k.find(name) ?? return []
+    let out: Vec<str> = []
+    for s in p.sources { for w in crossing_services(s.text) { let whole = "$name.$w"; if !out.contains(whole) { out.push(whole) } } }
+    out.sort()
+    out
+}
+
+/// The package that something with this whole name is in.
+fn Known.owner(k: Known, whole: str) -> Option<Package> {
+    let best: Option<Package> = .None
+    let most: u64 = 0
+    for p in k.packages { if p.name.len() >= most && whole.starts_with("${p.name}.") { most = p.name.len(); best = .Some(p.clone()) } }
+    best
+}
+
+/// Where the source calls an operation without `S.Try`, in the packages of a guest. Also places that the compiler left out.
+pub fn Known.places(k: Known, package: str, operation: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let service = service_of(operation)
+    let i = last_dot(service) ?? return out
+    let (of, short, name) = (service[0..i].clone(), service[i + 1..service.len()].clone(), operation[service.len() + 1..operation.len()].clone())
+    for inside in k.inside(package) {
+        let p = k.find(inside) ?? continue
+        for s in p.sources {
+            if s.path.ends_with("_tests.blood") { continue }
+            for n in calls(s.text, of, short, name, p.name == of) { out.push("${p.shown}/${s.path}:$n") }
+        }
+    }
+    out
+}
+
+/// Asks Blood for these packages and, if `deep`, all that they lead to. Reading their sources takes longer than all else.
+pub fn Known.load(workspace: str, blood: str, roots: Vec<str>, sources: bool = true, deep: bool = true) -> Known needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let out = Known { packages: [] }
+    let env = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != ACTIVE]
+    let home = verx_config.slashed(std.sys.Fs.resolve(workspace) catch { _ => fail trouble("there is no $workspace", "The app has to lie in a workspace of Blood") })
+    let seen: Map<str, bool> = Map.new()
+    let now: Vec<str> = []
+    for r in roots { if !seen.contains(r) { seen.insert(r.clone(), true); now.push(r.clone()) } }
+    while !now.is_empty() {
+        let asked = [question(workspace, blood, n, env) for n in now]
+        let told = std.sys.run_batch(asked, 8) catch { _ => fail trouble("$blood does not start", "Install Blood, or say where it is") }
+        let next: Vec<str> = []
+        for i in 0..now.len() {
+            match read_info(told[i].stdout, home) {
+                .None => out.strange.push((now[i].clone(), told[i].stdout.trim().clone()))
+                .Some(found) => {
+                    let p = found.clone()
+                    if !p.folder.is_empty() { p.folder = verx_config.slashed(std.sys.Fs.resolve(p.folder) ?? p.folder.clone()); if sources { gather(p.folder, "", mut p.sources) } }
+                    for d in p.deps { if deep && !seen.contains(d) { seen.insert(d.clone(), true); next.push(d.clone()) } }
+                    out.packages.push(p)
+                }
+            }
+        }
+        now = next
+    }
+    out
+}
+
+fn question(workspace: str, blood: str, name: str, env: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(blood)
+    c.args = ["pkg", "info", "--json", name.clone()]
+    c.cwd = workspace.clone()
+    c.env = .Some(env.clone())
+    c.stderr = .MergeStdout
+    c
+}
+
+/// What `blood pkg info --json` says of a package.
+fn read_info(text: str, workspace: str) -> Option<Package> {
+    try {
+        let v = std.json.Value.parse(text.trim())?
+        let name = word_at(v, "name") ?? return .None
+        if !flag_at(v, "ok") { return .None }
+        let source = v.get("source")?
+        let ours = (word_at(source, "kind") ?? "") == "workspace"
+        let path = verx_config.slashed(word_at(source, "path") ?? "")
+        let folder = if ours { std.path.join(workspace, path) } else { match word_at(v, "cache_path") { .Some(at) => std.path.join(verx_config.slashed(at), verx_config.slashed(word_at(v, "src") ?? ".")), .None => "" } }
+        .Some(Package { name: name.clone(), deps: words_at(v, "deps"), folder, caps: words_at(v, "caps"), allow_ffi: flag_at(v, "allow_ffi"), shown: if ours { path } else { name } })
+    } catch { _ => .None }
+}
+fn word_at(v: std.json.Value, key: str) -> Option<str> { match v.get(key) catch { _ => return .None } { .Str { value } => .Some(value.clone()), _ => .None } }
+fn flag_at(v: std.json.Value, key: str) -> bool { match v.get(key) catch { _ => return false } { .Bool { value } => value, _ => false } }
+fn words_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let there = v.get(key) catch { _ => return out }
+    if there is .List { items } { for i in 0..items.len() { if items[i] is .Str { value } { out.push(value.clone()) } } }
+    out
+}
+
+/// All sources below a folder, in the order of their names.
+fn gather(folder: str, under: str, mut into: Vec<Source>) needs { std.sys.Fs } {
+    let there = std.sys.Fs.list(if under.is_empty() { folder.clone() } else { std.path.join(folder, under) }) catch { _ => return }
+    let names = [(e.name.clone(), e.kind is .Dir) for e in there]
+    names.sort()
+    for (name, is_folder) in names {
+        if name.starts_with(".") { continue }
+        let path = if under.is_empty() { name.clone() } else { "$under/$name" }
+        if is_folder { gather(folder, path, mut into) }
+        else if name.ends_with(".blood") {
+            let text = std.sys.Fs.read(std.path.join(folder, path)) catch { _ => continue }
+            into.push(Source { path, text: std.text.from_utf8_lossy(text.view_of()) })
+        }
+    }
+}

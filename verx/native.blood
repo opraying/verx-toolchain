@@ -1,0 +1,150 @@
+/// What the packages of an app bring into its Info.plist, its entitlements and its privacy manifest: each says it in its `native.json`.
+namespace verx
+
+/// A package that says something, and what.
+struct Bringer { name: str, says: verx_config.Native }
+
+/// What all packages together bring to an app for one system.
+struct Joined {
+    /// Keys of Info.plist with the sentence of the app.
+    usage: Vec<verx_config.Pair> = []
+    entitlements: Vec<str> = []
+    background: Vec<str> = []
+    privacy: Vec<verx_config.Access> = []
+    /// Keys that the app says nothing for: the word it is to be said under, and who asks.
+    missing: Vec<(str, str, str)> = []
+    /// What is written, and because of whom.
+    because: Vec<(str, Vec<str>)> = []
+    /// Words of the app that no package reacts to.
+    idle: Vec<str> = []
+}
+
+fn Joined.note(mut j: Joined, what: str, by: str) {
+    for i in 0..j.because.len() {
+        if j.because[i].0 != what { continue }
+        if !j.because[i].1.contains(by) { j.because[i].1.push(by.clone()) }
+        return
+    }
+    j.because.push((what.clone(), [by.clone()]))
+}
+
+/// The packages in these folders that have the file.
+fn bringers(folders: [str]) -> Vec<Bringer> needs { std.sys.Fs } fails { Failed } {
+    let out: Vec<Bringer> = []
+    for f in folders {
+        let at = "$f/native.json"
+        if !there(at) { continue }
+        let text = try { std.sys.Fs.read_text(at)? } catch { _ => fail Failed { text: "$at cannot be read as text" } }
+        out.push(Bringer { name: package_in(f), says: try { verx_config.read_native(text)? } catch { w => fail Failed { text: "$at: ${w.text}" } } })
+    }
+    out
+}
+
+/// The folders of all packages that the app for this system is made of. Its tests bring nothing, and neither do its guests: what they
+/// can do, the program does for them.
+fn program_folders(p: Project, t: verx_toolchain.Target) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
+    let start = whole(beside(whole(p.folder)?, entry_of(p.config.entry, t)?))?
+    let (home, _) = workspace_of(start)?
+    let root = package_in(start)
+    let blood = verx_toolchain.find_blood() catch { e => fail trouble(e) }
+    let known = verx_guest.Known.load(home, blood, [root.clone()], false) catch { e => fail Failed { text: e.what, hint: e.fix } }
+    for (name, said) in known.strange { fail Failed { text: "Blood does not know the package $name", hint: said.clone() } }
+    folders_of(known, [root])
+}
+
+/// The keys that the app writes itself, which are its own business.
+fn own_keys(p: Project, phone: bool) -> Vec<str> needs { std.sys.Fs } fails { Failed } {
+    let c = p.config
+    let out = [w.key.clone() for w in verx_config.allowed(c.capabilities.allow, c.capabilities.reasons).apple_info]
+    if (if phone { c.apple.ios.info_plist } else { c.apple.macos.info_plist }) is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    if (if phone { c.apple.ios.info_plist_merge } else { c.apple.macos.info_plist_merge }) is .Some(name) {
+        let bytes = try { std.sys.Fs.read(beside(p.folder, name))? } catch { e => fail unwritten(e) }
+        let more = try { plist.read(bytes)? } catch { e => fail Failed { text: "$name: ${e.why}" } }
+        if more is .Dict(d) { for k in d.keys() { out.push(k.clone()) } }
+    }
+    out
+}
+
+/// `own` are the keys that the app has already.
+fn join(all: [Bringer], c: verx_config.Capabilities, phone: bool, own: Vec<str>) -> Joined fails { Failed } {
+    let out = Joined {}
+    let used = c.used()
+    let known: Vec<verx_config.Usage> = []
+    let heard: Vec<str> = []
+    for b in all {
+        let asks = b.says.on(if phone { "ios" } else { "macos" }, used)
+        heard.append_move(b.says.words())
+        for u in asks.usage {
+            let before = false
+            for k in known {
+                if k.key != u.key { continue }
+                before = true
+                if k.word != u.word { fail Failed { text: "${b.name} wants ${u.key} explained as \"${u.word}\", and another package as \"${k.word}\"" } }
+            }
+            if !before { known.push(u.clone()) }
+            if own.contains(u.key) { continue }
+            if before { out.note(u.key, b.name); continue }
+            let said: str = ""
+            for r in c.reasons { if r.key == u.word { said = r.value.clone() } }
+            if said.is_empty() { out.missing.push((u.key.clone(), u.word.clone(), b.name.clone())); continue }
+            out.usage.push(verx_config.Pair { key: u.key.clone(), value: said })
+            out.note(u.key, b.name)
+        }
+        for e in asks.entitlements { if !out.entitlements.contains(e) { out.entitlements.push(e.clone()) }; out.note(e, b.name) }
+        for w in asks.background { if !out.background.contains(w) { out.background.push(w.clone()) }; out.note("UIBackgroundModes: $w", b.name) }
+        for a in asks.privacy { add_access(mut out.privacy, a) }
+    }
+    for r in c.reasons { if !heard.contains(r.key) && !c.allow.contains(r.key) { out.idle.push(r.key.clone()) } }
+    out
+}
+
+fn add_access(mut to: Vec<verx_config.Access>, a: verx_config.Access) {
+    for i in 0..to.len() {
+        if to[i].category != a.category { continue }
+        for r in a.reasons { if !to[i].reasons.contains(r) { to[i].reasons.push(r.clone()) } }
+        return
+    }
+    to.push(a.clone())
+}
+
+fn Joined.refuse(j: Joined) fails { Failed } {
+    if j.missing.is_empty() { return }
+    let (key, word, by) = j.missing[0].clone()
+    let lines = ["\"${m.1}\", for ${m.2}" for m in j.missing]
+    fail Failed { text: "$by asks people for something, and the app does not say what for: $key", hint: "write a sentence in \"capabilities.reasons\": { \"$word\": \"…\" }${if lines.len() > 1 { "; missing are ${std.text.join(lines, ", ")}" } else { "" }}" }
+}
+
+/// The app with all this in it. What it says itself stays.
+fn Joined.into(j: Joined, move p: Project, phone: bool, own: Vec<str>) -> Project {
+    let rows: Vec<(str, std.json.Value)> = [(u.key.clone(), std.json.Value.Str { value: u.value.clone() }) for u in j.usage]
+    if !j.background.is_empty() && !own.contains("UIBackgroundModes") { let all: Vec<std.json.Value> = [std.json.Value.Str { value: b.clone() } for b in j.background]; rows.push(("UIBackgroundModes", std.json.Value.List { items: all.items })) }
+    let info = std.json.object()
+    for (key, value) in rows { info.push(key, value) }
+    let more = (move info).finish()
+    let rights = std.json.object()
+    for e in j.entitlements { rights.push(e, std.json.Value.Bool { value: true }) }
+    let may = (move rights).finish()
+    if phone {
+        p.config.apple.ios.info_plist = bundles.merged(more, p.config.apple.ios.info_plist)
+        p.config.apple.ios.entitlements = bundles.merged(may, p.config.apple.ios.entitlements)
+    } else {
+        p.config.apple.macos.info_plist = bundles.merged(more, p.config.apple.macos.info_plist)
+        p.config.apple.macos.entitlements = bundles.merged(may, p.config.apple.macos.entitlements)
+    }
+    p.privacy = [a.clone() for a in j.privacy]
+    p
+}
+
+/// The app for a system of Apple, with what its packages bring. `folders` are theirs, if that is known.
+fn Project.whole_app(p: Project, m: Manner, t: verx_toolchain.Target, folders: Option<Vec<str>>) -> Project needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    let quiet = folders is .Some(_)
+    let all = bringers(match folders { .Some(f) => f.clone(), .None => program_folders(p, t)? })?
+    let phone = t.family() is .Ios
+    let own = own_keys(p, phone)?
+    let j = join(all, p.config.capabilities, phone, own)?
+    j.refuse()?
+    if !quiet {
+        for (what, by) in j.because { m.step("${t.name()}: $what, for ${std.text.join(by, ", ")}") }
+    }
+    j.into(p.clone(), phone, own)
+}

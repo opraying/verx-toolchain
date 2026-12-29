@@ -1,0 +1,103 @@
+/// Names for the addresses in a program: from the table of its names, and the lines of the source if a dSYM has them.
+/// The same is done by `atos`, but only on a Mac.
+namespace signing
+
+/// What is at an address. `past` is how far behind the start of the function; `file` is empty if no line is known.
+@derive(Eq, Show)
+pub struct Spot { pub name: str, pub past: u64, pub file: str = "", pub line: u64 = 0 }
+
+const STARTS: u32 = 0x26
+
+/// What lies at each of these distances from the start of the program with this UUID, as `look` writes it. None where no name is known.
+///
+/// The line is that of the innermost code there: if the compiler put another function into this one, it is in the file of that.
+///
+/// The names come as they stand in the file, without the `_` that C puts before each; those of Swift and C++ are not made readable.
+pub fn names_at(image: [u8], uuid: str, offsets: [u64]) -> Vec<Option<Spot>> fails { SignError } {
+    for s in slices(image)? {
+        let part = image[s.offset..s.offset + s.size]
+        let file = binfmt.parse_macho64(part) ?? (fail bad("a damaged Mach-O file; build it again"))
+        let own = match file.uuid { .Some(u) => dashed(std.enc.hex_str(u)), .None => "" }
+        if own == uuid { return places(part, file, offsets) ?? (fail bad("its table of names is damaged; build it again")) }
+    }
+    fail bad("nothing in it has the UUID $uuid")
+}
+
+/// Every function that has a name: where it is, and where in the file the name is.
+struct Named { at: u64, section: u64, text: u64 }
+
+fn places(image: [u8], file: binfmt.Mach64File, offsets: [u64]) -> Option<Vec<Option<Spot>>> {
+    let base = binfmt.segment_by_name(file, "__TEXT")?.vmaddr
+    let out: Vec<Option<Spot>> = Vec.new()
+    let named: Vec<Named> = []
+    if file.symtab is .Some(t) {
+        let rows = binfmt.span(image, t.symoff.to_u64(), t.nsyms.to_u64() * binfmt.NLIST64_LEN)?
+        for i in 0..t.nsyms.to_u64() {
+            let at = i * binfmt.NLIST64_LEN
+            let kind = rows[at + 4]
+            // Marks for debuggers, and names of other libraries, have no place here.
+            if kind & binfmt.N_STAB != 0 || kind & binfmt.N_TYPE != binfmt.N_SECT { continue }
+            named.push(Named { at: std.bytes.load_u64_le(rows, at + 8), section: rows[at + 5].to_u64(), text: t.stroff.to_u64() + binfmt.u32_le(rows, at)?.to_u64() })
+        }
+    }
+    // Of two names for one place the one whose text comes first counts.
+    named.sort_by { (a: Named, b: Named) -> Ordering => if a.at == b.at { b.text.cmp(a.text) } else { a.at.cmp(b.at) } }
+    let starts = starts_of(image, file, base)
+    for o in offsets {
+        let address = base + o
+        let section: u64 = 0
+        for i in 0..file.sections.len() { let s = file.sections[i]; if address >= s.addr && address - s.addr < s.size { section = i + 1 } }
+        let n = behind(named.len(), { i => named[i].at <= address })
+        if section == 0 || n == 0 || named[n - 1].section != section { out.push(.None); continue }
+        let found = named[n - 1]
+        // A program without most of its names still says where functions begin. Then the last name is that of another one.
+        let k = behind(starts.len(), { i => starts[i] <= address })
+        if k > 0 && starts[k - 1] > found.at { out.push(.None); continue }
+        let name = text_from(image, found.text)
+        if name.starts_with("_") { name = name[1..].clone() }
+        out.push(.Some(Spot { name, past: address - found.at }))
+    }
+    if binfmt.section_by_name(file, "__DWARF", "__debug_line") is .Some(s) { lines(binfmt.span(image, s.offset.to_u64(), s.size)?, base, offsets, mut out) }
+    .Some(out)
+}
+
+/// How many of the first `n` it is true for, if it is for no other.
+fn behind(n: u64, holds: (u64) -> bool) -> u64 {
+    let (from, to) = (0u64, n)
+    while from < to {
+        let mid = from + (to - from) / 2
+        if holds(mid) { from = mid + 1 } else { to = mid }
+    }
+    from
+}
+
+/// Where functions begin, each written as the distance from the last. Empty if the program does not say.
+fn starts_of(image: [u8], file: binfmt.Mach64File, base: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = command_at(image, file, STARTS) ?? (return out)
+    let list = binfmt.span(image, (binfmt.u32_le(image, at + 8) ?? 0).to_u64(), (binfmt.u32_le(image, at + 12) ?? 0).to_u64()) ?? (return out)
+    let c = binfmt.SpanCursor.new(list)
+    let here = base
+    while binfmt.read_uleb128(mut c) is .Some(more) && more != 0 {
+        here += more
+        out.push(here)
+    }
+    out
+}
+
+/// Adds the lines. One part of the program after the other, since all of them at once take more memory than there is.
+fn lines(section: [u8], base: u64, offsets: [u64], mut out: Vec<Option<Spot>>) {
+    let at = 0u64
+    while binfmt.u32_le(section, at) is .Some(n) {
+        let unit = binfmt.span(section, at + 4, n.to_u64()) ?? return
+        at += 4 + n.to_u64()
+        // Of a form that is not known here, such as DWARF 5: then the names have to do.
+        let program = binfmt.parse_line_program(unit) ?? continue
+        let one: Vec<binfmt.LineProgram> = [program]
+        for i in 0..offsets.len {
+            if out[i] is .Some(place) && place.file.is_empty() && binfmt.line_for_address(one, base + offsets[i]) is .Some(hit) {
+                out[i] = .Some(Spot { name: place.name.clone(), past: place.past, file: hit.path.clone(), line: hit.line })
+            }
+        }
+    }
+}

@@ -1,0 +1,103 @@
+/// What was packed, by us and by the tools of the system, comes out again as it went in.
+namespace bundles
+
+fn in_disk(dir: str) -> Tree fails { Wrong } {
+    let t = Tree.new()
+    t.text("Notes.app/Contents/MacOS/notes", "#!/bin/sh\necho it runs\n", PROGRAM)?
+    t.bytes("Notes.app/Contents/Resources/large", [(i * i >> 7).to_u8() for i in 0..2300001u64])?
+    t.text("Notes.app/Contents/Resources/none", "")?
+    t.link("Notes.app/Contents/run", "MacOS/notes")?
+    // More than one node of the catalog holds.
+    for i in 0..60 { t.text("Notes.app/Contents/Resources/many/a file with a long name, so that few are in one node, number $i", "$i $dir")? }
+    t
+}
+
+/// What is not as in the tree, or not in it.
+fn differs(t: Tree, all: Vec<Found>, above: str = "") -> Vec<str> {
+    let out: Vec<str> = []
+    let count = 0u64
+    for i in t.items() { if !(i.source is .Folder) { count += 1 } }
+    if count != all.len() { out.push("$count and ${all.len()} files") }
+    for f in all {
+        let path = f.path[above.len()..].clone()
+        let same = match t.find(path) {
+            .Some(i) => match i.source {
+                .Bytes { data } => data == f.data && f.link is .None && f.mode == i.mode
+                .Link { to } => f.link == .Some(to.clone())
+                .File { .. } | .Folder => false
+            }
+            .None => false
+        }
+        if !same { out.push(path) }
+    }
+    out
+}
+
+fn refuses(b: [u8], how: str) -> str {
+    try {
+        let _ = if how == "zip" { read_zip(b)?.len() } else if how == "gz" { read_tar_gz(b)?.len() } else if how == "deb" { read_deb(b)?.files.len() } else { read_dmg(b)?.files.len() }
+        ""
+    } catch { w => w.text.clone() }
+}
+
+test "every kind of package is read as it was written" {
+    provide { std.sys.MemFs } {
+        let t = in_disk("x")?
+        t.write_dmg("Notes 1.4", "/a.dmg")?
+        let d = read_dmg(std.sys.Fs.read("/a.dmg")?)?
+        assert d.name == "Notes 1.4"
+        let own: Vec<Found> = [Found { path: f.path.clone(), link: match f.link { .Some(l) => .Some(l.clone()), .None => .None }, mode: f.mode, data: f.data.clone() } for f in d.files if f.path != "Applications"]
+        assert own.len() + 1 == d.files.len() && differs(t, own).is_empty()
+
+        let s = small()?
+        s.write_zip("/a.zip")?
+        s.write_tar_gz("/a.tar.gz")?
+        s.write_deb(deb(), "/a.deb")?
+        assert differs(s, read_zip(std.sys.Fs.read("/a.zip")?)?).is_empty()
+        assert differs(s, read_tar_gz(std.sys.Fs.read("/a.tar.gz")?)?).is_empty()
+        let u = read_deb(std.sys.Fs.read("/a.deb")?)?
+        assert differs(s, u.files).is_empty() && u.version == "2.0" && u.members == ["debian-binary", "control.tar.gz", "data.tar.gz"]
+        assert u.says("Package") == deb().package && u.says("Architecture") == deb().arch && u.says("None").is_empty()
+
+        // Cut off anywhere it is refused, and nothing is read outside of it.
+        for name in ["/a.zip zip", "/a.tar.gz gz", "/a.deb deb"] {
+            let words = name.split(" ")
+            let b = std.sys.Fs.read(words[0])?
+            for i in 0..40u64 { assert !refuses(b.view_of()[0..b.len() * i / 40], words[1]).is_empty() }
+        }
+        let b = std.sys.Fs.read("/a.dmg")?
+        for i in 0..8u64 { assert !refuses(b.view_of()[0..b.len() * i / 8], "dmg").is_empty() }
+        // With the end of the whole, but not all before it.
+        let cut = b.view_of()[0..b.len() / 2].to_vec()
+        cut.push_bytes(b.view_of()[b.len() - 512..b.len()])
+        assert refuses(cut, "dmg").contains("damaged")
+    }
+}
+
+test "tar and zip pack, and we read it" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc } { provide { Disk.Live } {
+        let dir = std.os.temp_dir("tmp", "bundles-read")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let t = in_disk(dir)?
+        t.write_to("$dir/disk")?
+        assert shell("cd \"$$1/disk\"; COPYFILE_DISABLE=1 tar czf ../a.tar.gz Notes.app; zip -qry ../a.zip Notes.app", dir) == ""
+        assert differs(t, read_tar_gz(std.sys.Fs.read("$dir/a.tar.gz")?)?).is_empty()
+        assert differs(t, read_zip(std.sys.Fs.read("$dir/a.zip")?)?).is_empty()
+    } }
+}
+
+test "a disk image of hdiutil is read, or it is said why not" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.os.Libc } { provide { Disk.Live } {
+        let dir = std.os.temp_dir("tmp", "bundles-disk")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let t = in_disk(dir)?
+        t.write_to("$dir/disk")?
+        assert shell("cd \"$$1\"; hdiutil create -quiet -srcfolder disk -volname Notes -fs HFS+ -format UDZO a.dmg; hdiutil convert -quiet a.dmg -format ULFO -o b.dmg; hdiutil create -quiet -srcfolder disk -fs APFS -format UDZO c.dmg", dir) == ""
+        let d = read_dmg(std.sys.Fs.read("$dir/a.dmg")?)?
+        assert d.name == "Notes" && differs(t, d.files).is_empty()
+        assert refuses(std.sys.Fs.read("$dir/b.dmg")?, "dmg").contains("compressed with LZFSE")
+        assert refuses(std.sys.Fs.read("$dir/c.dmg")?, "dmg").contains("APFS")
+    } }
+}

@@ -1,0 +1,152 @@
+namespace bundles
+
+fn zip_of(files: [(str, str)]) -> Vec<u8> needs { std.sys.Fs } fails { Wrong, std.sys.IoError } {
+    let t = Tree.new()
+    for (path, text) in files { t.text(path, text)? }
+    t.write_zip("/made.zip")?
+    std.sys.Fs.read("/made.zip")?
+}
+
+fn says(inner: str) -> str { "<manifest xmlns:android=\"$ANDROID\" xmlns:tools=\"$TOOLS\" package=\"com.x.lib\">$inner</manifest>" }
+
+fn library(name: str, manifest: str) -> AndroidLibrary needs { std.sys.Fs } fails { Wrong, std.sys.IoError } { AndroidLibrary.open(name, false, zip_of([("AndroidManifest.xml", manifest.clone())])?)? }
+
+const APP: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"org.example.tea\">
+  <uses-permission android:name=\"p.NET\"/>
+  <application android:label=\"Tea &amp; more\"
+      android:theme=\"t\">
+    <service android:name=\"s.One\" android:exported=\"false\"/>
+  </application>
+</manifest>
+"
+
+/// Merges one library after a first one, and answers why that does not go.
+fn unmerged(inner: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = merged_manifest(APP, "org.example.tea", 28, [library("a:first:1", says("<application><service android:name=\"s.Two\" android:exported=\"false\"><meta-data android:name=\"m\" android:value=\"1\"/></service></application>"))?, library("b:second:2", says(inner))?])?
+        ""
+    } catch { Wrong { text } => text, std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind } }
+}
+
+// What scripts/android.py writes for the same three manifests, by hand from Python's ElementTree.
+test "manifests of libraries go into that of the app, line by line as scripts/android.py writes it" {
+    provide { std.sys.MemFs } {
+        let first = library("a:first:1", says("
+  <!-- why --><uses-sdk android:minSdkVersion=\"21\"/>
+  <uses-permission android:name=\"p.NET\"/><uses-permission android:name=\"$${applicationId}.OWN\"/>
+  <queries><package android:name=\"q.One\"/></queries>
+  <application android:appComponentFactory=\"f\">
+    <activity android:name=\"a.Hidden\" tools:ignore=\"x\">
+    </activity>
+    <provider android:name=\"i.Start\" android:authorities=\"$${applicationId}.start\" tools:node=\"merge\"><meta-data android:name=\"m.One\" android:value=\"v\"/></provider>
+    <service android:name=\"g.Gone\" tools:node=\"remove\"/>
+  </application>
+"))?
+        let second = library("b:second:2", says("<queries><package android:name=\"q.Two\"/></queries><application><provider android:name=\"i.Start\" android:authorities=\"$${applicationId}.start\"><meta-data android:name=\"m.One\" android:value=\"v\"/><meta-data android:name=\"m.Two\" android:value=\"v\"/></provider></application>"))?
+        assert merged_manifest(APP, "org.example.tea", 28, [first, second])? == "<?xml version='1.0' encoding='utf-8'?>
+<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"org.example.tea\">
+  <uses-permission android:name=\"p.NET\" />
+  <application android:label=\"Tea &amp; more\" android:theme=\"t\">
+    <service android:name=\"s.One\" android:exported=\"false\" />
+    <activity android:name=\"a.Hidden\">
+    </activity>
+    <provider android:name=\"i.Start\" android:authorities=\"org.example.tea.start\">
+      <meta-data android:name=\"m.One\" android:value=\"v\" />
+      <meta-data android:name=\"m.Two\" android:value=\"v\" />
+    </provider>
+  </application>
+  <uses-permission android:name=\"org.example.tea.OWN\" />
+  <queries>
+    <package android:name=\"q.One\" />
+    <package android:name=\"q.Two\" />
+  </queries>
+</manifest>"
+    }
+}
+
+test "what cannot be merged is refused with the library and the reason" {
+    provide { std.sys.MemFs } {
+        assert unmerged("<application><service android:name=\"s.Two\" android:permission=\"p\"/></application>")? == ""
+        assert unmerged("<application><service android:name=\"s.Two\" android:exported=\"true\"/></application>")? == "the library b:second:2 cannot be packed: <service> s.Two has android:exported=\"true\", and the app or another library says \"false\""
+        for (inner, why) in [
+            ("<application><service android:name=\"s.Two\"><meta-data android:name=\"m\" android:value=\"2\"/></service></application>", "<meta-data> m in <service> s.Two is another one")
+            ("<uses-sdk android:minSdkVersion=\"31\"/>", "it needs Android API 31")
+            ("<uses-permission android:name=\"$${other}.P\"/>", "$${other}.P")
+            ("<application><service android:name=\"s.New\" tools:replace=\"android:exported\"/></application>", "tools:replace")
+            ("<application><service android:name=\"s.New\" tools:node=\"removeAll\"/></application>", "removeAll")
+            ("<application>", "cannot be read")
+        ] {
+            let said = unmerged(inner)?
+            assert said.starts_with("the library b:second:2 ") && said.contains(why)
+        }
+    }
+}
+
+/// Writes other names over those in a zip, which are as long. No tool of ours would write them.
+fn renamed(b: Vec<u8>, from: str, to: str) -> Vec<u8> {
+    let out = b.clone()
+    for i in 0..b.len() - from.len() + 1 {
+        if std.text.from_utf8_lossy(b[i..i + from.len()]) != from { continue }
+        for k in 0..to.len() { out[i + k] = to.byte(k) }
+    }
+    out
+}
+
+fn opened(b: [u8]) -> str { try { let _ = AndroidLibrary.open("a:b:1", false, b)?; "" } catch { w => w.text } }
+
+test "an archive with names that lead elsewhere, or twice the same, is no library" {
+    provide { std.sys.MemFs } {
+        let b = zip_of([("aa/bbbb.so", "1"), ("aa/cccc.so", "2")])?
+        assert opened(b) == ""
+        for (name, why) in [("../bbbb.so", "has \"..\" in it"), ("//etc/pass", "starts at the top"), ("aa/cccc.so", "two of"), ("aa/CCCC.so", "one file on a Mac")] {
+            let said = opened(renamed(b, "aa/bbbb.so", name))
+            assert said.starts_with("the library a:b:1 cannot be packed: ") && said.contains(why)
+        }
+        let t = Tree.new()
+        t.text("a.txt", "1")?
+        t.link("b", "a.txt")?
+        t.write_zip("/linked.zip")?
+        assert opened(std.sys.Fs.read("/linked.zip")?).contains("\"b\" in it is a link")
+        assert opened(zip_of([("jni/x86_64/liba.so", "1")])?).contains("none for arm64-v8a")
+    }
+}
+
+test "R8 keeps the classes that the program names whole, and takes no rules that write files" {
+    provide { std.sys.MemFs } {
+        let classes = zip_of([("a/b/Listener.class", ""), ("a/b/Other$$Listener.class", ""), ("a/b/Unnamed.class", ""), ("a/b/Lis.class", ""), ("Q.class", ""), ("a/notes.txt", "")])?
+        let program = std.bytes.of_str("\0\0a/b/Listener\0(La/b/Unnamed;)V\0a/b/Unnamed.x\0Q\0a/b/Other$$Listener\0a/b/Lis")
+        let rules = keep_rules(program, [("0.jar", classes)])?
+        let kept: Vec<str> = [l.clone() for l in rules.split("\n") if l.starts_with("-keep class a.") || l.starts_with("-keep class Q")]
+        assert kept == ["-keep class a.b.Listener { public protected *; }", "-keep class a.b.Other$$Listener { public protected *; }", "-keep class Q { public protected *; }"]
+        assert rules.starts_with("-dontobfuscate\n") && rules.ends_with("}\n")
+        let good = AndroidLibrary.open("a:b:1", false, zip_of([("proguard.txt", "# -printusage x\n-keep class a.b.*\n")])?)?
+        assert good.rules()? is .Some(_)
+        let bad = AndroidLibrary.open("a:b:1", false, zip_of([("proguard.txt", "-keep class a.b.* -printusage /etc/x\n")])?)?
+        assert (try { let _ = bad.rules()?; "" } catch { w => w.text }).contains("-printusage")
+    }
+}
+
+test "an app has the programs and files of its libraries, and the store's form has all in its place" {
+    provide { std.sys.MemFs } {
+        let one = AndroidLibrary.open("a:b:1", false, zip_of([("jni/arm64-v8a/libz.so", "z"), ("jni/x86_64/libz.so", "no"), ("assets/m/model", "m"), ("R.txt", "int"), ("AndroidManifest.xml", says("")), ("res/values/v.xml", "v"), ("libs/b.jar", "2"), ("libs/a.jar", "1"), ("classes.jar", "0")])?)?
+        assert one.resources()? is .Some(r) && r.0 == "com.x.lib" && r.1.find("values/v.xml") is .Some(_)
+        let two = AndroidLibrary.open("c:d:1", true, zip_of([("Q.class", "")])?)?
+        // Those named classes.jar come first, of all libraries.
+        let second = two.data("classes.jar") ?? []
+        let jars = [j.1.clone() for j in jars_of([one.clone(), two])]
+        assert jars == [std.bytes.of_str("0"), second, std.bytes.of_str("1"), std.bytes.of_str("2")]
+        let base = zip_of([("AndroidManifest.xml", "x"), ("resources.pb", "r"), ("res/a.png", "p")])?
+        let code = zip_of([("classes.dex", "d"), ("META-INF/services/a.B", "s"), ("META-INF/MANIFEST.MF", "no")])?
+        let made = AndroidApp { base: base.clone(), code: android_code(code)?, library: .Bytes { data: [1u8] }, files: Tree.new(), libraries: [one.clone()] }
+        (move made).tree()?.write_apk("/a.apk")?
+        let module = android_module(std.sys.Fs.read("/a.apk")?)?
+        let paths = [i.path.clone() for i in module.items()]
+        paths.sort()
+        assert paths == ["assets/m/model", "dex/classes.dex", "lib/arm64-v8a/libapp.so", "lib/arm64-v8a/libz.so", "manifest/AndroidManifest.xml", "res/a.png", "resources.pb", "root/META-INF/services/a.B"]
+        let files = Tree.new()
+        files.text("m/model", "of the app")?
+        let clash = AndroidApp { base, code: Tree.new(), library: .Bytes { data: [1u8] }, files: move files, libraries: [one.clone()] }
+        assert (try { let _ = (move clash).tree()?; "" } catch { w => w.text }).starts_with("the library a:b:1 cannot be packed: there are two of \"assets/m/model\"")
+    }
+}

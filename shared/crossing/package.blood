@@ -1,0 +1,5 @@
+/// `crossing`: services whose two ends do not share a memory, an app in a guest and its host. `@derive(crossing.Crosses)` on a service writes both ends.
+Package {
+    name: "crossing"
+    version: "0.2.0"
+}

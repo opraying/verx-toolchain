@@ -1,0 +1,308 @@
+/// The XML form.
+namespace plist
+
+/// A mistake at a byte of the text; the line is counted only when there is one.
+struct Slip { at: u64, why: str }
+
+/// Reads a property list in XML, in UTF-8 or UTF-16.
+pub fn read_xml(bytes: [u8]) -> Value fails { BadPlist } {
+    let text = to_utf8(bytes)?
+    try { read_text(text)? } catch {
+        Slip { at, why } => {
+            let (line, column) = place(text, at)
+            fail BadPlist { why: "line $line, column $column: $why" }
+        },
+    }
+}
+
+fn place(text: [u8], at: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..std.num.min(at, text.len) {
+        if text[i] == '\n' {
+            line += 1
+            column = 1
+        } else { column += 1 }
+    }
+    (line, column)
+}
+
+/// The text without its mark, and with every end of a line as XML wants it read.
+fn to_utf8(bytes: [u8]) -> Vec<u8> fails { BadPlist } {
+    let n = bytes.len
+    let marked = n >= 2 && (bytes[0] == 0xFE && bytes[1] == 0xFF || bytes[0] == 0xFF && bytes[1] == 0xFE)
+    let big = n >= 2 && (bytes[0] == 0xFE && bytes[1] == 0xFF || bytes[0] == 0 && bytes[1] == '<')
+    let little = n >= 2 && (bytes[0] == 0xFF && bytes[1] == 0xFE || bytes[0] == '<' && bytes[1] == 0)
+    let out: Vec<u8> = []
+    if big || little {
+        if n % 2 != 0 { fail BadPlist { why: "it is UTF-16 with half a character at the end; the file is cut off" } }
+        let units: Vec<u16> = []
+        let at: u64 = if marked { 2 } else { 0 }
+        while at < n {
+            let (a, b) = (bytes[at].to_u16(), bytes[at + 1].to_u16())
+            units.push(if big { (a << 8) | b } else { (b << 8) | a })
+            at += 2
+        }
+        let text = std.utf16.utf16_to_utf8_strict(units) ?? (fail BadPlist { why: "it is broken UTF-16; save it as UTF-8" })
+        out = std.bytes.of_str(text)
+    } else {
+        let from: u64 = if n >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { 3 } else { 0 }
+        out = bytes[from..n].to_vec()
+    }
+    if std.bytes.find_byte(out, 0, out.len(), '\r') == out.len() { return out }
+    let lines: Vec<u8> = Vec.with_capacity(out.len())
+    for i in 0..out.len() {
+        if out[i] != '\r' { lines.push(out[i]) } else if i + 1 == out.len() || out[i + 1] != '\n' { lines.push('\n') }
+    }
+    lines
+}
+
+fn read_text(text: [u8]) -> Value fails { Slip } {
+    let s = xml.Scanner.new()
+    // The whole text at once: what a token says of its place is then a place in `text`.
+    s.push(text)
+    s.finish()
+    let root = next_tag(mut s, text)?
+    if !(root.kind is .StartTag | .EmptyTag) || !is_named(root, text, "plist") {
+        fail Slip { at: root.start, why: "expected <plist>, found <${name_of(root, text)}>; this is no property list" }
+    }
+    // An empty list is an empty dictionary, as mx has it.
+    if root.kind is .EmptyTag { return dict([]) }
+    let first = next_tag(mut s, text)?
+    if first.kind is .EndTag { return dict([]) }
+    let left = MAX_VALUES
+    let value = read_value(mut s, text, first, 0, mut left)?
+    let end = next_tag(mut s, text)?
+    if !(end.kind is .EndTag) { fail Slip { at: end.start, why: "<plist> holds more than one value; put them in one <dict> or <array>" } }
+    close(end, text, "plist")?
+    value
+}
+
+/// The next token that is a tag. Between tags there may be space and comments, no text.
+fn next_tag(mut s: xml.Scanner, text: [u8]) -> xml.Token fails { Slip } {
+    while true {
+        let t = next_token(mut s, text)?
+        match t.kind {
+            .StartTag | .EndTag | .EmptyTag => return t,
+            .Comment | .Pi | .Declaration => {},
+            .Text | .Cdata => {
+                for b in t.content(text) {
+                    if b != ' ' && b != '\n' && b != '\t' { fail Slip { at: t.start, why: "text between the tags; put it in <string>" } }
+                }
+            },
+        }
+    }
+    fail Slip { at: text.len, why: "unreachable" }
+}
+
+fn next_token(mut s: xml.Scanner, text: [u8]) -> xml.Token fails { Slip } {
+    let step = try { s.next()? } catch {
+        xml.Error.Malformed { at, fault } => fail Slip { at: at, why: "broken XML ($fault)" },
+        xml.Error.Truncated { at } => fail Slip { at: at, why: "the file ends inside this tag; it is cut off" },
+        xml.Error.TooLarge { at, .. } => fail Slip { at: at, why: "one value of more than 16 MiB; keep it in a file of its own" },
+        xml.Error.TooManyAttributes { at, .. } => fail Slip { at: at, why: "broken XML (too many attributes)" },
+        xml.Error.WrongState { at } => fail Slip { at: at, why: "broken XML" },
+    }
+    match step {
+        .Token { token } => token,
+        .NeedMore | .Eof => fail Slip { at: text.len, why: "the file ends before </plist>; it is cut off" },
+    }
+}
+
+fn is_named(t: xml.Token, text: [u8], name: str) -> bool { std.bytes.eq(t.qualified(text), name) }
+
+fn name_of(t: xml.Token, text: [u8]) -> str {
+    let name = std.text.from_utf8_lossy(t.qualified(text))
+    if t.kind is .EndTag { "/$name" } else { name }
+}
+
+fn close(t: xml.Token, text: [u8], name: str) fails { Slip } {
+    if !(t.kind is .EndTag) || !is_named(t, text, name) {
+        fail Slip { at: t.start, why: "expected </$name>, found <${name_of(t, text)}>" }
+    }
+}
+
+/// The text up to the tag that closes `open`.
+fn read_chars(mut s: xml.Scanner, text: [u8], open: xml.Token, name: str) -> str fails { Slip } {
+    let out: str = ""
+    if open.kind is .EmptyTag { return out }
+    while true {
+        let t = next_token(mut s, text)?
+        match t.kind {
+            .Text => out.push(xml.decode(t.content(text))),
+            .Cdata => out.push(std.text.from_utf8_lossy(t.content(text))),
+            .Comment | .Pi | .Declaration => {},
+            .StartTag | .EndTag | .EmptyTag => {
+                close(t, text, name)?
+                return out
+            },
+        }
+    }
+    out
+}
+
+fn read_value(mut s: xml.Scanner, text: [u8], open: xml.Token, depth: u64, mut left: u64) -> Value fails { Slip } {
+    let at = open.start
+    if open.kind is .EndTag { fail Slip { at: at, why: "expected a value, found <${name_of(open, text)}>" } }
+    if depth >= MAX_DEPTH { fail Slip { at: at, why: "more than $MAX_DEPTH values inside each other" } }
+    if left == 0 { fail Slip { at: at, why: "more than $MAX_VALUES values" } }
+    left -= 1
+    let name = name_of(open, text)
+    if name == "dict" {
+        let out: std.OrderedMap<str, Value> = std.OrderedMap.new()
+        while open.kind is .StartTag {
+            let t = next_tag(mut s, text)?
+            if t.kind is .EndTag {
+                close(t, text, "dict")?
+                break
+            }
+            if !is_named(t, text, "key") { fail Slip { at: t.start, why: "expected <key> in <dict>, found <${name_of(t, text)}>" } }
+            let key = read_chars(mut s, text, t, "key")?
+            if out.contains(key) { fail Slip { at: t.start, why: "the key \"$key\" is there twice; remove one" } }
+            let next = next_tag(mut s, text)?
+            if next.kind is .EndTag { fail Slip { at: next.start, why: "the key \"$key\" has no value" } }
+            let value = read_value(mut s, text, next, depth + 1, mut left)?
+            out.insert(key, value)
+        }
+        return .Dict(out)
+    }
+    if name == "array" {
+        let out: Vec<Value> = []
+        while open.kind is .StartTag {
+            let t = next_tag(mut s, text)?
+            if t.kind is .EndTag {
+                close(t, text, "array")?
+                break
+            }
+            out.push(read_value(mut s, text, t, depth + 1, mut left)?)
+        }
+        return .List(out)
+    }
+    let chars = read_chars(mut s, text, open, name)?
+    if name == "string" { return .Text(chars) }
+    let word = chars.trim()
+    match name {
+        "true" | "false" => {
+            if word != "" { fail Slip { at: at, why: "<$name> holds text; write <$name/>" } }
+            .Flag(name == "true")
+        },
+        "integer" => {
+            let digits: str = if word.starts_with("+") { word[1..].clone() } else { word.clone() }
+            .Int(std.num.parse_i64(digits) ?? (fail Slip { at: at, why: "\"$word\" is no whole number of 64 bits with a sign" }))
+        },
+        "real" => .Real(parse_real(word) ?? (fail Slip { at: at, why: "\"$word\" is no number" })),
+        "date" => .Date(parse_date(word) ?? (fail Slip { at: at, why: "\"$word\" is no date; write it as 2026-12-27T08:00:00Z" })),
+        "data" => {
+            let dense: Vec<u8> = []
+            for b in std.bytes.of_str(chars).view_of() {
+                if b != ' ' && b != '\n' && b != '\t' { dense.push(b) }
+            }
+            .Data(std.enc.base64_decode_vec(dense, .Standard) ?? (fail Slip { at: at, why: "<data> is not base64" }))
+        },
+        _ => fail Slip { at: at, why: "<$name> is no value of a property list" },
+    }
+}
+
+fn parse_real(word: str) -> Option<f64> {
+    match word {
+        "nan" => .Some(std.f64.NAN),
+        "+infinity" | "infinity" => .Some(std.f64.INFINITY),
+        "-infinity" => .Some(std.f64.NEG_INFINITY),
+        _ => (try std.num.parse_f64(word)).ok(),
+    }
+}
+
+const HEAD: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+"#
+
+/// Writes `v` as XML, laid out as Apple's own tools do it.
+pub fn write_xml(v: Value) -> str fails { BadPlist } {
+    let out: str = HEAD
+    write_value(mut out, v, 0)?
+    out.push("</plist>\n")
+    out
+}
+
+fn push_tabs(mut out: str, n: u64) { for _ in 0..n { out.push("\t") } }
+
+fn push_text(mut out: str, text: str) fails { BadPlist } {
+    for b in std.bytes.of_str(text).view_of() {
+        if b < ' ' && b != '\n' && b != '\t' && b != '\r' {
+            fail BadPlist { why: "\"$text\" has a control character (${b.to_u64()}), which XML cannot hold; remove it" }
+        }
+    }
+    let escaped = std.bytes.Bytes.new()
+    xml.escape_text(mut escaped, text)
+    out.push(escaped.into_str_lossy())
+}
+
+fn write_value(mut out: str, v: Value, depth: u64) fails { BadPlist } {
+    if depth > MAX_DEPTH { fail BadPlist { why: "more than $MAX_DEPTH values inside each other" } }
+    push_tabs(mut out, depth)
+    match v {
+        .Flag(b) => out.push(if b { "<true/>\n" } else { "<false/>\n" }),
+        .Int(n) => out.push("<integer>$n</integer>\n"),
+        .Real(x) => out.push("<real>${show_real(x)}</real>\n"),
+        .Text(t) => {
+            out.push("<string>")
+            push_text(mut out, t)?
+            out.push("</string>\n")
+        },
+        .Date(at) => {
+            if !date_in_range(at) { fail BadPlist { why: "a date $at seconds from 1970; only the years 1 to 9999 can be written" } }
+            out.push("<date>${show_date(at)}</date>\n")
+        },
+        .Data(bytes) => {
+            out.push("<data>\n")
+            // The tabs count as eight characters of the 76 of a line, but no more than eight of them.
+            let line = (76 - 8 * std.num.min(depth, 8)) / 4 * 3
+            let at: u64 = 0
+            while at < bytes.len() {
+                let end = std.num.min(at + line, bytes.len())
+                push_tabs(mut out, std.num.min(depth, 8))
+                out.push(std.enc.base64_str(bytes.view_of()[at..end], .Standard))
+                out.push("\n")
+                at = end
+            }
+            push_tabs(mut out, depth)
+            out.push("</data>\n")
+        },
+        .List(items) => {
+            if items.len() == 0 {
+                out.push("<array/>\n")
+                return
+            }
+            out.push("<array>\n")
+            for i in items { write_value(mut out, i, depth + 1)? }
+            push_tabs(mut out, depth)
+            out.push("</array>\n")
+        },
+        .Dict(d) => {
+            if d.len() == 0 {
+                out.push("<dict/>\n")
+                return
+            }
+            out.push("<dict>\n")
+            d.for_each { key, value =>
+                push_tabs(mut out, depth + 1)
+                out.push("<key>")
+                push_text(mut out, key)?
+                out.push("</key>\n")
+                write_value(mut out, value, depth + 1)?
+            }
+            push_tabs(mut out, depth)
+            out.push("</dict>\n")
+        },
+    }
+}
+
+fn show_real(x: f64) -> str {
+    if x.is_nan() { return "nan" }
+    if x.is_infinite() { return if x > 0.0 { "+infinity" } else { "-infinity" } }
+    // Without the ".0", as Apple writes all but nought: `<real>1000</real>` is in the rules of every signature.
+    if x == 0.0 { return "0.0" }
+    if x.floor() == x && x < 1e15 && x > -1e15 { return "${x.to_i64()}" }
+    "$x"
+}

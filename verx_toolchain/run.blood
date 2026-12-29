@@ -1,0 +1,69 @@
+/// Does what a plan says.
+namespace verx_toolchain
+
+fn unwritable(e: std.sys.IoError) -> Trouble { Trouble { what: "${e.path}: ${e.kind.message()}", fix: "See that the folder is there, that it is yours, and that the disk is not full." } }
+
+/// Runs a command to its end and answers what it wrote. When it fails, the end of what it said is in the answer.
+pub fn run(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Trouble } {
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => fail Trouble { what: "${cmd.program} did not start: ${kind.message()}", fix: "See that it is installed and may be run." }
+    }
+    if out.status is .Code { code: 0 } { return out.stdout }
+    let said = "${out.stdout}\n${out.stderr}".trim()
+    let lines = said.split("\n")
+    let from: u64 = if lines.len() > 30 { lines.len() - 30 } else { 0 }
+    let last: Vec<str> = [lines[i].clone() for i in from..lines.len()]
+    fail Trouble { what: "${cmd.program} ended with ${out.status}", fix: std.text.join(last, "\n  ") }
+}
+
+/// Writes the files of a plan and makes what has to be there before Blood starts.
+pub fn Plan.prepare(p: Plan) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    for f in p.files {
+        try {
+            std.sys.Fs.make_dir_all(above(f.path))?
+            std.sys.Fs.write_atomic(f.path, f.text)?
+            if f.runs {
+                let fd = std.sys.Fs.open(f.path, std.sys.OpenHow.ReadWrite)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.set_file_mode(fd, 493)?
+            }
+        } catch { e => fail unwritable(e) }
+    }
+    for argv in p.first { let _ = run(command_of(argv))? }
+}
+
+/// What is built: a package of the workspace in a folder, and the file that Blood writes.
+pub struct Job { pub workspace: str, pub package: str, pub output: str }
+
+/// The command for it, with this environment and what the plan adds to it.
+pub fn Plan.command(p: Plan, blood: str, job: Job) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = command_of(p.build(blood, job.package, job.output))
+    std.sys.in_dir(mut cmd, job.workspace)
+    let env: Vec<str> = []
+    for v in std.sys.Env.vars() {
+        let (name, value) = v
+        let ours = false
+        // `blood run verx.main` says this to all below it. Another `blood` would take it for itself then, whatever the workspace asks for.
+        if name == "BLOOD_TOOLCHAIN_ACTIVE" { ours = true }
+        for s in p.env { if s.name == name { ours = true } }
+        if !ours { env.push("$name=$value") }
+    }
+    for s in p.env { env.push("${s.name}=${s.value}") }
+    cmd.env = .Some(env)
+    cmd
+}
+
+/// Links the program of an iOS app and gives it its stack. It is not signed for a device yet.
+pub fn Ending.link(e: Ending, library: str, more: [str], frameworks: [str], entitlements: Option<str>, output: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let _ = run(command_of(e.command(library, more, frameworks, entitlements, output)))?
+    if e.stack is .Some(size) {
+        try {
+            let image = std.sys.Fs.read(output)?
+            set_main_stack(mut image, size)?
+            std.sys.Fs.write(output, image)?
+        } catch {
+            std.sys.IoError { path, kind } => fail unwritable(std.sys.IoError { path, kind })
+            Trouble { what, fix } => fail Trouble { what: "$output: $what", fix }
+        }
+    }
+}

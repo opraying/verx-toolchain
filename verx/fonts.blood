@@ -1,0 +1,205 @@
+/// The fonts of an app: files among its pictures, in the folder that `app.resources` names. The code gets the name of each family, and the system
+/// knows them before the app runs.
+namespace verx
+
+/// One file. A font with an axis for it has all weights from `weight` to `heaviest`.
+@derive(Eq, Show)
+struct FontFile { path: str, family: str, weight: u64, heaviest: u64, italic: bool, size: u64, sha256: str, measure: Option<Measure> = .None }
+
+/// How much room its letters take, in thousandths of the size of the font: a page gives the font it shows until this one is there the same. `descent` is as in the font, so less than 0 for what is below the line. `width` is that of the usual letter of an English text; a font without those letters has none.
+@derive(Eq, Show)
+struct Measure { ascent: i64, descent: i64, gap: i64, width: Option<u64> }
+
+/// All files with one name of a family, the lightest first.
+@derive(Eq, Show)
+struct Family { name: str, constant: str, files: Vec<FontFile> }
+
+fn is_font(ending: str) -> bool { match ending { "ttf" | "otf" | "ttc" | "otc" | "woff" | "woff2" => true, _ => false } }
+
+/// Where a table is in the file, and how long: only if all of it is there.
+fn font_table(b: [u8], tag: [u8]) -> Option<(u64, u64)> {
+    for i in 0..high_first(b, 4, 2)? {
+        let row = 12 + 16 * i
+        if !says_at(b, row, tag) { continue }
+        let (at, long) = (high_first(b, row + 8, 4)?, high_first(b, row + 12, 4)?)
+        return if at <= b.len() && long <= b.len() - at { .Some((at, long)) } else { .None }
+    }
+    .None
+}
+
+/// Whether every table is all there, and not only the ones that are read here.
+fn has_all_tables(b: [u8]) -> bool {
+    let .Some(n) = high_first(b, 4, 2) else { return false }
+    for i in 0..n {
+        let (.Some(at), .Some(long)) = (high_first(b, 20 + 16 * i, 4), high_first(b, 24 + 16 * i, 4)) else { return false }
+        if at > b.len() || long > b.len() - at { return false }
+    }
+    n > 0
+}
+
+/// What systems call the family: the name for all its weights if there is one, in English before any other.
+fn family_in(b: [u8]) -> Option<str> {
+    let (table, long) = font_table(b, b"name")?
+    let names = b[table..table + long]
+    let texts = high_first(names, 4, 2)?
+    let best: Option<(u64, str)> = .None
+    for i in 0..high_first(names, 2, 2)? {
+        let row = 6 + 12 * i
+        let (system, language, what) = (high_first(names, row, 2)?, high_first(names, row + 4, 2)?, high_first(names, row + 6, 2)?)
+        if what != 1 && what != 16 { continue }
+        // Of the Mac only what is written in English, which is ASCII there.
+        if system != 3 && system != 0 && !(system == 1 && language == 0) { continue }
+        let worth = (if what == 16 { 10u64 } else { 0 }) + (if system == 3 && language == 1033 { 4u64 } else if system == 1 { 3 } else if system == 0 { 2 } else { 1 })
+        if best is .Some((w, _)) && w >= worth { continue }
+        let (size, at) = (high_first(names, row + 8, 2)?, texts + high_first(names, row + 10, 2)?)
+        if at > names.len() || size > names.len() - at { return .None }
+        let raw = names[at..at + size]
+        let text = if system == 1 { if raw.any({ c => c >= 128u8 }) { continue }; std.bytes.to_str(raw.to_vec()) ?? continue } else {
+            let units: Vec<u16> = []
+            for k in 0..size / 2 { units.push(high_first(raw, 2 * k, 2)?.to_u16()) }
+            std.utf16.utf16_to_utf8_strict(units) ?? continue
+        }
+        best = .Some((worth, text.trim().clone()))
+    }
+    if best is .Some((_, name)) && !name.is_empty() { .Some(name.clone()) } else { .None }
+}
+
+/// From which weight to which, and whether it leans.
+fn looks_in(b: [u8]) -> Option<(u64, u64, bool)> {
+    let (os2, long) = font_table(b, b"OS/2")?
+    if long < 64 { return .None }
+    let (weight, leans) = (high_first(b, os2 + 4, 2)?, high_first(b, os2 + 62, 2)? % 2 == 1)
+    if weight < 1 || weight > 1000 { return .None }
+    let out = (weight, weight, leans)
+    if font_table(b, b"fvar") is .Some((fvar, size)) {
+        let (axes, count, each) = (high_first(b, fvar + 4, 2)?, high_first(b, fvar + 8, 2)?, high_first(b, fvar + 10, 2)?)
+        for i in 0..count {
+            let at = axes + each * i
+            if at + 20 > size { return .None }
+            // Whole numbers, with 16 bits of what is behind the point after them.
+            if says_at(b, fvar + at, b"wght") { out = (high_first(b, fvar + at + 4, 2)?, high_first(b, fvar + at + 12, 2)?, leans) }
+        }
+        if out.0 < 1 || out.0 > out.1 || out.1 > 1000 { return .None }
+    }
+    .Some(out)
+}
+
+fn signed(n: u64) -> i64 { if n >= 32768 { n.to_i64() - 65536 } else { n.to_i64() } }
+
+/// None if a table for it is missing or wrong: the font is as good without.
+fn measure_in(b: [u8]) -> Option<Measure> {
+    let ((head, head_long), (hhea, hhea_long)) = (font_table(b, b"head")?, font_table(b, b"hhea")?)
+    if head_long < 20 || hhea_long < 36 { return .None }
+    let em = high_first(b, head + 18, 2)?
+    if em < 16 || em > 16384 { return .None }
+    let at = hhea + 4
+    // The font may say that those of the other table count.
+    if font_table(b, b"OS/2") is .Some((os2, long)) && long >= 74 && high_first(b, os2 + 62, 2)? / 128 % 2 == 1 { at = os2 + 68 }
+    let size = em.to_i64()
+    let (ascent, descent, gap) = (signed(high_first(b, at, 2)?) * 1000 / size, signed(high_first(b, at + 2, 2)?) * 1000 / size, signed(high_first(b, at + 4, 2)?) * 1000 / size)
+    if ascent <= 0 || ascent > 10_000 || descent > 0 || descent < -10_000 || gap < 0 || gap > 10_000 { return .None }
+    .Some(Measure { ascent, descent, gap, width: usual_width(b, em, high_first(b, hhea + 34, 2)?) })
+}
+
+/// How often each letter from a to z is in a thousand of an English text, and the space. ui/html/assets.blood has the width of Arial by the same.
+const OFTEN: [u64; 26] = [82, 15, 28, 43, 127, 22, 20, 61, 70, 2, 8, 40, 24, 67, 75, 19, 1, 60, 63, 91, 28, 10, 24, 2, 20, 1]
+const SPACES: u64 = 180
+
+/// `count` glyphs have a width of their own, and all after them that of the last.
+fn usual_width(b: [u8], em: u64, count: u64) -> Option<u64> {
+    let (hmtx, long) = font_table(b, b"hmtx")?
+    if count == 0 || long < 4 * count { return .None }
+    let (sum, all) = (0u64, 0u64)
+    for i in 0..27u64 {
+        let (sign, often) = if i < 26 { (97 + i, OFTEN[i]) } else { (32u64, SPACES) }
+        let glyph = glyph_of(b, sign)?
+        sum += often * high_first(b, hmtx + 4 * std.num.min(glyph, count - 1), 2)?
+        all += often
+    }
+    let width = sum * 1000 / (em * all)
+    if width == 0 || width > 10_000 { .None } else { .Some(width) }
+}
+
+/// The glyph for a sign, by the two kinds of lists that fonts have for Unicode.
+fn glyph_of(b: [u8], sign: u64) -> Option<u64> {
+    let (cmap, _) = font_table(b, b"cmap")?
+    for i in 0..high_first(b, cmap + 2, 2)? {
+        let row = cmap + 4 + 8 * i
+        let (system, list) = (high_first(b, row, 2)?, cmap + high_first(b, row + 4, 4)?)
+        if system != 0 && system != 3 { continue }
+        let found: Option<u64> = match high_first(b, list, 2)? { 4 => glyph_in_short(b, list, sign), 12 => glyph_in_long(b, list, sign), _ => .None }
+        if found is .Some(g) && g > 0 { return .Some(g) }
+    }
+    .None
+}
+fn glyph_in_short(b: [u8], list: u64, sign: u64) -> Option<u64> {
+    let twice = high_first(b, list + 6, 2)? / 2 * 2
+    for k in 0..twice / 2 {
+        if high_first(b, list + 14 + 2 * k, 2)? < sign { continue }
+        let (first, more, at) = (high_first(b, list + 16 + twice + 2 * k, 2)?, high_first(b, list + 16 + 2 * twice + 2 * k, 2)?, list + 16 + 3 * twice + 2 * k)
+        if first > sign { return .None }
+        let way = high_first(b, at, 2)?
+        if way == 0 { return .Some((sign + more) % 65536) }
+        let g = high_first(b, at + way + 2 * (sign - first), 2)?
+        return if g == 0 { .None } else { .Some((g + more) % 65536) }
+    }
+    .None
+}
+fn glyph_in_long(b: [u8], list: u64, sign: u64) -> Option<u64> {
+    for k in 0..high_first(b, list + 12, 4)? {
+        let row = list + 16 + 12 * k
+        let (first, last) = (high_first(b, row, 4)?, high_first(b, row + 4, 4)?)
+        if first <= sign && sign <= last { return .Some(high_first(b, row + 8, 4)? + sign - first) }
+    }
+    .None
+}
+
+/// `shown` is the path for people.
+fn font_of(shown: str, path: str, ending: str, b: [u8], hashed: bool) -> FontFile fails { Failed } {
+    if ending != "ttf" && ending != "otf" { fail Failed { text: "$shown: only TTF and OTF are taken, one font in a file", hint: "every system reads those; WOFF is for pages alone, and a collection has to be taken apart" } }
+    if !says_at(b, 0, [0u8, 1, 0, 0]) && !says_at(b, 0, b"OTTO") && !says_at(b, 0, b"true") { fail Failed { text: "$shown is no font, or it is damaged", hint: "its first bytes are not those of a TTF or OTF" } }
+    if !has_all_tables(b) { fail Failed { text: "$shown is cut off or damaged", hint: "write the font anew" } }
+    let family = family_in(b) ?? fail Failed { text: "$shown does not say what its family is called, or it is damaged", hint: "write the font anew" }
+    let (weight, heaviest, italic) = looks_in(b) ?? fail Failed { text: "$shown does not say how heavy it is, or it is damaged", hint: "write the font anew" }
+    // It stands in classes and in style sheets.
+    for c in std.bytes.of_str(family) { if c < 32u8 || c == 127u8 || std.text.contains("\"',;\\_[]{}<>$$", std.bytes.to_str([c]) ?? "-") { fail Failed { text: "$shown: the family is called \"$family\", and a class cannot say that", hint: "give the family a name of letters, digits, spaces and -" } } }
+    FontFile { path: path.clone(), family, weight, heaviest, italic, size: b.len(), sha256: if hashed { std.enc.hex_str(std.crypto.sha256(b)) } else { "" }, measure: measure_in(b) }
+}
+
+fn families_of(shown: str, move files: Vec<FontFile>) -> Vec<Family> fails { Failed } {
+    files.sort_by(|a, b| if a.family != b.family { a.family.cmp(b.family) } else if a.weight != b.weight { a.weight.cmp(b.weight) } else if a.italic != b.italic { if b.italic { .Less } else { .Greater } } else { a.path.cmp(b.path) })
+    let out: Vec<Family> = []
+    for f in files {
+        if !out.is_empty() && out[out.len() - 1].name == f.family {
+            for g in out[out.len() - 1].files {
+                if g.italic == f.italic && g.heaviest >= f.weight { fail Failed { text: "$shown/${g.path} and $shown/${f.path} are both ${f.family} with the weight ${f.weight}", hint: "leave one of them out" } }
+            }
+            out[out.len() - 1].files.push(f.clone())
+            continue
+        }
+        let constant = constant_of(f.family)
+        if constant.is_empty() || TAKEN.contains(" $constant ") { fail Failed { text: "$shown/${f.path}: the family \"${f.family}\" makes no name for the code", hint: "it needs a letter from a to z or a digit in it, and may be no word of Blood" } }
+        out.push(Family { name: f.family.clone(), constant, files: [f.clone()] })
+    }
+    out
+}
+
+fn Measure.in_list(m: Measure) -> str { ",\"ascent\":${m.ascent},\"descent\":${m.descent},\"gap\":${m.gap}${match m.width { .Some(w) => ",\"width\":$w", .None => "" }}" }
+
+fn Family.in_list(f: Family) -> str {
+    let faces = ["{\"path\":${quoted(x.path)},\"weight\":${x.weight},\"heaviest\":${x.heaviest},\"italic\":${x.italic},\"size\":${x.size},\"sha256\":\"${x.sha256}\"${match x.measure { .Some(m) => m.in_list(), .None => "" }}}" for x in f.files]
+    "{\"name\":${quoted(f.name)},\"kind\":\"font\",\"faces\":[${std.text.join(faces, ",")}]}"
+}
+
+/// What `Info.plist` says of them, so that they are there before the first window. A Mac looks through a folder, a phone wants each file.
+fn Resources.fonts_said(r: Resources, phone: bool) -> std.json.Value {
+    let info = std.json.object()
+    if !r.families.is_empty() {
+        if phone {
+            let all: Vec<std.json.Value> = []
+            for f in r.families { for x in f.files { all.push(std.json.Value.Str { value: "$PICTURES/${x.path}" }) } }
+            info.push("UIAppFonts", std.json.Value.List { items: all.items })
+        } else { info.push("ATSApplicationFontsPath", std.json.Value.Str { value: PICTURES.clone() }) }
+    }
+    (move info).finish()
+}

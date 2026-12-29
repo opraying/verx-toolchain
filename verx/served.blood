@@ -1,0 +1,83 @@
+/// What an app has for its guests, written into both of their packages from the lists in verx.jsonc: `verx_guest.served_to` and `served_by`.
+namespace verx
+
+/// A file of these, and what it has to say. `shown` is its path in the workspace.
+struct Served { path: str, shown: str, text: str }
+
+/// `known` has the packages of the modules, that of the host and those of the services; `config` is the text of verx.jsonc.
+fn served_in(known: verx_guest.Known, host: str, g: verx_config.Guest, config: str) -> Vec<Served> fails { Failed } {
+    let wrong: Vec<verx_guest.Trouble> = []
+    for (section, names) in [("services", g.services.clone()), ("window", g.window.clone())] {
+        for one in names {
+            let sources: Vec<verx_guest.Source> = if known.find(one.split(".")[0]) is .Some(k) { k.sources.clone() } else { [] }
+            if verx_guest.not_served(one, verx_config.place_of(config, section, one) ?? "\"guest.$section\"", sources) is .Some(t) { wrong.push(t.clone()) }
+        }
+    }
+    if !wrong.is_empty() { fail troubled("what the app has for its guests is not well", wrong) }
+    let out: Vec<Served> = []
+    let packages: Vec<(str, bool)> = [(m.package.clone(), false) for m in g.modules]
+    packages.push((host.clone(), true))
+    for (name, answers) in packages {
+        let k = known.find(name) ?? fail Failed { text: "Blood does not know the package $name", hint: "\"guest\" in verx.jsonc names it, and its folder has to be a member of the workspace" }
+        let text = if answers { verx_guest.served_by(name, g.services, g.window) } else { verx_guest.served_to(name, g.services, g.window) }
+        // One package can be several modules.
+        let twice = false
+        for o in out { if o.path == "${k.folder}/${verx_guest.SERVED}" { twice = true } }
+        if !twice { out.push(Served { path: "${k.folder}/${verx_guest.SERVED}", shown: "${k.shown}/${verx_guest.SERVED}", text }) }
+    }
+    out
+}
+
+/// Those that are not as they have to be. One that verx did not write is refused.
+fn outdated(all: [Served]) -> Vec<Served> needs { std.sys.Fs } fails { Failed } {
+    let out: Vec<Served> = []
+    for s in all {
+        if !there(s.path) { out.push(s.clone()); continue }
+        let now = std.sys.Fs.read_text(s.path) catch { std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind }), std.Malformed { .. } => "" }
+        if !now.starts_with(verx_guest.SERVED_BY_VERX) { fail Failed { text: "${s.shown} is there, and verx did not write it", hint: "give it another name: verx writes this one from \"guest.services\" and \"guest.window\"" } }
+        // Git writes other ends of lines on Windows.
+        if now.replace("\r\n", "\n") != s.text { out.push(s.clone()) }
+    }
+    out
+}
+
+/// Nothing if verx.jsonc names no services: then both ends are the app's own.
+fn Project.served(p: Project) -> Vec<Served> needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } fails { Failed } {
+    let g = p.config.guest ?? return []
+    if g.services.is_empty() && g.window.is_empty() { return [] }
+    let folder = whole(p.folder)?
+    let host = package_in("$folder/host")
+    if g.check is .Some(c) { host = c.split(".")[0].clone() }
+    if host.is_empty() { fail Failed { text: "nothing says which package has the services for guests", hint: "it needs a package in host/, or \"guest.check\"" } }
+    let names: Vec<str> = [m.package.clone() for m in g.modules]
+    names.push(host.clone())
+    for one in g.services { names.push(one.split(".")[0].clone()) }
+    for one in g.window { names.push(one.split(".")[0].clone()) }
+    let blood = verx_toolchain.find_blood() catch { e => fail trouble(e) }
+    let (home, _) = workspace_of(folder)?
+    let known = verx_guest.Known.load(home, blood, names, true, false) catch { e => fail Failed { text: e.what, hint: e.fix } }
+    // Only to say where in it something is wrong.
+    let config = std.sys.Fs.read_text(beside(folder, FILE)) catch { _ => "" }
+    served_in(known, host, g, config)?
+}
+
+/// Writes them, before anything is compiled. Answers which were others.
+fn Project.serves(p: Project, m: Manner) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    let old = outdated(p.served()?)?
+    for s in old {
+        try { std.sys.Fs.write_atomic(s.path, s.text)? } catch { e => fail unwritten(e) }
+        m.step("${s.shown} is written anew, from the services in $FILE; commit it")
+    }
+    [s.path.clone() for s in old]
+}
+
+/// Only looks.
+fn Findings.served(mut f: Findings, p: Project) needs { std.sys.Env, std.sys.Fs, std.sys.Process, verx_toolchain.Machine } {
+    try {
+        let all = p.served()?
+        if all.is_empty() { return }
+        let old = outdated(all)?
+        if old.is_empty() { f.ok("guest", "${std.text.join([s.shown.clone() for s in all], " and ")} say what \"guest.services\" and \"guest.window\" do") }
+        for s in old { f.error("guest", "${s.shown} is not up to date with the services in $FILE", "verx build writes it anew; commit it") }
+    } catch { e => f.error("guest", e.text, e.hint) }
+}

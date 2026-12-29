@@ -1,0 +1,32 @@
+namespace bundles
+
+fn phone() -> AndroidInfo { AndroidInfo { name: "Tea & more", id: "org.example.tea", version: "1.2", build: 7, min_sdk: 28, target_sdk: 35, permissions: ["android.permission.CAMERA"], links: ["tea", "https://example.org/shop"] } }
+
+test "the manifest has what the program names, and nothing that only begins alike" {
+    let none = phone().manifest(std.bytes.of_str("nothing"))
+    assert none.contains("android:label=\"Tea &amp; more\"") && none.contains("versionCode=\"7\"") && none.contains("android.permission.CAMERA") && none.contains("android.permission.INTERNET")
+    assert !none.contains("<service") && !none.contains("<provider") && !none.contains("<receiver") && !none.contains("debuggable")
+    assert none.contains("android:scheme=\"tea\"") && none.contains("android:host=\"example.org\" android:pathPrefix=\"/shop\"") && none.count("autoVerify") == 1
+    let program = std.bytes.of_str("\0android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK\0android.permission.\0blood.sub.android.app.Service\0blood.runtime.BloodFiles\0")
+    let some = phone().manifest(program)
+    assert some.contains("foregroundServiceType=\"mediaPlayback\"") && some.contains("org.example.tea.files") && !some.contains("\"android.permission.\"")
+    // A service that says no kind may not go on in the background, and Android refuses it.
+    assert !phone().manifest(std.bytes.of_str("blood.sub.android.app.Service")).contains("<service")
+}
+
+test "the library of an apk lies where a phone with large pages can map it, and is not packed" {
+    provide { std.sys.MemFs } {
+        let library: Vec<u8> = [7u8 for _ in 0..5000]
+        let t = Tree.new()
+        t.text("AndroidManifest.xml", "a manifest")?
+        t.bytes("resources.arsc", [1u8, 2, 3])?
+        t.bytes("lib/arm64-v8a/libapp.so", library.clone())?
+        t.write_apk("/app.apk")?
+        let b = std.sys.Fs.read("/app.apk")?
+        let read = read_zip(b)?
+        assert read.len() == 3 && read[2].data == library && read[1].data == [1u8, 2, 3]
+        let at = b.len()
+        for i in 0..b.len() - 8 { if b[i] == 7u8 && b[i + 7] == 7u8 { at = i; break } }
+        assert at % 16384 == 0 && at < b.len()
+    }
+}

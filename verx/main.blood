@@ -1,0 +1,93 @@
+namespace verx
+
+@derive(cli.Command, Copy)
+struct Common {
+    @cli.Command(help: "Report as JSON on the output, and nothing else there")
+    json: bool
+    @cli.Command(help: "No colours")
+    no_color: bool
+}
+
+@derive(cli.Command)
+struct Place {
+    @cli.Command(short: "C", value_name: "DIR", help: "The folder of the app (default: this one)")
+    project: Option<str>
+    @cli.Command(short: "m", value_name: "FILE", help: "Its file, if it is not verx.jsonc in that folder")
+    manifest: Option<str>
+    @cli.Command(value_name: "NAME", help: "One of the variants that the file has")
+    variant: Option<str>
+}
+
+@derive(cli.Command)
+struct CheckArgs {
+    place: Place
+    common: Common
+    @cli.Command(help: "Warnings count as errors")
+    strict: bool
+}
+
+@derive(cli.Command)
+@cli.Command(name: "verx", version: "0.13.0", about: "One description of an app, and from it the app for every system")
+enum Verx {
+    @cli.Command(help: "Look for mistakes in verx.jsonc and what it names, without building")
+    Check(CheckArgs)
+    @cli.Command(help: "Make the program for one system or several")
+    Build(BuildArgs)
+    @cli.Command(help: "Make the program and what is given out: .app, .dmg, .ipa, .deb, .tar.gz, .apk, .aab, .zip for Windows")
+    Pack(PackArgs)
+    @cli.Command(help: "Write the pictures of the app and their list into a folder, for what verx does not pack itself")
+    Assets(AssetsArgs)
+    @cli.Command(help: "Make the app and open it, here, in a simulator, on an iPhone or on Android, and show what it writes")
+    Run(RunArgs)
+    @cli.Command(help: "Make the app again and open it whenever something of it is changed")
+    Dev(DevArgs)
+    @cli.Command(help: "Begin a new app")
+    New(NewArgs)
+    @cli.Command(help: "Which tools and SDKs are there, and how to get those that are not")
+    Doctor(DoctorArgs)
+    @cli.Command(help: "List the SDKs for other systems, or install one")
+    Sdk(SdkArgs)
+    @cli.Command(help: "Tell what is in an app or a package: who it is, who signed it, what it asks for")
+    Inspect(InspectArgs)
+    @cli.Command(help: "Sign an app again, ad hoc or with the certificate that VERX_APPLE_CERT_PEM names")
+    Sign(SignArgs)
+    @cli.Command(help: "Make a key that signs updates, announced by the one there is")
+    Key(KeyArgs)
+    @cli.Command(help: "Make the guest, or with --app the app, and sign it as an update for apps that are out")
+    Release(ReleaseArgs)
+    @cli.Command(help: "What an app can be opened on: this machine, simulators, attached devices")
+    Devices(DevicesArgs)
+    @cli.Command(help: "Turn the addresses in the report of a crash into names")
+    Symbolize(SymbolizeArgs)
+}
+
+pub fn main() -> u8 {
+    // On Windows Blood starts this very program as the linker of a guest.
+    let linked = provide { std.sys.Host } { verx_guest.stand_in() }
+    if linked is .Some(code) { return code }
+    provide { std.sys.Host, std.os.Libc, verx_toolchain.Machine.Live(verx_toolchain.this_host()), bundles.Disk.Live, std.tasks.PoolTasks } {
+        // Without a word it shows what there is, as with --help.
+        if std.sys.Env.arg(0) is .None { return try { let _ = cli.parse<Verx>(["--help"])?; 0u8 } catch { u => cli.report(u) } }
+        cli.run_as<Verx>("verx", "", |v: Verx| -> u8 { run(v) })
+    }
+}
+
+fn run(v: Verx) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, Web } {
+    match v {
+        .Check(o) => { let m = Manner.of(o.common); try { check(m, o)? } catch { f => m.fail(f) } }
+        .Build(o) => { let m = Manner.of(o.common); try { build(m, o)? } catch { f => m.fail(f) } }
+        .Pack(o) => { let m = Manner.of(o.common); if o.no_timestamp { provide { signing.NoStamps, NetShelf } { try { pack(m, o)? } catch { f => m.fail(f) } } } else { provide { AppleStamps, NetShelf } { try { pack(m, o)? } catch { f => m.fail(f) } } } }
+        .Assets(o) => { let m = Manner.of(o.common); try { give_assets(m, o)? } catch { f => m.fail(f) } }
+        .Run(o) => { let m = Manner.of(o.common); provide { signing.NoStamps, NetShelf } { try { run_app(m, o)? } catch { f => m.fail(f) } } }
+        .Dev(o) => { let m = Manner.of(o.common); provide { signing.NoStamps, NetShelf } { try { dev(m, o)? } catch { f => m.fail(f) } } }
+        .New(o) => { let m = Manner.of(o.common); try { new(m, o)? } catch { f => m.fail(f) } }
+        .Doctor(o) => { let m = Manner.of(o.common); try { doctor(m, o)? } catch { f => m.fail(f) } }
+        .Sdk(o) => { let m = Manner.of(o.common); try { sdk(m, o)? } catch { f => m.fail(f) } }
+        .Inspect(o) => { let m = Manner.of(o.common); try { inspect(m, o)? } catch { f => m.fail(f) } }
+        .Sign(o) => { let m = Manner.of(o.common); if o.no_timestamp { provide { signing.NoStamps } { try { sign(m, o)? } catch { f => m.fail(f) } } } else { provide { AppleStamps } { try { sign(m, o)? } catch { f => m.fail(f) } } } }
+        .Key(o) => { let m = Manner.of(o.common); try { new_key(m, o)? } catch { f => m.fail(f) } }
+        .Release(o) => { let m = Manner.of(o.common); if o.no_timestamp { provide { signing.NoStamps, NetShelf } { try { release(m, o)? } catch { f => m.fail(f) } } } else { provide { AppleStamps, NetShelf } { try { release(m, o)? } catch { f => m.fail(f) } } } }
+        .Devices(o) => { let m = Manner.of(o.common); try { devices(m, o)? } catch { f => m.fail(f) } }
+        .Symbolize(o) => { let m = Manner.of(o.common); try { symbolize(m, o)? } catch { f => m.fail(f) } }
+    }
+}

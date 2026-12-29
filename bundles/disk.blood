@@ -1,0 +1,165 @@
+/// Between a tree and the disk.
+namespace bundles
+
+/// The two things that `std.sys.Fs` has no way to say.
+pub service Disk {
+    /// A symbolic link at `path`.
+    fn link(to: str, path: str) fails { std.sys.IoError }
+    /// Exactly these rights, whatever the user leaves out for new files.
+    fn allow(file: std.os.Fd, mode: u32) fails { std.sys.IoError }
+}
+
+/// This machine. Windows makes no links for a plain user, so there it says that it cannot.
+pub layer Disk.Live: Disk needs { std.os.Libc } {
+    fn link(to: str, path: str) fails { std.sys.IoError } { try { std.os.symlink(to, path)? } catch { e => fail std.sys.io_of(e.code, path) } }
+    fn allow(file: std.os.Fd, mode: u32) fails { std.sys.IoError } { try { std.os.fchmod(file.borrow().raw_fd(), mode)? } catch { e => fail std.sys.io_of(e.code, "") } }
+}
+
+/// How much of a file is in memory at a time.
+const PIECE: u64 = 1048576
+
+fn failed(what: str, path: str, e: std.sys.IoError) -> Wrong { wrong("cannot $what $path: ${e.kind}") }
+
+/// A file, or a folder with all that is in it, from the disk to `at` in the package. Links in a folder stay links.
+pub fn Tree.collect(mut t: Tree, at: str, from: str) needs { std.sys.Fs } fails { Wrong } {
+    // What was named may itself be a link: it is what it leads to that is wanted.
+    let real = try { std.sys.Fs.resolve(from)? } catch { e => fail failed("find", from, e) }
+    t.gather(at, real)?
+}
+
+fn Tree.gather(mut t: Tree, at: str, from: str) needs { std.sys.Fs } fails { Wrong } {
+    let said = try { std.sys.Fs.stat(from)? } catch { e => fail failed("find", from, e) }
+    match said.kind {
+        .File => t.file(at, from, if said.mode & 64 != 0 || is_program(from)? { PROGRAM } else { PLAIN })?
+        .Symlink => t.link(at, try { std.sys.Fs.read_link(from)? } catch { e => fail failed("read the link", from, e) })?
+        .Other => fail wrong("$from is neither a file nor a folder, so it cannot be packed")
+        .Dir => {
+            if !at.is_empty() { t.folder(at)? }
+            let listed = try { std.sys.Fs.list_lossless(from)? } catch { e => fail failed("list", from, e) }
+            if !listed.invalid.is_empty() { fail wrong("$from has a file whose name is not UTF-8: rename it") }
+            let names: Vec<str> = [e.name.clone() for e in listed.entries]
+            names.sort()
+            for name in names { t.gather(under(at, name), "$from/$name")? }
+        }
+    }
+}
+
+/// Whether a file starts like a program or a library of Apple or Linux. A disk of Windows does not say what may be started.
+fn is_program(path: str) -> bool needs { std.sys.Fs } fails { Wrong } {
+    let head = std.bytes.Bytes.new()
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { e => fail failed("open", path, e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = try { std.sys.Fs.read_at(fd, 0, 8, mut head)? } catch { e => fail failed("read", path, e) }
+    starts_program(head.view_of())
+}
+
+fn starts_program(b: [u8]) -> bool {
+    if b.len < 8 { return false }
+    if b[0] == 127 && b[1] == 'E' && b[2] == 'L' && b[3] == 'F' { return true }
+    if (b[0] == 0xCF || b[0] == 0xCE) && b[1] == 0xFA && b[2] == 0xED && b[3] == 0xFE { return true }
+    // Classes of Java start with the same four bytes as programs for two processors, then with their version, which is 45 or more.
+    b[0] == 0xCA && b[1] == 0xFE && b[2] == 0xBA && b[3] == 0xBE && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] < 45
+}
+
+/// The whole content of a file, or where a link leads.
+pub fn Item.load(item: Item) -> Vec<u8> needs { std.sys.Fs } fails { Wrong } {
+    match item.source {
+        .Bytes { data } => data.clone()
+        .File { path } => try { std.sys.Fs.read(path)? } catch { e => fail failed("read", path, e) }
+        .Link { to } => std.bytes.of_str(to)
+        .Folder => []
+    }
+}
+
+/// How long the content of a file is.
+fn Item.size(item: Item) -> u64 needs { std.sys.Fs } fails { Wrong } {
+    match item.source {
+        .Bytes { data } => data.len()
+        .File { path } => {
+            let fd = try { std.sys.Fs.open(path, .Read)? } catch { e => fail failed("open", path, e) }
+            defer std.sys.Fs.close_quiet(move fd)
+            try { std.sys.Fs.size(fd)? } catch { e => fail failed("read", path, e) }
+        }
+        .Link { .. } | .Folder => 0
+    }
+}
+
+/// The content of a file piece by piece.
+fn Item.pieces(item: Item, each: |[u8]| -> () fails E) needs { std.sys.Fs } fails { Wrong, E } {
+    match item.source {
+        .Bytes { data } => each(data)?
+        .File { path } => {
+            let fd = try { std.sys.Fs.open(path, .Read)? } catch { e => fail failed("open", path, e) }
+            defer std.sys.Fs.close_quiet(move fd)
+            let piece = std.bytes.Bytes.new()
+            let at = 0u64
+            loop {
+                piece.clear()
+                let n = try { std.sys.Fs.read_at(fd, at, PIECE, mut piece)? } catch { e => fail failed("read", path, e) }
+                if n == 0 { break }
+                each(piece.view_of())?
+                at += n
+            }
+        }
+        .Link { .. } | .Folder => {}
+    }
+}
+
+/// A name beside `path` for what is not finished yet. Two at work at once do not have the same.
+fn beside(path: str, word: str) -> str needs { std.sys.Fs } {
+    let cut = 0u64
+    for i in 0..path.len() { if path.byte(i) == '/' { cut = i + 1 } }
+    let name = path[cut..path.len()].clone()
+    let (process, nonce) = std.sys.Fs.temp_seed(name)
+    "${path[0..cut]}.$name.$process-$nonce.$word"
+}
+
+fn put(fd: std.os.Fd, bytes: [u8], path: str) needs { std.sys.Fs } fails { Wrong } { try { std.sys.Fs.write_all(fd, bytes)? } catch { e => fail failed("write", path, e) } }
+
+/// One file that is there in full, or as it was before.
+@inline
+fn whole_file(path: str, fill: |std.os.Fd| -> () fails E) needs { std.sys.Fs } fails { Wrong, E } {
+    let part = beside(path, "part")
+    errdefer drop(part)
+    {
+        let fd = try { std.sys.Fs.open(part, .CreateNew)? } catch { e => fail failed("write", part, e) }
+        defer std.sys.Fs.close_quiet(move fd)
+        fill(fd)?
+    }
+    try { std.sys.Fs.rename(part, path)? } catch { e => fail failed("write", path, e) }
+}
+
+fn drop(path: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(path) ?? () }
+
+/// The tree as a folder at `path`. What was there is replaced at once, when the new one is complete.
+pub fn Tree.write_to(t: Tree, path: str) needs { std.sys.Fs, Disk } fails { Wrong } {
+    t.whole()?
+    let part = beside(path, "part")
+    errdefer drop(part)
+    try { std.sys.Fs.make_dir_all(part)? } catch { e => fail failed("make the folder", part, e) }
+    for folder in t.folders() { try { std.sys.Fs.create_dir_mode("$part/$folder", PROGRAM)? } catch { e => fail failed("make the folder", "$part/$folder", e) } }
+    for item in t.all { item.write_to("$part/${item.path}")? }
+    let old = beside(path, "old")
+    let had = std.sys.Fs.exists(path) ?? false
+    if had { try { std.sys.Fs.rename(path, old)? } catch { e => fail failed("replace", path, e) } }
+    try { std.sys.Fs.rename(part, path)? } catch {
+        e => {
+            if had { std.sys.Fs.rename(old, path) ?? () }
+            fail failed("write", path, e)
+        }
+    }
+    if had { drop(old) }
+}
+
+fn Item.write_to(item: Item, path: str) needs { std.sys.Fs, Disk } fails { Wrong } {
+    match item.source {
+        .Folder => {}
+        .Link { to } => try { Disk.link(to, path)? } catch { e => fail failed("make the link", path, e) }
+        .Bytes { .. } | .File { .. } => {
+            let fd = try { std.sys.Fs.open(path, .CreateNew)? } catch { e => fail failed("write", path, e) }
+            defer std.sys.Fs.close_quiet(move fd)
+            item.pieces(|b| put(fd, b, path)?)?
+            try { Disk.allow(fd, item.mode)? } catch { e => fail failed("set the rights of", path, e) }
+        }
+    }
+}

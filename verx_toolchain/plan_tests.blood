@@ -1,0 +1,203 @@
+namespace verx_toolchain
+
+fn there(path: str) -> (str, str) { (path.clone(), "") }
+
+/// The Ubuntu of the report on building for other systems, with the folders that it had.
+fn ubuntu(arch: Arch) -> Drawn {
+    Drawn {
+        host: Host { system: .Linux, arch }
+        variables: [("PATH", "/usr/local/bin:/usr/bin"), ("HOME", "/root"), ("DARWIN_SYSROOT", "/w/k"), ("ANDROID_NDK_HOME", "/w/ndk"), ("VERX_LINUX_SYSROOT", "/w/linux"), ("XWIN_DIR", "/w/win")]
+        files: [
+            there("/usr/bin/clang"), there("/usr/bin/wasm-ld-20"), there("/usr/lib/llvm-20/bin/llvm-libtool-darwin")
+            there("/w/k/MacOSX.sdk/SDKSettings.json"), there("/w/k/iPhoneOS.sdk/SDKSettings.json"), there("/w/k/iPhoneSimulator.sdk/SDKSettings.json")
+            ("/w/ndk/source.properties", "Pkg.Desc = Android NDK\nPkg.Revision = 30.0.16248370\n")
+            there("/w/ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/stdio.h"), there("/w/ndk/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/21/include/stddef.h")
+            there("/w/linux/x64/usr/lib/libc.so"), there("/w/linux/arm64/usr/lib/libc.so")
+            there("/w/win/crt/include/vcruntime.h"), there("/w/win/sdk/include/ucrt/stdio.h"), there("/w/win/sdk/include/um/windows.h")
+            there("/w/win/crt/lib/x86_64/msvcrt.lib"), there("/w/win/sdk/lib/ucrt/x86_64/ucrt.lib"), there("/w/win/sdk/lib/um/x86_64/kernel32.lib")
+        ]
+        programs: [
+            ("/usr/bin/clang --version", "Ubuntu clang version 20.1.8 (++x)\nTarget: x"), ("/usr/bin/wasm-ld-20 --version", "Ubuntu LLD 20.1.8")
+            ("/usr/bin/libtool --version", "LLVM (http://llvm.org/):\n  LLVM version 20.1.8")
+        ]
+    }
+}
+
+fn planned(it: Drawn, ask: Ask) -> Plan fails { Trouble } { provide { Machine.Drawing(it) } { plan(ask)? } }
+
+fn refused(it: Drawn, target: Target) -> str { try { let _ = planned(it, Ask { target, work: "/b" })?; "it was planned" } catch { Trouble { what, fix } => "$what|$fix" } }
+
+fn setting(p: Plan, name: str) -> str {
+    for s in p.env { if s.name == name { return s.value.clone() } }
+    "none"
+}
+
+/// The script without the quotation marks around each word.
+fn wrapper(p: Plan) -> str {
+    for f in p.files { if f.path == setting(p, "BLOOD_CC") { return f.text.replace("'", "") } }
+    "none"
+}
+
+fn words(v: Vec<str>) -> str { std.text.join(v, " ") }
+
+test "from Ubuntu for macOS as it was proven" {
+    let p = planned(ubuntu(.Arm64), Ask { target: .MacArm64, work: "/b" })?
+    assert words(p.build("blood", "hi.main", "out")) == "blood build hi.main --target macos-arm64 --release -o out"
+    assert setting(p, "BLOOD_CC") == "/b/clang"
+    assert wrapper(p) == "#!/bin/sh\nexec /usr/bin/clang -isysroot /w/k/MacOSX.sdk -fuse-ld=lld -Wl,-adhoc_codesign -Wno-unused-command-line-argument \"$$@\"\n"
+    assert setting(p, "MACOSX_DEPLOYMENT_TARGET") == "15.0"
+    let x = planned(ubuntu(.Arm64), Ask { target: .MacX64, work: "/b", release: false })?
+    assert words(x.args) == "--target macos-x64 --release --lto full"
+    assert x.notes.len() == 1
+    assert words(planned(ubuntu(.Arm64), Ask { target: .IosArm64, work: "/b", symbols: true })?.args) == "--target ios-arm64 --symbols --release --emit staticlib"
+}
+
+test "from Ubuntu for iOS as it was proven" {
+    let p = planned(ubuntu(.Arm64), Ask { target: .IosArm64, work: "/b" })?
+    assert words(p.build("blood", "app", "entry.a")) == "blood build app --target ios-arm64 --release --emit staticlib -o entry.a"
+    assert setting(p, "BLOOD_IOS_SDK") == "/w/k/iPhoneOS.sdk"
+    let e = p.ending ?? (fail Trouble { what: "no ending", fix: "" })
+    assert words(e.command("entry.a", [], ["UIKit"], .None, "program")) == "/usr/bin/clang -target arm64-apple-ios18.0 -isysroot /w/k/iPhoneOS.sdk -fuse-ld=lld -fobjc-arc /b/main.c entry.a -framework UIKit -lobjc -Wl,-dead_strip -Wl,-dead_strip_dylibs -Wl,-adhoc_codesign -o program"
+    assert e.stack == .Some(8_388_608)
+    let s = planned(ubuntu(.Arm64), Ask { target: .IosSimArm64, work: "/b" })?
+    assert setting(s, "BLOOD_IOS_SIMULATOR_SDK") == "/w/k/iPhoneSimulator.sdk"
+    let f = s.ending ?? (fail Trouble { what: "no ending", fix: "" })
+    assert f.stack is .None
+    let c = words(f.command("entry.a", [], [], .Some("n.xcent"), "program"))
+    assert c.contains("-target arm64-apple-ios18.0-simulator ") && c.contains(" -Wl,-sectcreate,__TEXT,__entitlements,n.xcent -o program")
+}
+
+test "without LLVM's libtool at its fixed path iOS is refused, with the command that puts it there" {
+    let it = ubuntu(.X64)
+    it.programs.pop() ?? ("", "")
+    let why = refused(it, .IosArm64)
+    assert why.contains("sudo ln -sf /usr/lib/llvm-20/bin/llvm-libtool-darwin /usr/bin/libtool")
+}
+
+test "from Ubuntu for Android as it was proven" {
+    let p = planned(ubuntu(.Arm64), Ask { target: .AndroidArm64, product: .Library, work: "/b" })?
+    assert words(p.args) == "--target android-arm64 --release --emit cdylib"
+    let inside = "/w/ndk/toolchains/llvm/prebuilt/linux-x86_64"
+    let clang = "/usr/bin/clang --sysroot=$inside/sysroot -resource-dir=$inside/lib/clang/21 --rtlib=compiler-rt --unwindlib=libunwind"
+    assert wrapper(p) == "#!/bin/sh\nexec $clang -Xlinker /b/copy_file_range.o -fuse-ld=lld -Wno-unused-command-line-argument \"$$@\"\n"
+    assert words(p.first[0]).starts_with("$clang --target=aarch64-linux-android28 ")
+    // On x64 the NDK's own compiler runs, and knows its folders.
+    let q = planned(ubuntu(.X64), Ask { target: .AndroidArm64, work: "/b" })?
+    assert wrapper(q).starts_with("#!/bin/sh\nexec $inside/bin/clang -Xlinker ")
+}
+
+test "from Ubuntu for Linux, Windows and Wasm as it was proven" {
+    let l = planned(ubuntu(.Arm64), Ask { target: .LinuxX64, work: "/b" })?
+    assert wrapper(l) == "#!/bin/sh\nexec /usr/bin/clang --sysroot=/w/linux/x64 -fuse-ld=lld -Wno-unused-command-line-argument \"$$@\"\n"
+    let w = planned(ubuntu(.Arm64), Ask { target: .WindowsX64, work: "/b" })?
+    assert wrapper(w).starts_with("#!/bin/sh\nexec /usr/bin/clang -fuse-ld=lld -Wno-unused-command-line-argument -idirafter /w/win/crt/include ")
+    assert wrapper(w).contains("/libpath:/w/win/sdk/lib/um/x86_64")
+    let g = planned(ubuntu(.Arm64), Ask { target: .Wasm32, work: "/b" })?
+    assert words(g.build("blood", "field_guest", "g.wasm")) == "blood build field_guest --target wasm32 --cdylib --symbols -o g.wasm"
+    assert setting(g, "BLOOD_WASM_LD") == "/usr/bin/wasm-ld-20"
+}
+
+test "an old NDK is named and not used" {
+    let it = ubuntu(.X64)
+    it.variables = [("PATH", "/usr/bin"), ("HOME", "/root"), ("ANDROID_HOME", "/sdk")]
+    it.files = [("/sdk/ndk/27.0.1/source.properties", "Pkg.Revision = 27.0.1\n")]
+    assert refused(it, .AndroidArm64).starts_with("there is no NDK 30 in /sdk/ndk; there is 27.0.1, which is not used|")
+    it.variables.push(("ANDROID_NDK_HOME", "/sdk/ndk/27.0.1"))
+    assert refused(it, .AndroidArm64).starts_with("ANDROID_NDK_HOME is /sdk/ndk/27.0.1, NDK 27.0.1, and version 30 is needed|")
+    assert refused(it, .AndroidX64).starts_with("Blood 0.0.23 has no target android-x64|")
+}
+
+test "of several NDK the newest build of 30 is taken" {
+    let inside = "toolchains/llvm/prebuilt/linux-x86_64/sysroot/a"
+    let it = Drawn { host: Host { system: .Linux, arch: .X64 }, variables: [("ANDROID_HOME", "/s")], files: [
+        ("/s/ndk/30.0.9/source.properties", "Pkg.Revision = 30.0.9"), there("/s/ndk/30.0.9/$inside")
+        ("/s/ndk/30.0.16248370/source.properties", "Pkg.Revision = 30.0.16248370"), there("/s/ndk/30.0.16248370/$inside")
+        ("/s/ndk/31.0.1/source.properties", "Pkg.Revision = 31.0.1"), there("/s/ndk/31.0.1/$inside")
+    ] }
+    let ndk = provide { Machine.Drawing(it) } { find_ndk()? }
+    assert ndk.path == "/s/ndk/30.0.16248370"
+}
+
+test "zig comes after a folder with stubs and before the machine's own libraries" {
+    let it = ubuntu(.X64)
+    it.variables = [("PATH", "/usr/bin"), ("HOME", "/root")]
+    assert planned(it, Ask { target: .LinuxX64, work: "/b" })?.env.is_empty()
+    assert refused(it, .LinuxArm64).contains("zig is not on PATH")
+    // A package with the word in its name is not zig.
+    it.files.push(there("/nix/store/abc-zig-hook/nix-support/setup-hook"))
+    assert refused(it, .LinuxArm64).contains("zig is not on PATH")
+    it.files.push(there("/nix/store/def-zig-0.16.0/bin/zig"))
+    let p = planned(it, Ask { target: .LinuxArm64, work: "/b" })?
+    assert wrapper(p).contains("exec /nix/store/def-zig-0.16.0/bin/zig cc -target aarch64-linux-gnu.2.28 \"$$@\"")
+    assert words(planned(it, Ask { target: .LinuxX64, product: .Library, work: "/b" })?.args) == "--target linux-x64 --release --emit cdylib --lto off"
+}
+
+test "a program that is to need nothing of the system has musl in it" {
+    let it = ubuntu(.X64)
+    // Without zig it is as an app, and says so.
+    let own = planned(it, Ask { target: .LinuxArm64, work: "/b", alone: true })?
+    assert wrapper(own).contains("--sysroot=/w/linux/arm64") && own.notes.len() == 1
+    it.files.push(there("/nix/store/def-zig-0.16.0/bin/zig"))
+    let p = planned(it, Ask { target: .LinuxArm64, work: "/b", alone: true })?
+    assert words(p.args) == "--target linux-arm64 --release" && p.notes.is_empty()
+    assert wrapper(p).contains("exec /nix/store/def-zig-0.16.0/bin/zig cc -target aarch64-linux-musl \"$$@\"")
+    // An app keeps to what it is given.
+    assert wrapper(planned(it, Ask { target: .LinuxArm64, work: "/b" })?).contains("--sysroot=/w/linux/arm64")
+    assert planned(it, Ask { target: .MacArm64, work: "/b", alone: true })?.args == planned(it, Ask { target: .MacArm64, work: "/b" })?.args
+}
+
+test "zig is told the processor in its own words" {
+    if !(std.os.macos() || std.os.linux()) { return }
+    provide { std.sys.Host } {
+        let dir = "tmp/verx-zig"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.write("$dir/zig", std.bytes.of_str("#!/bin/sh\nfor a; do echo \"$$a\"; done\n"))?
+        std.sys.Fs.write("$dir/cc", std.bytes.of_str(zig_script("$dir/run", "clang", "aarch64-linux-musl")))?
+        std.sys.Fs.write("$dir/run", std.bytes.of_str("#!/bin/sh\nexec /bin/sh '$dir/zig' \"$$@\"\n"))?
+        let mode = std.sys.command("/bin/chmod")
+        mode.args = ["755", "$dir/run"]
+        let _ = run(mode)?
+        for (given, got) in [("-march=x86-64-v3", "-mcpu=x86_64_v3"), ("-march=armv8.2-a+fp16+dotprod", "-mcpu=generic+v8_2a+fp16+dotprod"), ("-O2", "-O2")] {
+            let c = std.sys.command("/bin/sh")
+            c.args = ["$dir/cc", "-c", given.clone(), "--target=x", "a b.c"]
+            assert run(c)? == "cc\n-target\naarch64-linux-musl\n-c\n$got\na b.c\n"
+        }
+    }
+}
+
+test "a Windows without its libraries and a clang that is too old say what to do" {
+    let it = ubuntu(.X64)
+    assert refused(it, .WindowsArm64).contains("there is no crt/lib/aarch64/msvcrt.lib|Run verx sdk install windows")
+    it.programs = [("/usr/bin/clang --version", "Ubuntu clang version 18.1.3")]
+    assert refused(it, .LinuxX64).starts_with("/usr/bin/clang is version 18, and 19 or newer is needed|")
+}
+
+test "on Windows a small program stands in for the script, and iOS is refused" {
+    let it = Drawn {
+        host: Host { system: .Windows, arch: .X64 }
+        variables: [("PATH", "C:\\bin"), ("ProgramFiles", "C:\\Program Files"), ("LOCALAPPDATA", "C:\\L"), ("ANDROID_NDK_HOME", "D:\\ndk")]
+        files: [there("C:\\Program Files\\LLVM\\bin\\clang.exe"), ("D:\\ndk\\source.properties", "Pkg.Revision = 30.0.16248370\r\n"), there("D:\\ndk\\toolchains\\llvm\\prebuilt\\windows-x86_64\\sysroot\\a")]
+        programs: [("C:\\Program Files\\LLVM\\bin\\clang.exe --version", "clang version 21.1.0")]
+    }
+    let p = planned(it, Ask { target: .AndroidArm64, work: "C:\\b" })?
+    assert setting(p, "BLOOD_CC") == "C:\\b\\clang.exe"
+    assert words(p.first[1]) == "C:\\Program Files\\LLVM\\bin\\clang.exe -w -o C:\\b\\clang.exe C:\\b\\clang.c"
+    // "D: in UTF-16
+    assert p.files[1].text.contains("before[] = { 34, 68, 58, 92, ")
+    let w = planned(it, Ask { target: .WindowsX64, work: "C:\\b" })?
+    assert setting(w, "BLOOD_CC") == "C:\\Program Files\\LLVM\\bin\\clang.exe"
+    assert refused(it, .IosArm64).contains("Windows has no such path")
+}
+
+test "the stack is written into LC_MAIN and nowhere else" {
+    let image: Vec<u8> = Vec.filled(80, 0)
+    let bytes: Vec<(u64, u8)> = [(0, 0xCF), (1, 0xFA), (2, 0xED), (3, 0xFE), (16, 2), (32, 0x19), (36, 16), (48, 0x28), (51, 0x80), (52, 24)]
+    for p in bytes { image[p.0] = p.1 }
+    let want = image.clone()
+    want[66] = 0x80
+    set_main_stack(mut image, 8_388_608)?
+    assert image == want
+    image[48] = 0
+    assert (try set_main_stack(mut image, 1)) is .Err
+}

@@ -1,0 +1,383 @@
+/// What an app or a package that is there says of itself: read from its files, without mounting, unpacking or starting anything.
+namespace verx
+
+@derive(cli.Command)
+struct InspectArgs {
+    common: Common
+    @cli.Command(positional: true, value_name: "PATH", help: "An .app, .ipa, .dmg, .deb, .tar.gz, .zip of an app for Windows, a program for macOS, iOS or Windows, a guest (.wasm) or a property list")
+    path: str
+    @cli.Command(value_name: "FILE", help: "Write the property list at PATH there, as XML")
+    to_xml: Option<str>
+    @cli.Command(value_name: "FILE", help: "Write the property list at PATH there, in binary")
+    to_binary: Option<str>
+}
+
+/// A guest in an app. `needs` is none if the file does not say what it asks for.
+struct GuestRow { path: str, size: u64, functions: u64, needs: Option<u64>, may: u64 }
+
+struct Seen {
+    kind: str
+    /// In the order in which they are shown.
+    fields: Vec<(str, str)> = []
+    rights: Option<plist.Value> = .None
+    /// Whether the entitlements are there in the form that iOS reads.
+    in_der: bool = false
+    guests: Vec<GuestRow> = []
+    problems: Vec<signing.Problem> = []
+    warnings: Vec<str> = []
+}
+
+fn Seen.add(mut s: Seen, key: str, value: str) { if !value.is_empty() { s.fields.push((key.clone(), value.clone())) } }
+
+fn Seen.field(s: Seen, key: str) -> str { for f in s.fields { if f.0 == key { return f.1.clone() } }; "" }
+
+fn inspect(m: Manner, o: InspectArgs) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    if o.to_xml is .Some(_) && o.to_binary is .Some(_) { fail Failed { text: "--to-xml and --to-binary cannot go together", usage: true } }
+    if o.to_xml is .Some(to) { return convert(m, o.path, to, true)? }
+    if o.to_binary is .Some(to) { return convert(m, o.path, to, false)? }
+    let path = without_slash(o.path)
+    let s = see(path, seconds_now())?
+    report(if m.json { s.json(path) } else { s.text(path) })?
+    0u8
+}
+
+fn without_slash(path: str) -> str {
+    let out = path.clone()
+    while out.len() > 1 && out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+fn read_all(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Failed } { std.sys.Fs.read(path) catch { e => fail unwritten(e) } }
+
+fn convert(m: Manner, from: str, to: str, xml: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    try {
+        let v = plist.read(read_all(from)?)?
+        std.sys.Fs.write_atomic(to, if xml { std.bytes.of_str(plist.write_xml(v)?) } else { plist.write_binary(v)? })?
+    } catch {
+        plist.BadPlist { why } => fail Failed { text: "$from: $why" }
+        std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+    report(if m.json { "{\n  \"ok\": true,\n  \"src\": ${quoted(from)},\n  \"dst\": ${quoted(to)},\n  \"format\": \"${if xml { "xml" } else { "binary" }}\"\n}" } else { to.clone() })?
+    0u8
+}
+
+const NOT_YET: [(str, str); 10] = [
+    (".apk", "Android"), (".aab", "Android"), (".exe", "Windows"), (".dll", "Windows"), (".msix", "Windows"), (".msi", "Windows")
+    (".rpm", "Linux"), (".appimage", "Linux"), (".pkg", "installers of macOS"), (".zip", "plain zips")
+]
+
+/// Refuses what other systems have; it is planned, and nobody should take the answer for a damaged file.
+fn refuse_others(path: str, does: str) fails { Failed } {
+    let low = path.lower()
+    for n in NOT_YET { if low.ends_with(n.0) { fail Failed { text: "$path: verx does not $does ${n.0} files (${n.1}) yet", usage: true } } }
+}
+
+/// `now` is for the profile, which may have ended.
+fn see(path: str, now: i64) -> Seen needs { std.sys.Fs } fails { Failed } {
+    if !there(path) { fail Failed { text: "there is no $path", usage: true } }
+    let low = path.lower()
+    try {
+        let is_folder = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind is .Dir
+        if is_folder {
+            if !low.ends_with(".app") { fail Failed { text: "$path is a folder, but no .app", usage: true } }
+            let s = Seen { kind: "apple-bundle" }
+            see_app(mut s, signing.read_folder(path)?, now)?
+            return s
+        }
+        if low.ends_with(".ipa") {
+            let s = Seen { kind: "ipa" }
+            see_packed(mut s, bundles.read_zip(read_all(path)?)?, "Payload/", now)?
+            return s
+        }
+        if low.ends_with(".dmg") {
+            let d = bundles.read_dmg(read_all(path)?)?
+            let s = Seen { kind: "dmg" }
+            s.add("volume", d.name)
+            see_packed(mut s, move d.files, "", now)?
+            return s
+        }
+        if low.ends_with(".deb") { return see_deb(read_all(path)?)? }
+        if low.ends_with(".tar.gz") || low.ends_with(".tgz") { return see_tar(read_all(path)?)? }
+        if low.ends_with(".zip") { return see_windows_zip(read_all(path)?)? }
+        if low.ends_with(".exe") || low.ends_with(".dll") { return see_exe_file(std.path.file_name(path) ?? path.clone(), read_all(path)?)? }
+        refuse_others(path, "read")?
+        let b = read_all(path)?
+        if low.ends_with(".wasm") {
+            let s = Seen { kind: "guest" }
+            see_guest(mut s, path, b)
+            if s.guests.is_empty() { fail Failed { text: "$path is no Wasm, or it is damaged" } }
+            return s
+        }
+        if signing.is_program(b) { return see_program(std.path.file_name(path) ?? path.clone(), b)? }
+        if low.ends_with(".plist") || low.ends_with(".entitlements") || low.ends_with(".strings") {
+            let s = Seen { kind: "plist" }
+            s.rights = .Some(plist.read(b)?)
+            return s
+        }
+    } catch {
+        bundles.Wrong { text } => fail Failed { text: "$path: $text" }
+        signing.SignError { path: at, why } => fail Failed { text: if at.is_empty() || at == path { "$path: $why" } else { "$path: $at: $why" } }
+        plist.BadPlist { why } => fail Failed { text: "$path: $why" }
+        std.sys.IoError { path: at, kind } => fail unwritten(std.sys.IoError { path: at, kind })
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+    fail Failed { text: "verx does not know what $path is", hint: "it reads .app, .ipa, .dmg, .deb, .tar.gz, .zip for Windows, programs for macOS, iOS and Windows, guests (.wasm) and property lists", usage: true }
+}
+
+/// The app in a package. `above` is the folder that it is in there.
+fn see_packed(mut s: Seen, move all: Vec<bundles.Found>, above: str, now: i64) fails { Failed, plist.BadPlist, signing.SignError } {
+    let name = ""
+    let more: Vec<str> = []
+    for f in all {
+        if !f.path.starts_with(above) { continue }
+        let first = std.text.splitn(f.path[above.len()..].clone(), "/", 2)[0].clone()
+        if !first.ends_with(".app") || first == name || more.contains(first) { continue }
+        if name.is_empty() { name = first } else { more.push(first) }
+    }
+    if name.is_empty() { fail Failed { text: "there is no app in it" } }
+    for n in more { s.warnings.push("there is another app in it, which is not told of here: $n") }
+    s.add("bundle", name)
+    s.add("file_count", "${all.len()}")
+    let files: Vec<signing.Entry> = []
+    let skip = above.len() + name.len() + 1
+    for f in move all {
+        if !f.path.starts_with("$above$name/") { continue }
+        let path = f.path[skip..].clone()
+        files.push(match f.link {
+            .Some(to) => signing.Entry { path, content: .Link(to.clone()) }
+            .None => signing.Entry { path, content: .File(f.data.clone()), executable: f.mode & 0o111 != 0 }
+        })
+    }
+    see_app(mut s, files, now)?
+}
+
+/// An app for the iPhone that the store installed on a Mac is wrapped into a folder, with nothing else around it but what the store says of it.
+fn unwrapped(move all: Vec<signing.Entry>) -> Vec<signing.Entry> {
+    let top = ""
+    for e in all { if e.path.starts_with("Wrapper/") && e.path.ends_with(".app/Info.plist") && e.path.count("/") == 2 { top = e.path[0..e.path.len() - 10].clone() } }
+    if top.is_empty() { return all }
+    let out: Vec<signing.Entry> = []
+    for e in move all {
+        let signing.Entry { path, content, executable } = move e
+        if path.starts_with(top) { out.push(signing.Entry { path: path[top.len()..].clone(), content: move content, executable }) }
+    }
+    out
+}
+
+fn file_in(files: Vec<signing.Entry>, path: str) -> Vec<u8> {
+    for f in files { if f.path == path && f.content is .File(bytes) { return bytes.clone() } }
+    []
+}
+
+/// An app of macOS or iOS, by its files.
+fn see_app(mut s: Seen, move all: Vec<signing.Entry>, now: i64) fails { Failed, plist.BadPlist, signing.SignError } {
+    let files = unwrapped(move all)
+    let mac = files.any({ f => f.path == "Contents/Info.plist" })
+    let info = file_in(files, if mac { "Contents/Info.plist" } else { "Info.plist" })
+    if info.is_empty() { fail Failed { text: "the app has no Info.plist" } }
+    let list = plist.read(info)?
+    s.add("layout", if mac { "macOS (.app)" } else { "iOS (.app)" })
+    s.add("plist_format", if info.len() > 8 && info.view_of()[0..8] == b"bplist00" { "bplist00" } else { "XML" })
+    s.add("name", list.text_at("CFBundleDisplayName") ?? (list.text_at("CFBundleName") ?? ""))
+    s.add("bundle_id", list.text_at("CFBundleIdentifier") ?? "")
+    let (short, build) = (list.text_at("CFBundleShortVersionString") ?? "", list.text_at("CFBundleVersion") ?? "")
+    s.add("version", if short.is_empty() { build } else if build.is_empty() { short } else { "$short ($build)" })
+    let program = list.text_at("CFBundleExecutable") ?? ""
+    s.add("executable", program)
+    s.add("min_os", list.text_at(if mac { "LSMinimumSystemVersion" } else { "MinimumOSVersion" }) ?? "")
+    if !mac { if list.at("UIApplicationSceneManifest") is .Some(_) { s.add("scene_manifest", "present") } else { s.warnings.push("iOS Info.plist has no UIApplicationSceneManifest") } }
+    let size = 0u64
+    for f in files { if f.content is .File(bytes) { size += bytes.len() } }
+
+    if program.is_empty() { s.warnings.push("Info.plist is missing CFBundleExecutable") } else {
+        let image = file_in(files, if mac { "Contents/MacOS/$program" } else { program })
+        if image.is_empty() { s.warnings.push("Declared executable '$program' does not exist") } else if !signing.is_program(image) { s.warnings.push("'$program' is no program for a Mac or an iPhone, but a script or something else") } else {
+            s.add("program_size", "${image.len()}")
+            see_image(mut s, image)?
+        }
+    }
+    s.add("size", "$size")
+    s.add("files", "${files.len()}")
+    see_profile(mut s, file_in(files, if mac { "Contents/embedded.provisionprofile" } else { "embedded.mobileprovision" }), now)
+    if !mac && s.field("macho_platform") == "ios" && s.field("signed") == "true" && s.field("profile").is_empty() { s.warnings.push("there is no provisioning profile in it, and no iPhone takes the app without one") }
+    for f in files { if f.path.ends_with(".wasm") && f.content is .File(bytes) { see_guest(mut s, f.path, bytes) } }
+    if s.field("signed") == "true" { s.checked(signing.verify_bundle(mut files)) }
+}
+
+/// Whether the signature holds: every hash in it is worked out again. That the certificate is Apple's is not looked at.
+fn Seen.checked(mut s: Seen, move found: Vec<signing.Problem>) {
+    let open = !found.is_empty() && !found.any({ p => !p.is_open() })
+    s.add("signature_valid", if found.is_empty() { "true" } else if open { "unknown" } else { "false" })
+    s.problems = found
+}
+
+/// What the program says that speaks for all in the image.
+fn see_image(mut s: Seen, image: [u8]) fails { signing.SignError, plist.BadPlist } {
+    let all = signing.look(image)?
+    let p = all[signing.speaking(all)].clone()
+    let kinds: Vec<str> = [a.processor.clone() for a in all]
+    s.add("macho_platform", p.system)
+    s.add("macho_minos", p.oldest)
+    s.add("sdk", p.sdk)
+    s.add("architectures", std.text.join(kinds, ", "))
+    s.add("uuid", p.uuid)
+    let it = match p.signature { .Some(x) => x.clone(), .None => { s.add("signed", "false"); return } }
+    s.add("signed", "true")
+    s.add("signature", if it.names.is_empty() { "ad hoc" } else { it.names[0] })
+    if it.names.len() > 1 { let above: Vec<str> = [it.names[i].clone() for i in 1..it.names.len()]; s.add("signed_through", std.text.join(above, ", ")) }
+    s.add("team", it.team)
+    s.add("signature_id", it.identifier)
+    s.add("hardened_runtime", if it.hardened { "true" } else { "false" })
+    s.add("cdhash", it.cdhash)
+    s.add("timestamp", match it.stamped_at { .Some(t) => std.time.format_rfc3339(std.time.Timestamp { ns: t * 1_000_000_000 }), .None => "" })
+    if it.stamped_at is .None && !it.names.is_empty() && it.names[0].starts_with("Developer ID") { s.warnings.push("the signature has no time stamp, and Apple does not notarize without one") }
+    s.in_der = it.in_der
+    if !it.rights.is_empty() { s.rights = .Some(plist.read(it.rights)?) }
+}
+
+fn see_program(name: str, image: [u8]) -> Seen fails { signing.SignError, plist.BadPlist } {
+    let s = Seen { kind: "program" }
+    see_image(mut s, image)?
+    s.add("size", "${image.len}")
+    if s.field("signed") == "true" { s.checked(signing.verify_file(name, image)) }
+    s
+}
+
+fn day_text(seconds: i64) -> str { std.time.format_date(std.time.civil_from_days(seconds / 86400)) }
+
+fn see_profile(mut s: Seen, bytes: Vec<u8>, now: i64) {
+    if bytes.is_empty() { return }
+    let p = plist.read_profile(bytes) catch { plist.BadPlist { why } => { s.warnings.push("the provisioning profile: $why"); return } }
+    s.add("profile", "${p.name} (${p.team_name})")
+    s.add("profile_app_id", p.app_id)
+    s.add("profile_ends", day_text(p.expires))
+    s.add("profile_devices", if p.all_devices { "all" } else if p.is_for_store() { "none, for the store" } else { "${p.devices.len()}" })
+    if p.expires <= now { s.warnings.push("the provisioning profile ended on ${day_text(p.expires)}") }
+}
+
+fn see_guest(mut s: Seen, path: str, bytes: [u8]) {
+    let a = verx_guest.about(bytes) catch { verx_guest.Damaged {} => { s.warnings.push("$path is no Wasm, or it is damaged"); return } }
+    s.guests.push(GuestRow { path: path.clone(), size: bytes.len, functions: a.functions, needs: match a.needs { .Some(n) => .Some(n.len()), .None => .None }, may: a.may.len() })
+}
+
+/// What is asked of a Linux: the processors of its programs, and the newest version of the C library that one of them names.
+fn see_elves(mut s: Seen, files: Vec<bundles.Found>) {
+    let (kinds, programs, libraries, glibc) = (Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), 0u64)
+    let size = 0u64
+    for f in files {
+        size += f.data.len()
+        if f.path.ends_with(".wasm") { see_guest(mut s, f.path, f.data) }
+        if f.data.len() < 64 || f.data.view_of()[0..4] != b"\x7fELF" { continue }
+        programs.push(f.path.clone())
+        let kind = match f.data[18].to_u64() | f.data[19].to_u64() << 8 { 62 => "x86_64", 183 => "aarch64", 3 => "i386", 40 => "arm", 243 => "riscv64", _ => "another processor" }
+        if !kinds.contains(kind) { kinds.push(kind.clone()) }
+        for l in libraries_of(f.data) { if !libraries.contains(l) { libraries.push(l.clone()) } }
+        glibc = std.num.max(glibc, newest_glibc(f.data))
+    }
+    if !programs.is_empty() { s.add("binaries", std.text.join(programs, ", ")) }
+    if !kinds.is_empty() { s.add("architectures", std.text.join(kinds, ", ")) }
+    if !programs.is_empty() { s.add("libraries", if libraries.is_empty() { "none" } else { std.text.join(libraries, ", ") }) }
+    if glibc > 0 { s.add("min_glibc", "2.$glibc") }
+    s.add("size", "$size")
+    s.add("files", "${files.len()}")
+}
+
+/// The second number of the newest `GLIBC_2.x` that is written in a program.
+fn newest_glibc(b: [u8]) -> u64 {
+    let (out, at) = (0u64, 0u64)
+    loop {
+        at = std.bytes.find(b, at, b.len, b"GLIBC_2.")
+        if at >= b.len { return out }
+        at += 8
+        let n = 0u64
+        while at < b.len && b[at] >= '0' && b[at] <= '9' && n < 1000 { n = n * 10 + (b[at] - '0').to_u64(); at += 1 }
+        out = std.num.max(out, n)
+    }
+}
+
+fn see_deb(b: [u8]) -> Seen fails { bundles.Wrong } {
+    let d = bundles.read_deb(b)?
+    let s = Seen { kind: "deb" }
+    s.add("ar_members", std.text.join(d.members, ", "))
+    for part in [("debian_binary", "debian-binary"), ("control_archive", "control.tar"), ("data_archive", "data.tar")] { s.add(part.0, if d.members.any({ n => n.starts_with(part.1) }) { "present" } else { "missing" }) }
+    for k in [("bundle_id", "Package"), ("version", "Version"), ("architecture", "Architecture"), ("maintainer", "Maintainer"), ("depends", "Depends"), ("installed_kb", "Installed-Size")] { s.add(k.0, d.says(k.1)) }
+    see_elves(mut s, d.files)
+    s.add("signed", "false")
+    s
+}
+
+fn see_tar(b: [u8]) -> Seen fails { bundles.Wrong } {
+    let files = bundles.read_tar_gz(b)?
+    let s = Seen { kind: "targz" }
+    s.add("entry_count", "${files.len()}")
+    let entry = files.find({ f => f.path.ends_with(".desktop") })
+    s.add("has_desktop", if entry is .Some(_) { "true" } else { "false" })
+    if entry is .Some(f) {
+        // The entry is named after the id of the app.
+        let file = std.path.file_name(f.path) ?? ""
+        s.add("bundle_id", file[0..file.len() - 8].clone())
+        for line in std.text.from_utf8_lossy(f.data).split("\n") { if line.starts_with("Name=") { s.add("name", line[5..].clone()); break } }
+    }
+    see_elves(mut s, files)
+    s.add("signed", "false")
+    s
+}
+
+/// A property list as JSON. Data is in Base64 and a date as text, which JSON has no form for.
+fn json_of(v: plist.Value) -> str {
+    match v {
+        .Flag(b) => if b { "true" } else { "false" }
+        .Int(n) => "$n"
+        .Real(r) => std.json.encode(r)
+        .Text(t) => quoted(t)
+        .Date(at) => quoted(std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000_000 }))
+        .Data(b) => quoted(std.enc.base64_str(b, .Standard))
+        .List(items) => { let all: Vec<str> = [json_of(i) for i in items]; "[${std.text.join(all, ", ")}]" }
+        .Dict(d) => {
+            let all: Vec<str> = []
+            for k in d.keys() { if d.get_view(k) is .Some(x) { all.push("${quoted(k)}: ${json_of(x)}") } }
+            "{${std.text.join(all, ", ")}}"
+        }
+    }
+}
+
+fn rows_of(name: str, rows: Vec<str>) -> str { if rows.is_empty() { "  \"$name\": []" } else { "  \"$name\": [\n    ${std.text.join(rows, ",\n    ")}\n  ]" } }
+
+fn Seen.json(s: Seen, path: str) -> str {
+    let fields: Vec<str> = ["    ${quoted(f.0)}: ${quoted(f.1)}" for f in s.fields]
+    let guests: Vec<str> = []
+    for g in s.guests {
+        let asks = match g.needs { .Some(n) => "$n", .None => "null" }
+        guests.push("{ \"path\": ${quoted(g.path)}, \"size\": ${g.size}, \"functions\": ${g.functions}, \"operations\": $asks, \"optional_operations\": ${g.may} }")
+    }
+    let parts: Vec<str> = [
+        "  \"ok\": true", "  \"path\": ${quoted(path)}", "  \"kind\": ${quoted(s.kind)}"
+        if fields.is_empty() { "  \"fields\": {}" } else { "  \"fields\": {\n${std.text.join(fields, ",\n")}\n  }" }
+        "  \"${if s.kind == "plist" { "root" } else { "entitlements" }}\": ${match s.rights { .Some(v) => json_of(v), .None => "{}" }}"
+        rows_of("guests", guests)
+        rows_of("problems", ["{ \"path\": ${quoted(p.path)}, \"why\": ${quoted(p.why)} }" for p in s.problems])
+        rows_of("warnings", [quoted(w) for w in s.warnings])
+    ]
+    "{\n${std.text.join(parts, ",\n")}\n}"
+}
+
+/// So many mistakes are shown to people; a script gets all.
+const SHOWN: u64 = 10
+
+fn Seen.text(s: Seen, path: str) -> str {
+    let out: Vec<str> = ["verx inspect [${s.kind}] (ok): $path"]
+    for f in s.fields { out.push("  ${f.0}: ${f.1}") }
+    if s.rights is .Some(v) {
+        out.push(if s.kind == "plist" { "  root:" } else { "  entitlements:" })
+        if v is .Dict(d) { for k in d.keys() { if d.get_view(k) is .Some(x) { out.push("    $k: ${json_of(x)}") } } } else { out.push("    ${json_of(v)}") }
+    }
+    for g in s.guests {
+        let asks = match g.needs { .Some(n) => "asks for $n operations${if g.may == 0 { "" } else { " and can do without ${g.may} more" }}", .None => "does not say what it asks for" }
+        out.push("  guest ${g.path}: ${g.size} bytes, ${g.functions} functions, $asks")
+    }
+    for i in 0..std.num.min(s.problems.len(), SHOWN) { let p = s.problems[i]; out.push("  ${if p.is_open() { "[UNCHECKED]" } else { "[BROKEN]" }} ${if p.path.is_empty() { "" } else { "${p.path}: " }}${p.why}") }
+    if s.problems.len() > SHOWN { out.push("  and ${s.problems.len() - SHOWN} more") }
+    for w in s.warnings { out.push("  [WARN] $w") }
+    std.text.join(out, "\n")
+}

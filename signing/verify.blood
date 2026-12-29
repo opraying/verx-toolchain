@@ -1,0 +1,258 @@
+/// Checking: every hash is worked out again, and what does not fit is named. **Who** signed is not checked; a
+/// signature with a certificate passes here if the files are what was signed.
+namespace signing
+
+/// The hashes of what lies around a program and is signed with it. `.None` is what is not there.
+struct Around { info: Option<[u8; 32]>, resources: Option<[u8; 32]> }
+
+fn hash_of(bytes: Option<[u8]>) -> Option<[u8; 32]> { if bytes is .Some(b) { .Some(std.crypto.sha256(b)) } else { .None } }
+
+/// Checks a program or library that lies in no bundle. No problems, an empty list: it is as it was signed.
+pub fn verify_file(name: str, image: [u8]) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    let _ = verify_loose(name, image, mut out)
+    out
+}
+
+fn verify_loose(path: str, image: [u8], mut out: Vec<Problem>) -> Vec<Vec<u8>> {
+    let own = try { own_info(image)? } catch {
+        SignError { why, .. } => {
+            out.push(Problem { path: path.clone(), why: why })
+            return []
+        },
+    }
+    verify_image(path, image, Around { info: if own is .Some(b) { .Some(std.crypto.sha256(b)) } else { .None }, resources: .None }, mut out)
+}
+
+/// Checks every program in an image, and answers their cdhashes.
+fn verify_image(path: str, image: [u8], around: Around, mut out: Vec<Problem>) -> Vec<Vec<u8>> {
+    let hashes: Vec<Vec<u8>> = []
+    let all = try { slices(image)? } catch {
+        SignError { why, .. } => {
+            out.push(Problem { path: path.clone(), why: why })
+            return []
+        },
+    }
+    for s in all {
+        let whys: Vec<str> = []
+        match verify_thin(image[s.offset..s.offset + s.size], around, mut whys) {
+            .Some(h) => hashes.push(h),
+            .None => if whys.len() == 0 { whys.push("its signature is damaged; sign it again") },
+        }
+        for w in move whys { out.push(Problem { path: path.clone(), why: if all.len() > 1 { "${processor(s)}: $w" } else { w } }) }
+    }
+    hashes
+}
+
+/// The blob of a kind in a table of blobs, whole.
+fn blob_at(table: [u8], kind: u32) -> Option<[u8]> {
+    let count = binfmt.u32_be(table, 8)?.to_u64()
+    if count > 64 { return .None }
+    for i in 0..count {
+        if binfmt.u32_be(table, 12 + 8 * i)? == kind {
+            let at = binfmt.u32_be(table, 16 + 8 * i)?.to_u64()
+            return binfmt.span(table, at, binfmt.u32_be(table, at + 4)?.to_u64())
+        }
+    }
+    .None
+}
+
+/// The directory with SHA-256: the first one, or one of the others that old systems pass over.
+fn directory_of(table: [u8]) -> Option<[u8]> {
+    let kinds: [u32; 6] = [0, 0x1000, 0x1001, 0x1002, 0x1003, 0x1004]
+    for k in kinds {
+        if blob_at(table, k) is .Some(cd) {
+            if cd.len >= 44 && binfmt.u32_be(cd, 0)? == binfmt.CS_CODEDIRECTORY_MAGIC && cd[37] == binfmt.CS_HASHTYPE_SHA256 { return .Some(cd) }
+        }
+    }
+    .None
+}
+
+/// Checks one program. Answers its cdhash, or nothing if there is no signature that can be read.
+fn verify_thin(image: [u8], around: Around, mut whys: Vec<str>) -> Option<Vec<u8>> {
+    let file = binfmt.parse_macho64(image)?
+    if file.code_signature.is_none() {
+        whys.push("not signed")
+        return .None
+    }
+    let parts = binfmt.signature_parts(file)?
+    let table = binfmt.span(image, parts.dataoff, parts.datasize)?
+    if binfmt.u32_be(table, 0)? != binfmt.CS_SUPERBLOB_MAGIC { return .None }
+    let cd = directory_of(table) ?? {
+        whys.push("signed with SHA-1 only, which is no longer safe; sign it again")
+        return .None
+    }
+    let first = binfmt.u32_be(cd, 16)?.to_u64()
+    let special = binfmt.u32_be(cd, 24)?.to_u64()
+    let pages = binfmt.u32_be(cd, 28)?.to_u64()
+    let limit = binfmt.u32_be(cd, 32)?.to_u64()
+    let shift = cd[39].to_u64()
+    if cd[36] != 32 || shift < 12 || shift > 16 || special > 64 || special * 32 > first { return .None }
+    let hashes = binfmt.span(cd, first, pages * 32)?
+    let page = 1u64 << shift
+    if limit != parts.dataoff || pages != (limit + page - 1) / page {
+        whys.push("its signature is for a program of another length")
+        return .None
+    }
+    let wrong: u64 = 0
+    for p in 0..pages {
+        let digest: [u8; 32] = std.crypto.sha256(image[p * page..std.num.min((p + 1) * page, limit)])
+        if !std.bytes.eq(digest, hashes[p * 32..(p + 1) * 32]) { wrong += 1 }
+    }
+    if wrong > 0 { whys.push("changed after it was signed ($wrong of $pages pages)") }
+
+    let kinds: [(u32, str); 5] = [
+        (SLOT_INFO, "Info.plist"), (SLOT_REQUIREMENTS, "requirements"), (SLOT_RESOURCES, "CodeResources"),
+        (SLOT_ENTITLEMENTS, "entitlements"), (SLOT_ENTITLEMENTS_DER, "entitlements in DER"),
+    ]
+    for k in kinds {
+        let slot = k.0.to_u64()
+        let told: Option<[u8]> = if slot > special { .None } else { .Some(cd[first - slot * 32..first - slot * 32 + 32]) }
+        if told is .Some(t) {
+            let zero = true
+            for b in t { if b != 0 { zero = false } }
+            if zero { told = .None }
+        }
+        let there = if k.0 == SLOT_INFO { around.info } else if k.0 == SLOT_RESOURCES { around.resources } else { hash_of(blob_at(table, k.0)) }
+        match (told, there) {
+            (.None, .None) => {},
+            (.Some(_), .None) => whys.push("signed with ${k.1}, which is missing"),
+            (.None, .Some(_)) => whys.push("there is ${k.1}, but the signature does not cover it"),
+            (.Some(t), .Some(hash)) => {
+                if !std.bytes.eq(hash, t) { whys.push("its ${k.1} changed after it was signed") }
+            },
+        }
+    }
+    .Some(std.crypto.sha256(cd)[0..20].to_vec())
+}
+
+/// Checks an app and all code in it: every hash of every file. An empty list: it is as it was signed.
+pub fn verify_bundle(mut files: Vec<Entry>) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    try { sort_files(mut files)? } catch { SignError { path, why } => { out.push(Problem { path: path, why: why }); return out } }
+    let _ = verify_at(files, "", mut out)
+    out
+}
+
+fn verify_at(files: Vec<Entry>, base: str, mut out: Vec<Problem>) -> Vec<Vec<u8>> {
+    let l = try { layout_of(files, base, false)? } catch {
+        SignError { path, why } => {
+            out.push(Problem { path: path, why: why })
+            return []
+        },
+    }
+    try { check_root(files, l)? } catch { SignError { path, why } => out.push(Problem { path: path, why: why }) }
+    let inside = inner_code(files, l)
+    let hashes: Vec<Vec<Vec<u8>>> = []
+    for i in inside {
+        let path = under(l.root, i.path)
+        if unread(files, i, path) is .Some(why) {
+            out.push(Problem { path, why })
+            hashes.push([])
+            continue
+        }
+        hashes.push(if i.is_bundle { verify_at(files, path, mut out) } else { verify_loose(path, file_at(files, path) ?? b"", mut out) })
+    }
+    let seal_path = under(l.root, "_CodeSignature/CodeResources")
+    let seal = file_at(files, seal_path)
+    if seal is .Some(text) { verify_seal(files, l, inside, hashes, seal_path, text, mut out) }
+        else { out.push(Problem { path: seal_path.clone(), why: "missing; the bundle is not signed" }) }
+    let around = Around { info: hash_of(file_at(files, under(l.root, l.info))), resources: hash_of(seal) }
+    verify_image(under(l.root, l.main), file_at(files, under(l.root, l.main)) ?? b"", around, mut out)
+}
+
+fn data_at(v: plist.Value, key: str) -> Vec<u8> {
+    if v.at(key) is .Some(found) && found is .Data(bytes) { bytes.clone() } else { [] }
+}
+
+const OTHER_RULES: str = "made by rules of its own, or by none; it cannot be checked here"
+
+/// Whether this only says that something could not be checked, which is no proof that anything changed.
+pub fn Problem.is_open(p: Problem) -> bool { p.why == OTHER_RULES || p.why == NO_PROGRAM || p.why == BESIDE || p.why == NEWER }
+
+const NEWER: str = "not the code that was there when the app was signed, but signed by the same one, which macOS allows"
+
+/// Whether other code may be in the place of what was sealed: the seal asks for a name and a team, and this has both. That
+/// the certificate is Apple's, which it asks for too, is not looked at.
+fn is_newer(files: Vec<Entry>, i: Inner, path: str, asked: str) -> bool {
+    let program = if i.is_bundle { let l = layout_of(files, path, false) ?? (return false); under(l.root, l.main) } else { path.clone() }
+    let all = look(file_at(files, program) ?? b"") ?? (return false)
+    if all[speaking(all)].signature is .Some(s) { !s.names.is_empty() && !s.team.is_empty() && (asked.contains("identifier \"${s.identifier}\"") || asked.contains("identifier ${s.identifier} and")) && (asked.contains("= ${s.team}") || asked.contains("= \"${s.team}\"")) } else { false }
+}
+
+const BESIDE: str = "not a program; its signature lies beside it, in attributes of the file, and cannot be checked here"
+
+/// The file of a linker, a static library, or anything else that codesign takes for code but cannot write a signature into.
+fn is_signed_beside(image: [u8]) -> bool {
+    if !is_macho(image) { return true }
+    for s in binfmt.fat_slices(image) { if (binfmt.span(image, s.offset, 8) ?? b"") == b"!<arch>\n" { return true } }
+    binfmt.parse_macho64(image) is .Some(f) && f.header.filetype == binfmt.MH_OBJECT && f.code_signature is .None
+}
+
+/// Why the signature of code in an app cannot be checked here, or nothing if it can.
+fn unread(files: Vec<Entry>, i: Inner, path: str) -> Option<str> {
+    if !i.is_bundle { return if is_signed_beside(file_at(files, path) ?? b"") { .Some(BESIDE) } else { .None } }
+    if has_no_program(files, path) { return .Some(NO_PROGRAM) }
+    let l = layout_of(files, path, false) ?? (return .None)
+    if is_signed_beside(file_at(files, under(l.root, l.main)) ?? b"") { .Some(BESIDE) } else { .None }
+}
+
+const NO_PROGRAM: str = "a bundle without a program of its own; its signature lies beside it in files, and cannot be checked here"
+
+/// Whether a bundle in an app has only resources. codesign takes it, but signs it in another way.
+fn has_no_program(files: Vec<Entry>, base: str) -> bool {
+    let root = if has_folder(files, under(base, "Contents")) { under(base, "Contents") } else { base.clone() }
+    let bytes = file_at(files, under(root, "Info.plist")) ?? (return false)
+    let list = plist.read(bytes) ?? (return false)
+    list.text_at("CFBundleExecutable") is .None
+}
+
+/// Holds the files against the list in the seal, and the list against the files.
+fn verify_seal(files: Vec<Entry>, l: Layout, inside: Vec<Inner>, hashes: Vec<Vec<Vec<u8>>>, seal_path: str, text: [u8], mut out: Vec<Problem>) {
+    let list = try { plist.read(text)? } catch { plist.BadPlist { why } => { out.push(Problem { path: seal_path.clone(), why: why }); return } }
+    // Under other rules other files may be missing or new, and we could not tell.
+    if list.at("rules2") is .Some(r) && r.to_owned() == rules_of(l.flat).1 {} else {
+        out.push(Problem { path: seal_path.clone(), why: OTHER_RULES })
+        return
+    }
+    let .Some(.Dict(named)) = list.at("files2") else {
+        out.push(Problem { path: seal_path.clone(), why: "it lists no files (files2); sign the app again" })
+        return
+    }
+    for key in named.keys() {
+        let .Some(about) = named.get_view(key) else { continue }
+        let path = under(l.root, key)
+        let nested = inside.find_index { i => i.path == key }
+        if about.at("cdhash").is_some() {
+            if nested is .Some(n) {
+                let told = data_at(about, "cdhash")
+                let fits = false
+                for h in hashes[n] { if h == told { fits = true } }
+                if !fits && !out.any({ p => p.path == path && (p.why == NO_PROGRAM || p.why == BESIDE) }) {
+                    let newer = is_newer(files, inside[n], path, about.text_at("requirement") ?? "")
+                    out.push(Problem { path: path, why: if newer { NEWER } else { "not the code that was there when the app was signed" } })
+                }
+            } else { out.push(Problem { path: path.clone(), why: if find(files, path).is_some() { BESIDE } else { "missing" } }) }
+        } else if find(files, path) is .Some(at) {
+            let same = match files[at].content {
+                .Link(target) => about.text_at("symlink") == .Some(target.clone()),
+                .File(bytes) => std.bytes.eq(std.crypto.sha256(bytes), data_at(about, "hash2")),
+            }
+            if !same { out.push(Problem { path: path, why: "changed after the app was signed" }) }
+        } else if !about.is_true("optional") { out.push(Problem { path: path, why: "missing" }) }
+    }
+    let skip = if l.root == "" { 0 } else { l.root.len() + 1 }
+    let (from, to) = below(files, l.root)
+    for at in from..to {
+        let path = files[at].path[skip..].clone()
+        let held = holder(path, inside, l.flat)
+        // A link in code further in is checked with that code.
+        // One that leads into the app around this one is taken as well; when signing it is refused, since that part may not come along.
+        if files[at].content is .Link(target) && held is .None && follow(files, std.path.parent(files[at].path) ?? "", target, 0) is .None {
+            try { check_link(files, l, files[at].path, target)? } catch { SignError { path: p, why } => out.push(Problem { path: p, why: why }) }
+        }
+        if is_outside_seal(path, l.main) || place_of(path, l.flat) == .Left { continue }
+        let name = if held is .Some(n) { inside[n].path.clone() } else { path }
+        if !named.contains(name) { out.push(Problem { path: files[at].path.clone(), why: "added after the app was signed" }) }
+    }
+}

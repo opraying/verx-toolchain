@@ -1,0 +1,60 @@
+namespace bundles
+
+/// What it says of something that is refused.
+fn said(r: Result<(), Wrong>) -> str { match r { .Ok(_) => "", .Err(w) => w.text.clone() } }
+
+fn with(paths: Vec<str>) -> Result<(), Wrong> {
+    try {
+        let t = Tree.new()
+        for p in paths { t.text(p, "x")? }
+        Result.Ok(())
+    } catch { w => Result.Err(w) }
+}
+
+test "paths that some system cannot have are refused" {
+    for bad in ["", "/a", "a/", "a//b", "../a", "a/../b", "./a", "a\\b", "a:b", "a?", "a\nb", "a.", "a ", "nul", "x/Con.txt", "com1", "LPT9.log", "b/aux .c"] { assert !said(with([bad.clone()])).is_empty() }
+    for good in ["a", "a.b/c d/é.txt", "com", "com0", "console", "lpt10", "AppIcon76x76@2x~ipad.png", ".hidden"] { assert said(with([good.clone()])).is_empty() }
+}
+
+test "names that are one name on a Mac or on Windows" {
+    assert said(with(["a/B.txt", "a/b.txt"])).contains("one file")
+    assert said(with(["Ä", "ä"])).contains("one file")
+    assert said(with(["a/x", "A/y"])).contains("write both alike")
+    assert said(with(["a", "a/b"])).contains("not a folder")
+    assert said(with(["a", "a"])).contains("two of")
+    assert said(with(["a/b", "a"])).contains("two of")
+    assert said(with(["a/x", "a/y"])).is_empty()
+}
+
+fn linked(path: str, to: str) -> str {
+    said(try {
+        let t = Tree.new()
+        t.text("F/Versions/A/F", "x")?
+        t.link("F/Versions/Current", "A")?
+        t.link(path, to)?
+        t.whole()?
+        Result.Ok(())
+    } catch { w => Result.Err(w) })
+}
+
+test "links stay in the package and lead somewhere" {
+    assert linked("F/F", "Versions/Current/F").is_empty() && linked("F/x/up", "../Versions/A").is_empty()
+    assert linked("F/F", "/etc/hosts").contains("from the folder") && linked("F/F", "../../x").contains("outside")
+    assert linked("F/F", "Versions/B/F").contains("not in the package") && linked("F/F", "F").contains("not in the package")
+    let t = Tree.new()
+    t.link("a", "b")?
+    assert said(try { t.text("a/c", "")?; Result.Ok(()) } catch { w => Result.Err(w) }).contains("not a folder")
+}
+
+test "a tree goes into another one, and a file gets another content" {
+    let t = Tree.new()
+    t.text("b", "1")?
+    t.folder("c")?
+    let u = (move t).within("top/in")?
+    u.text("a", "2")?
+    u.replace("top/in/b", std.bytes.of_str("3"))?
+    assert [i.path.clone() for i in u.items()] == ["top/in/b", "top/in/c", "a"]
+    assert [u.all[i].path.clone() for i in u.sorted()] == ["a", "top/in/b", "top/in/c"]
+    assert u.folders() == ["top", "top/in", "top/in/c"]
+    assert u.find("top/in/b") is .Some(i) && i.source is .Bytes { data } && data == std.bytes.of_str("3")
+}

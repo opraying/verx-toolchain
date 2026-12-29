@@ -1,0 +1,119 @@
+/// What a package brings to the apps that use it: `native.json` beside its `package.blood`, which takes no keys but its own.
+///
+/// ```json
+/// { "macos": { "entitlements": ["com.apple.security.personal-information.location"] },
+///   "apple": { "usage": { "NSLocationWhenInUseUsageDescription": "location" } },
+///   "when":  { "microphone": { "apple": { "usage": { "NSMicrophoneUsageDescription": "microphone" } } } } }
+/// ```
+///
+/// `apple` is for all of Apple's systems, `macos` and `ios` for one. A usage names the word of `capabilities.reasons` under which the
+/// app says what for: people read that sentence, so no package can bring it. What is in `when` counts only for an app that uses that word:
+/// a package that plays and records does not make every app say what the microphone is for.
+namespace verx_config
+
+/// A key of Info.plist, and the word under which the app says what for.
+@derive(Eq, Show)
+pub struct Usage { pub key: str, pub word: str }
+
+/// Why a kind of function that Apple wants explained is called: `NSPrivacyAccessedAPICategory…`, and the numbers of the reasons.
+@derive(Eq, Show)
+pub struct Access { pub category: str, pub reasons: Vec<str> }
+
+/// What is written into an app for one system.
+@derive(Eq, Show)
+pub struct Asks {
+    pub usage: Vec<Usage> = []
+    pub entitlements: Vec<str> = []
+    /// `UIBackgroundModes`.
+    pub background: Vec<str> = []
+    pub privacy: Vec<Access> = []
+}
+
+struct Part { on: str, when: str, asks: Asks }
+
+/// The file of one package.
+pub struct Native { priv parts: Vec<Part> }
+
+/// The reasons that Apple takes for each kind. https://developer.apple.com/documentation/bundleresources/describing-use-of-required-reason-api
+fn reasons_of(category: str) -> Vec<str> {
+    match category {
+        "NSPrivacyAccessedAPICategoryFileTimestamp" => ["DDA9.1", "C617.1", "3B52.1", "0A2A.1"]
+        "NSPrivacyAccessedAPICategorySystemBootTime" => ["35F9.1", "8FFB.1", "3D61.1"]
+        "NSPrivacyAccessedAPICategoryDiskSpace" => ["85F4.1", "E174.1", "7D9E.1", "B728.1"]
+        "NSPrivacyAccessedAPICategoryActiveKeyboards" => ["3EC4.1", "54BD.1"]
+        "NSPrivacyAccessedAPICategoryUserDefaults" => ["CA92.1", "1C8F.1", "C56D.1", "AC6B.1"]
+        _ => []
+    }
+}
+
+fn asks_of(t: Table) -> Asks fails { Wrong } {
+    t.only(["usage", "entitlements", "background", "privacy"])?
+    let known = needs()
+    let usage: Vec<Usage> = []
+    let u = t.table("usage")?
+    for key in u.keys { usage.push(Usage { key: key.clone(), word: u.one(key, known, "")? }) }
+    let privacy: Vec<Access> = []
+    let p = t.table("privacy")?
+    for key in p.keys {
+        let all = reasons_of(key)
+        if all.is_empty() { fail wrong("\"${p.name(key)}\" is no kind of function that Apple wants explained") }
+        // The numbers are no words: `one` would take small letters too.
+        let given = p.texts(key)?
+        for r in given { if !all.contains(r) { fail wrong("\"${p.name(key)}\" cannot be \"$r\"; there are: ${listed(all)}") } }
+        if given.is_empty() { fail wrong("\"${p.name(key)}\" says no reason; there are: ${listed(all)}") }
+        privacy.push(Access { category: key.clone(), reasons: given })
+    }
+    Asks { usage, entitlements: t.texts("entitlements")?, background: t.texts("background")?, privacy }
+}
+
+const SYSTEMS: [str; 3] = ["apple", "macos", "ios"]
+
+fn parts_of(t: Table, when: str, mut out: Vec<Part>) fails { Wrong } {
+    for on in SYSTEMS { if t.has(on) { out.push(Part { on: on.clone(), when: when.clone(), asks: asks_of(t.table(on)?)? }) } }
+}
+
+/// Reads a `native.json`. What it says for other systems, and of services, is for others to read.
+pub fn read_native(text: str) -> Native fails { Wrong } {
+    let t = Table.of(parse(text)?, "")?
+    t.only(["apple", "macos", "ios", "when", "android", "provides"])?
+    let out: Vec<Part> = []
+    parts_of(t, "", mut out)?
+    let w = t.table("when")?
+    w.only(needs())?
+    for word in w.keys {
+        let own = w.table(word)?
+        own.only(["apple", "macos", "ios"])?
+        parts_of(own, word, mut out)?
+    }
+    Native { parts: out }
+}
+
+/// What it brings to an app for `macos` or `ios` that uses these words.
+pub fn Native.on(n: Native, system: str, used: Vec<str>) -> Asks {
+    let out = Asks {}
+    for p in n.parts {
+        if (p.on != "apple" && p.on != system) || (!p.when.is_empty() && !used.contains(p.when)) { continue }
+        for u in p.asks.usage { out.usage.push(u.clone()) }
+        for e in p.asks.entitlements { add(mut out.entitlements, e) }
+        for b in p.asks.background { add(mut out.background, b) }
+        for a in p.asks.privacy { out.privacy.push(a.clone()) }
+    }
+    out
+}
+
+/// The words of an app that it knows.
+pub fn Native.words(n: Native) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in n.parts {
+        if !p.when.is_empty() { add(mut out, p.when) }
+        for u in p.asks.usage { add(mut out, u.word) }
+    }
+    out
+}
+
+/// The words of an app: what it is allowed, and all that it says a reason for.
+pub fn Capabilities.used(c: Capabilities) -> Vec<str> {
+    let out = [w.clone() for w in c.allow]
+    for r in c.reasons { if !r.value.is_empty() { add(mut out, r.key) } }
+    out
+}

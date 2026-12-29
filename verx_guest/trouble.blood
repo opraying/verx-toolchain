@@ -1,0 +1,15 @@
+/// What is wrong with a guest, and what to do about it.
+namespace verx_guest
+
+@derive(Eq)
+pub struct Trouble { pub what: str, pub fix: str }
+
+/// Everything that was found, so that nobody has to build once for each.
+@derive(Eq)
+pub struct Troubles { pub all: Vec<Trouble> }
+
+impl std.Show for Trouble { fn show(x: Self, mut s: str) { s.push(if x.fix.is_empty() { x.what.clone() } else { "${x.what}\n  ${x.fix}" }) } }
+impl std.Show for Troubles { fn show(x: Self, mut s: str) { s.push(std.text.join(["$t" for t in x.all], "\n")) } }
+
+fn trouble(what: str, fix: str) -> Trouble { Trouble { what: what.clone(), fix: fix.clone() } }
+fn one(what: str, fix: str) -> Troubles { Troubles { all: [trouble(what, fix)] } }

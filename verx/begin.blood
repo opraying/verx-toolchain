@@ -1,0 +1,84 @@
+/// The repository of a new app: a workspace of its own, with the framework in `framework` as a submodule of git, so that everybody who works on the app has the same.
+namespace verx
+
+const FRAMEWORK: str = "https://github.com/opraying/verx"
+const HELD_IN: str = "framework"
+
+fn texts_at(v: std.json.Value, key: str) -> Vec<str> {
+    let .Some(.List { items }) = v.get_view(key) else { return [] }
+    let out: Vec<str> = []
+    for i in 0..items.len() { if items[i] is .Str { value } { out.push(value.clone()) } }
+    out
+}
+
+/// `workspace.blood` for a framework that says this of itself, without a package of the app yet.
+fn workspace_for(about: str) -> str fails { Failed } {
+    if too_new(about, VERSION) is .Some(why) { fail why }
+    let lacks = Failed { text: "$ABOUT of the framework does not say what a workspace takes in", hint: "it is older than this verx: take a newer one with --framework-version" }
+    let v = std.json.Value.parse(about) catch { _ => fail lacks }
+    let blood = text_at(v, "blood")
+    let members = [quoted("$HELD_IN/$m") for m in texts_at(v, "members")]
+    if blood.is_empty() || members.is_empty() { fail lacks }
+    let grants = ""
+    if v.get_view("grants") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let caps = [".$c" for c in texts_at(items[i], "caps")]
+            grants.push("        Grant { via: [${in_quotes(texts_at(items[i], "via"))}], caps: [${std.text.join(caps, ", ")}] }\n")
+        }
+    }
+    "Workspace {\n    members: [\n        ${std.text.join(members, ", ")}\n    ]\n    toolchain: ${quoted(blood)}\n    grants: [\n$grants    ]\n}\n"
+}
+
+/// The newest release in what `git ls-remote --tags` says. One that is only to be tried, v1.0.0-beta, is none.
+fn newest_in(said: str) -> Option<str> {
+    let best: Option<((u64, u64, u64), str)> = .None
+    for line in said.split("\n") {
+        let parts = line.trim().split("refs/tags/v")
+        if parts.len() != 2 || parts[1].contains("-") || parts[1].contains("^") { continue }
+        let n = numbers_of(parts[1]) ?? continue
+        if best is .None || best is .Some((b, _)) && n > b { best = .Some((n, "v${parts[1]}")) }
+    }
+    match best { .Some((_, tag)) => .Some(tag.clone()), .None => .None }
+}
+
+fn told_in(folder: str, words: Vec<str>) -> str needs { std.sys.Process } fails { Failed } {
+    let c = std.sys.command(words[0])
+    c.args = [words[i].clone() for i in 1..words.len()]
+    c.cwd = folder.clone()
+    try { verx_toolchain.run(c)? } catch { t => fail trouble(t) }
+}
+
+/// Makes a folder the workspace of a new app. If something goes wrong nothing of it stays.
+fn begin(m: Manner, folder: str, from: str, version: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    // Asked first: without it there is no app, and to fetch the framework takes a while.
+    let blood = verx_toolchain.find_blood() catch { e => fail trouble(e) }
+    if there("$folder/$HELD_IN") { fail Failed { text: "$folder/$HELD_IN is there already", hint: "it is where the framework goes: take another folder", usage: true } }
+    let (own, repository) = (!there(folder), !there("$folder/.git"))
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        if repository { let _ = told_in(folder, ["git", "init", "-q"])? }
+        let tag = if version is .Some(v) { v.clone() } else { newest_in(told_in(folder, ["git", "ls-remote", "--tags", from.clone()])?) ?? "" }
+        m.step("fetching the framework${if tag.is_empty() { "" } else { " $tag" }} from $from")
+        let line: Vec<str> = ["git", "clone", "-q", "--depth", "1"]
+        if !tag.is_empty() { line.append_move(["--branch", tag.clone()]) }
+        line.append_move([from.clone(), HELD_IN.clone()])
+        let _ = told_in(folder, line)?
+        let about = std.sys.Fs.read_text("$folder/$HELD_IN/$ABOUT") catch { _ => fail Failed { text: "what $from has is no framework of verx: it has no $ABOUT" } }
+        std.sys.Fs.write_atomic("$folder/workspace.blood", workspace_for(about)?)?
+        let _ = told_in(folder, ["git", "submodule", "--quiet", "add", from.clone(), HELD_IN.clone()])?
+        let _ = told_in(folder, ["git", "submodule", "--quiet", "absorbgitdirs"])?
+        m.step("fetching what it needs of Blood")
+        let _ = told_in(folder, [blood.clone(), "pkg", "lock"])?
+        let _ = told_in(folder, [blood.clone(), "pkg", "fetch"])?
+    } catch {
+        std.sys.IoError { path, kind } => { undo(folder, own, repository); fail unwritten(std.sys.IoError { path, kind }) }
+        Failed { text, hint, usage } => { undo(folder, own, repository); fail Failed { text, hint, usage } }
+    }
+}
+
+/// Only what `begin` made itself.
+fn undo(folder: str, own: bool, repository: bool) needs { std.sys.Fs } {
+    if own { std.sys.Fs.remove_tree(folder) ?? (); return }
+    for name in [HELD_IN, "workspace.blood", "package.lock", ".gitmodules"] { std.sys.Fs.remove_tree("$folder/$name") ?? () }
+    if repository { std.sys.Fs.remove_tree("$folder/.git") ?? () }
+}

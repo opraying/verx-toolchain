@@ -1,0 +1,25 @@
+namespace verx_toolchain
+
+fn asked(text: str) -> str { try { Target.parse(text)?.name() } catch { Trouble { what, fix } => "$what|$fix" } }
+
+test "a target goes by its name and by the names of mx" {
+    for t in targets() { assert asked(t.name()) == t.name() }
+    assert asked("macos") == "macos-arm64"
+    assert asked("macos-x86_64") == "macos-x64"
+    assert asked(" IOS-Sim ") == "ios-sim-arm64"
+    assert asked("android") == "android-arm64"
+    assert asked("linux") == "linux-x64"
+    assert asked("linux-aarch64") == "linux-arm64"
+    assert asked("win32-x86_64") == "windows-x64"
+}
+
+test "a wrong name is answered with the nearest one" {
+    assert asked("andriod-arm64").contains("Did you mean android-arm64?")
+    assert asked("linx").contains("Did you mean linux-x64?")
+    assert asked("solaris-sparc").starts_with("there is no target \"solaris-sparc\"|The targets are macos-arm64, ")
+    assert asked("").starts_with("no target was named")
+}
+
+test "what is for later says so" {
+    for t in ["web", "ssg", "worker", "wasm"] { assert asked(t).starts_with("verx cannot build for $t yet") }
+}
