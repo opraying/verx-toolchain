@@ -77,6 +77,20 @@ fn whole(path: str) -> str needs { std.sys.Fs } fails { Failed } {
 
 fn Manner.step(m: Manner, what: str) needs { std.sys.Stdio } { if !m.json { std.sys.Stdio.eprintln("${m.paint("36", "::")} $what") } }
 
+/// Blood fetches nothing by itself. On a machine that has not built the app before, as in CI, verx says it for whoever builds.
+fn compile(m: Manner, plan: verx_toolchain.Plan, job: verx_toolchain.Job) needs { std.sys.Env, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { verx_toolchain.Trouble } {
+    let blood = verx_toolchain.find_blood()?
+    try { let _ = verx_toolchain.run(plan.command(blood, job))? } catch { t => {
+        if !t.fix.contains("run blood pkg fetch") { fail t }
+        m.step("fetching what it needs of Blood")
+        let c = std.sys.command(blood.clone())
+        c.args = ["pkg", "fetch"]
+        c.cwd = job.workspace.clone()
+        let _ = verx_toolchain.run(c)?
+        let _ = verx_toolchain.run(plan.command(blood, job))?
+    } }
+}
+
 fn make(m: Manner, p: Project, t: verx_toolchain.Target, release: bool, near: Option<Near> = .None) -> Built needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
     let folder = whole(p.folder)?
     let entry = entry_of(p.config.entry, t)?
@@ -98,7 +112,7 @@ fn make(m: Manner, p: Project, t: verx_toolchain.Target, release: bool, near: Op
         for n in plan.notes { m.step("${t.name()}: $n") }
         plan.prepare()?
         let raw = if plan.ending is .Some(_) { "$work/app.a" } else { out.clone() }
-        let _ = verx_toolchain.run(plan.command(verx_toolchain.find_blood()?, verx_toolchain.Job { workspace, package: "$package/", output: raw.clone() }))?
+        compile(m, plan, verx_toolchain.Job { workspace, package: "$package/", output: raw.clone() })?
         if plan.ending is .Some(e) {
             m.step("${t.name()}: linking")
             let rights = "$work/simulated.xcent"

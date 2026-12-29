@@ -37,8 +37,9 @@ main() {
   case "$(uname -sm)" in
     "Darwin arm64") host=macos-arm64 ;;
     "Linux x86_64") host=linux-x64 ;;
+    "Linux aarch64" | "Linux arm64") host=linux-arm64 ;;
     "Darwin x86_64") die "there is no verx for a Mac with Intel, because Blood has none" ;;
-    *) die "there is no verx for $(uname -sm) yet: it runs on a Mac with Apple Silicon and on Linux x86-64" ;;
+    *) die "there is no verx for $(uname -sm) yet: it runs on a Mac with Apple Silicon and on Linux" ;;
   esac
   for tool in curl tar git awk; do command -v "$tool" >/dev/null 2>&1 || die "$tool is needed first"; done
 

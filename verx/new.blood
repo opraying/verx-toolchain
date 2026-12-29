@@ -145,6 +145,7 @@ Package {
     version: \"0.1.0\"
     entry: \"${package}_linux.main\"
     deps: [
+        Dep { name: \"adw\", allow_ffi: true }
         Dep { name: \"$package\" }
         Dep { name: \"ui\" }
         Dep { name: \"ui_gtk\", allow_ffi: true }
@@ -158,6 +159,7 @@ Package {
 
 pub fn main() {
     provide { std.Unsafe, std.sys.Host, ui_gtk.Kit } {
+        adw.init()
         provide { ui_gtk.NoPages, ui_gtk.GTK } {
             let app = ui.window($package.start(), 480.0, 360.0, 1.0)
             ui_gtk.run(mut app, ui_host.Shell { title: $package.TITLE, id: ${quoted(id)}, least_width: 320.0, least_height: 240.0 }) { _ => .None }

@@ -71,7 +71,11 @@ fn phone_frameworks(home: str) -> Vec<str> needs { std.sys.Fs } fails { Failed }
 fn suits(home: str) needs { std.sys.Fs } fails { Failed } {
     for f in frameworks_of(home) {
         let path = "$home/$f$ABOUT"
-        if !there(path) { continue }
+        if !there(path) {
+            // git leaves the folder of a submodule empty until it is asked.
+            if !f.is_empty() && (std.sys.Fs.list("$home/$f") ?? []).is_empty() { fail Failed { text: "there is nothing in $home/$f, where the framework belongs", hint: "run git submodule update --init" } }
+            continue
+        }
         let about = std.sys.Fs.read_text(path) catch { _ => fail Failed { text: "$path cannot be read" } }
         if too_new(about, VERSION) is .Some(why) { fail why }
     }

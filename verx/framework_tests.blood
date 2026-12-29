@@ -33,3 +33,13 @@ test "a version is compared by its numbers" {
     assert too_new(about, "0.9.9") is .Some(_) && too_new(about, "0.12.20") is .Some(_)
     for bad in ["", "[]", "{}", "{\"least_verx\":\"1.x.0\"}"] { assert too_new(bad, "9.0.0") is .Some(_) }
 }
+
+test "a framework that git has not fetched yet is asked for" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/framework")?
+        put("/w/workspace.blood", "Workspace {\n    members: [\"framework/bindings/apple/*\", \"app\"]\n}\n")
+        assert (try { suits("/w")?; "" } catch { Failed { hint, .. } => hint }).contains("git submodule update --init")
+        put("/w/framework/README.md", "")
+        suits("/w")?
+    }
+}

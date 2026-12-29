@@ -65,7 +65,7 @@ fn make_server(m: Manner, app: Project, t: verx_toolchain.Target, release: bool,
         let plan = verx_toolchain.plan(verx_toolchain.Ask { target: t, release, oldest: oldest_of(p.config, t), work: work.clone(), alone: true })?
         for n in plan.notes { m.step("${server_name(t)}: $n") }
         plan.prepare()?
-        let _ = verx_toolchain.run(plan.command(verx_toolchain.find_blood()?, verx_toolchain.Job { workspace, package: "$package/", output: program.clone() }))?
+        compile(m, plan, verx_toolchain.Job { workspace, package: "$package/", output: program.clone() })?
     } catch { e => fail trouble(e) }
     Built { target: t, program, work }
 }

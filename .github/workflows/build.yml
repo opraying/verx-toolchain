@@ -19,6 +19,7 @@ jobs:
           # The tests compare with codesign byte by byte. What is built runs from macOS 15 on: see install.
           - { host: macos-arm64, runs-on: macos-26 }
           - { host: linux-x64, runs-on: ubuntu-24.04 }
+          - { host: linux-arm64, runs-on: ubuntu-24.04-arm }
           - { host: windows-x64, runs-on: windows-2025 }
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 45
@@ -68,6 +69,7 @@ jobs:
         include:
           - { on: macos-15, targets: macos-arm64 }
           - { on: ubuntu-24.04, targets: "linux-x64,linux-arm64" }
+          - { on: ubuntu-24.04-arm, targets: "linux-arm64" }
           - { on: windows-2025, targets: windows-x64 }
     runs-on: ${{ matrix.on }}
     timeout-minutes: 20
@@ -107,7 +109,7 @@ jobs:
           Get-AppxPackage org.example.trial | Remove-AppxPackage
       - if: runner.os == 'Linux'
         run: |
-          packed="$RUNNER_TEMP/packed/linux-x64"
+          packed="$RUNNER_TEMP/packed/linux-$(case "$(uname -m)" in x86_64) echo x64 ;; *) echo arm64 ;; esac)"
           sudo apt-get install -qqy rpm squashfs-tools >/dev/null
           rpm -K "$packed"/*.rpm && rpm -qlp "$packed"/*.rpm
           "$packed"/*.AppImage --appimage-extract-and-run
