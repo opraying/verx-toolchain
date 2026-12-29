@@ -115,7 +115,6 @@ jobs:
           kept VERX_APPLE_INSTALLER_CERT_PEM "$INSTALLER_CERT" installer-cert.pem text
           kept VERX_APPLE_INSTALLER_KEY_PEM "$INSTALLER_KEY" installer-key.pem text
           kept VERX_ANDROID_KEY "$ANDROID" android.key base64
-      - run: blood pkg fetch
         working-directory: ${{ inputs.project }}
       - name: Pack
         working-directory: ${{ inputs.project }}
