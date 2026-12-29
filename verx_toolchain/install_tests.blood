@@ -186,7 +186,7 @@ test "a program that fails is run again, and not for ever" {
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         // Each run leaves a line; the third one ends well.
         let script = "echo x >>\"$$0\"; test $$(wc -l <\"$$0\") -ge 3"
-        assert (try again(["/bin/sh", "-c", script, "$dir/two"], 2)) is .Err
+        assert (try again(["/bin/sh", "-c", script.clone(), "$dir/two"], 2)) is .Err
         assert (try again(["/bin/sh", "-c", script, "$dir/three"], 3)) is .Ok
     }
 }
