@@ -68,6 +68,7 @@ fn is_oid(src: [u8], p: Piece, dotted: str) -> bool { p.tag == DER_OID && std.by
 fn algorithm(dotted: str) -> Vec<u8> { der(DER_SEQUENCE, [oid(dotted), der(DER_NULL, [])]) }
 
 const SHA256: str = "2.16.840.1.101.3.4.2.1"
+const SHA1: str = "1.3.14.3.2.26"
 
 /// A value of these parts, one behind the other.
 fn der(tag: u8, parts: Vec<Vec<u8>>) -> Vec<u8> {

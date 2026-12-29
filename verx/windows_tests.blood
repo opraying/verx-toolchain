@@ -87,7 +87,7 @@ test "what would not start on a clean Windows is not packed" {
         assert packed_windows("", tiny_exe(0x8664, "VCRUNTIME140.dll"), false, ["zip"])?.contains("needs VCRUNTIME140.dll")
         assert packed_windows("", tiny_exe(0xAA64, "KERNEL32.dll"), false, ["zip"])?.contains("is for arm64")
         let c = windows_config("")?
-        assert (try { let _ = formats_of(c, .WindowsX64, .Some("msix"))?; "" } catch { f => f.text.clone() }).contains(".msix")
+        assert formats_of(c, .WindowsX64, .Some("msix"))? == ["msix"]
         assert formats_of(c, .WindowsArm64, .None)? == ["exe", "zip"]
     }
 }

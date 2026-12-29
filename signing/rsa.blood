@@ -1,4 +1,4 @@
-/// RSA signatures of SHA-256 hashes in the old form (PKCS #1 v1.5), the only one that Apple's signatures have.
+/// RSA signatures of hashes in the old form (PKCS #1 v1.5), the only one that Apple's signatures have: SHA-256 in apps, SHA-1 in installers.
 /// `pkg/tls` signs with RSA too, but in the newer form only.
 ///
 /// **Not in constant time**, and the key stays in memory after use: who can measure this process closely or read its
@@ -66,9 +66,12 @@ fn power(base: std.bigint.BigInt, e: std.bigint.BigInt, n: std.bigint.BigInt) ->
 fn RsaKey.size(k: RsaKey) -> u64 { (k.n.bit_len() + 7) / 8 }
 
 /// Signs a SHA-256 hash.
-fn RsaKey.sign(k: RsaKey, hash: [u8]) -> Vec<u8> fails { SignError } {
+fn RsaKey.sign(k: RsaKey, hash: [u8]) -> Vec<u8> fails { SignError } { k.sign_as(SHA256, hash)? }
+
+/// Signs a hash that was made as `how` says.
+fn RsaKey.sign_as(k: RsaKey, how: str, hash: [u8]) -> Vec<u8> fails { SignError } {
     let size = k.size()
-    let named = der(DER_SEQUENCE, [algorithm(SHA256), der(DER_OCTETS, [hash.to_vec()])])
+    let named = der(DER_SEQUENCE, [algorithm(how), der(DER_OCTETS, [hash.to_vec()])])
     if size < named.len() + 11 { fail bad("the key is too short; make one of 2048 bits") }
     let padded = std.bytes.Bytes.new()
     padded.push_bytes(b"\x00\x01")

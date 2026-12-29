@@ -1,0 +1,167 @@
+/// Packages of Fedora, openSUSE and Red Hat.
+namespace bundles
+
+/// What a .rpm says of itself.
+pub struct Rpm {
+    pub package: str
+    pub version: str
+    /// `x86_64` or `aarch64`.
+    pub arch: str
+    pub maintainer: str
+    /// The names of libraries (`libgtk-4.so.1`).
+    pub depends: Vec<str>
+    pub description: str
+}
+
+/// The values of a tag.
+enum Said { Words { all: Vec<str>, kind: u32 }, Numbers { all: Vec<u32> }, Shorts { all: Vec<u32> }, Bytes { data: Vec<u8> } }
+
+const RPM_TEXT: u32 = 6
+const RPM_TEXTS: u32 = 8
+/// Text that could be there in several languages.
+const RPM_SPOKEN: u32 = 9
+
+/// A table of tags. Its first one, `whole`, says that all of it belongs together: that is what is signed.
+fn rpm_table(whole: u32, move tags: Vec<(u32, Said)>) -> Vec<u8> {
+    tags.sort_by(|a, b| a.0.cmp(b.0))
+    let index: Vec<u8> = []
+    let store: Vec<u8> = []
+    for (tag, said) in tags {
+        let (kind, wide, count) = match said {
+            .Words { all, kind } => (kind, 1u64, all.len())
+            .Numbers { all } => (4u32, 4u64, all.len())
+            .Shorts { all } => (3u32, 2u64, all.len())
+            .Bytes { data } => (7u32, 1u64, data.len())
+        }
+        while store.len() % wide != 0 { store.push(0) }
+        for n in [tag, kind, store.len().to_u32(), count.to_u32()] { index.push_u32_be(n) }
+        match said {
+            .Words { all, .. } => for w in all { store.push_bytes(w); store.push(0) }
+            .Numbers { all } => for n in all { store.push_u32_be(n) }
+            .Shorts { all } => for n in all { store.push_u16_be(n.to_u16()) }
+            .Bytes { data } => store.push_bytes(data)
+        }
+    }
+    let count = tags.len().to_u32() + 1
+    let trailer = store.len().to_u32()
+    for n in [whole, 7, 0u32.wrapping_sub(count * 16), 16] { store.push_u32_be(n) }
+    let out: Vec<u8> = []
+    for n in [0x8EAD_E801u32, 0, count, store.len().to_u32(), whole, 7, trailer, 16] { out.push_u32_be(n) }
+    out.push_bytes(index)
+    out.push_bytes(store)
+    out
+}
+
+fn one_word(s: str) -> Said { .Words { all: [s.clone()], kind: RPM_TEXT } }
+fn words_of(move all: Vec<str>) -> Said { .Words { all, kind: RPM_TEXTS } }
+fn spoken(s: str) -> Said { .Words { all: [s.clone()], kind: RPM_SPOKEN } }
+
+/// One file in the newer cpio form.
+fn cpio_new(mut out: Vec<u8>, number: u64, path: str, mode: u64, data: [u8]) {
+    let line = "070701"
+    for n in [number, mode, 0, 0, 1, 0, data.len, 0, 0, 0, 0, path.len() + 1, 0] { line.push_hex_u64(n, 8) }
+    out.push_bytes(line)
+    out.push_bytes(path)
+    out.push(0)
+    while out.len() % 4 != 0 { out.push(0) }
+    out.push_bytes(data)
+    while out.len() % 4 != 0 { out.push(0) }
+}
+
+/// The version as rpm has it: with `~` before what makes it older than the number alone.
+fn rpm_version(version: str) -> str fails { Wrong } {
+    let out = version.trim().replace("-", "~")
+    if out.is_empty() || !std.text.is_ascii_digit(out.byte(0)) { fail wrong("\"$version\" cannot be the version of a .rpm: it starts with a digit (\"app.version\")") }
+    for b in std.bytes.of_str(out) { if !(std.text.is_ascii_alnum(b) || b == '.' || b == '+' || b == '~' || b == '_') { fail wrong("\"$version\" cannot be the version of a .rpm: it has only letters, digits and . + - _ (\"app.version\")") } }
+    out
+}
+
+/// A library as rpm names it; what is no library is the name of a package.
+fn rpm_need(name: str) -> str { if name.contains(".so") && !name.contains("(") { "$name()(64bit)" } else { name.trim().clone() } }
+
+/// Which libraries of a program its package names. The loader is on every machine.
+pub fn rpm_needs(libraries: Vec<str>) -> Vec<str> { [l.clone() for l in libraries if !l.starts_with("ld-linux")] }
+
+/// The tree as a .rpm at `path`. Its top is the top of the machine, as in a .deb.
+pub fn Tree.write_rpm(t: Tree, r: Rpm, path: str) needs { std.sys.Fs } fails { Wrong } {
+    check_name(r.package)?
+    let version = rpm_version(r.version)?
+    let machine: u16 = match r.arch { "x86_64" => 1, "aarch64" => 19, _ => fail wrong("\"${r.arch}\" is no processor that a .rpm is made for: x86_64 or aarch64") }
+    let short = (r.description.trim().split("\n"))[0].clone()
+    one_line("a description (\"app.description\")", short)?
+    // The folders that only this package has go with it; those of the system are not named.
+    let own = "/${r.package}"
+    let all: Vec<Placed> = []
+    for p in t.placed()? { if !(p.kind is .Folder) || p.path.ends_with(own) || p.path.contains("$own/") { all.push(Placed { path: p.path.clone(), kind: p.kind, mode: p.mode, data: p.data.clone() }) } }
+    let payload: Vec<u8> = []
+    let dirs: Vec<str> = []
+    let of_dir: Map<str, u32> = Map.new()
+    let (names, places, sizes, modes, sums, links) = (Vec<str>.new(), Vec<u32>.new(), Vec<u32>.new(), Vec<u32>.new(), Vec<str>.new(), Vec<str>.new())
+    let size = 0u64
+    for i in 0..all.len() {
+        let p = all[i]
+        cpio_new(mut payload, i + 1, "./${p.path}", p.whole_mode(), p.data)
+        let cut = cut_of(p.path)
+        let dir = "/${p.path[0..cut]}"
+        let at = of_dir.lookup_str(dir) ?? { let n = dirs.len().to_u32(); of_dir.insert(dir.clone(), n); dirs.push(dir.clone()); n }
+        names.push(p.path[cut..p.path.len()].clone())
+        places.push(at)
+        sizes.push(if p.kind is .Folder { 0u32 } else { p.data.len().to_u32() })
+        modes.push(p.whole_mode().to_u32())
+        sums.push(if p.kind is .File { hex(std.crypto.sha256(p.data)) } else { "" })
+        links.push(if p.kind is .Link { std.text.from_utf8(p.data) ?? "" } else { "" })
+        size += p.data.len()
+        if size > 0x7FFF_FFFF { fail wrong("the app is larger than 2 GB, which verx does not put into a .rpm: load a part of it later") }
+    }
+    cpio_new(mut payload, 0, "TRAILER!!!", 0, [])
+    let packed = std.compress.gzip.compress(payload)
+    // What this package is, what it needs of other packages, and what of the program rpm.
+    let needs: Vec<(str, str, u32)> = []
+    for d in r.depends {
+        one_line("no empty dependency (\"linux.depends\")", d)?
+        let n = rpm_need(d)
+        if !needs.any({ x => x.0 == n }) { needs.push((n, "", 0)) }
+    }
+    for (n, v) in [("rpmlib(CompressedFileNames)", "3.0.4-1"), ("rpmlib(FileDigests)", "4.6.0-1"), ("rpmlib(PayloadFilesHavePrefix)", "4.0-1")] { needs.push((n.clone(), v.clone(), 0x0100_000Au32)) }
+    if version.contains("~") { needs.push(("rpmlib(TildeInVersions)", "4.10.0-1", 0x0100_000A)) }
+    needs.sort_by(|a, b| a.0.cmp(b.0))
+    let count = all.len()
+    let tags: Vec<(u32, Said)> = [
+        (100, words_of(["C"])), (1000, one_word(r.package)), (1001, one_word(version)), (1002, one_word("1"))
+        (1004, spoken(short)), (1005, spoken(r.description.trim())), (1006, .Numbers { all: [0] }), (1009, .Numbers { all: [size.to_u32()] })
+        // Which license an app has is not known here.
+        (1014, one_word("Unspecified")), (1016, spoken("Unspecified")), (1021, one_word("linux")), (1022, one_word(r.arch))
+        (1028, .Numbers { all: sizes }), (1030, .Shorts { all: modes }), (1033, .Shorts { all: [0u32 for _ in 0..count] }), (1034, .Numbers { all: [0u32 for _ in 0..count] })
+        (1035, words_of(sums)), (1036, words_of(links)), (1037, .Numbers { all: [0u32 for _ in 0..count] }), (1039, words_of(["root" for _ in 0..count])), (1040, words_of(["root" for _ in 0..count]))
+        (1044, one_word("${r.package}-$version-1.src.rpm")), (1045, .Numbers { all: [0xFFFF_FFFFu32 for _ in 0..count] })
+        (1047, words_of([r.package.clone()])), (1048, .Numbers { all: [n.2 for n in needs] }), (1049, words_of([n.0.clone() for n in needs])), (1050, words_of([n.1.clone() for n in needs]))
+        (1095, .Numbers { all: [1u32 for _ in 0..count] }), (1096, .Numbers { all: [i.to_u32() + 1 for i in 0..count] }), (1097, words_of(["" for _ in 0..count]))
+        (1112, .Numbers { all: [8] }), (1113, words_of(["$version-1"])), (1116, .Numbers { all: places }), (1117, words_of(names)), (1118, words_of(dirs))
+        (1124, one_word("cpio")), (1125, one_word("gzip")), (1126, one_word("9")), (5011, .Numbers { all: [8] }), (5092, words_of([hex(std.crypto.sha256(packed))])), (5093, .Numbers { all: [8] })
+    ]
+    if !r.maintainer.trim().is_empty() { one_line("someone who made it (\"linux.maintainer\")", r.maintainer)?; tags.push((1015, one_word(r.maintainer.trim()))) }
+    let main = rpm_table(63, move tags)
+    let both: Vec<u8> = []
+    both.push_bytes(main)
+    both.push_bytes(packed)
+    let sums_of = rpm_table(62, [
+        (269, one_word(hex(std.crypto.sha1(main)))), (273, one_word(hex(std.crypto.sha256(main)))), (1000, .Numbers { all: [both.len().to_u32()] })
+        (1004, .Bytes { data: std.crypto.md5(both).to_vec() }), (1007, .Numbers { all: [payload.len().to_u32()] })
+    ])
+    let lead: Vec<u8> = []
+    lead.push_u32_be(0xEDAB_EEDB)
+    lead.push_u16_be(0x0300)
+    lead.push_u16_be(0)
+    lead.push_u16_be(machine)
+    let called = std.bytes.of_str("${r.package}-$version-1")
+    for i in 0..66u64 { lead.push(if i < 65 && i < called.len() { called[i] } else { 0 }) }
+    lead.push_u16_be(1)
+    lead.push_u16_be(5)
+    while lead.len() < 96 { lead.push(0) }
+    while sums_of.len() % 8 != 0 { sums_of.push(0) }
+    whole_file(path, |fd| {
+        put(fd, lead, path)?
+        put(fd, sums_of, path)?
+        put(fd, both, path)?
+    })?
+}

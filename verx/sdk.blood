@@ -4,11 +4,11 @@ namespace verx
 @derive(cli.Command)
 struct SdkArgs {
     common: Common
-    @cli.Command(positional: true, value_name: "WORD", help: "list, or install and one of windows, winappsdk, android, darwin")
+    @cli.Command(positional: true, value_name: "WORD", help: "list, or install and one of windows, winappsdk, android, darwin, appimage")
     words: Vec<str>
     @cli.Command(short: "t", value_name: "TARGET", help: "With list: only what this system needs")
     target: Option<str>
-    @cli.Command(value_name: "ARCH", help: "For windows and winappsdk: x64, arm64 or both with a comma between them (default: x64)")
+    @cli.Command(value_name: "ARCH", help: "For windows, winappsdk and appimage: x64, arm64 or both with a comma between them (default: x64, for appimage both)")
     arch: Option<str>
     @cli.Command(help: "You have read the license of what is installed, and accept it")
     accept_license: bool
@@ -36,7 +36,7 @@ fn sdk(m: Manner, o: SdkArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys
         report(if m.json { std.json.encode(l) } else { l.text() })?
         return 0u8
     }
-    if o.words.len() != 2 || o.words[0] != "install" { fail Failed { text: "verx sdk takes list, or install and a name", hint: "verx sdk install windows, winappsdk, android or darwin", usage: true } }
+    if o.words.len() != 2 || o.words[0] != "install" { fail Failed { text: "verx sdk takes list, or install and a name", hint: "verx sdk install windows, winappsdk, android, darwin or appimage", usage: true } }
     if o.package is .Some(p) && there(p) {
         // Whoever wants it known for good writes it into `verx_toolchain`.
         let sum = verx_toolchain.sha256_of(p) catch { e => fail unwritten(e) }
@@ -53,13 +53,14 @@ fn installed(o: SdkArgs) -> verx_toolchain.Installed needs { http.Client, std.sy
         match o.words[1] {
             "windows" => verx_toolchain.install_windows(archs_of(o.arch)?, o.accept_license)?
             "winappsdk" => verx_toolchain.install_winappsdk(archs_of(o.arch)?, o.accept_license, o.package)?
+            "appimage" => verx_toolchain.install_appimage(if o.arch is .None { [.X64, .Arm64] } else { archs_of(o.arch)? })?
             "android" => verx_toolchain.install_android(o.accept_license)?
             "darwin" => {
                 let (repository, tag) = (or(o.repository, ""), or(o.tag, ""))
                 if repository.is_empty() || tag.is_empty() { fail Failed { text: "Apple's SDKs come from a release of a private repository of yours", hint: "name it with --repository OWNER/NAME --tag TAG", usage: true } }
                 verx_toolchain.install_darwin(verx_toolchain.DarwinSource { repository, tag })?
             }
-            _ => fail Failed { text: "verx cannot install \"${o.words[1]}\"", hint: "windows, winappsdk, android or darwin", usage: true }
+            _ => fail Failed { text: "verx cannot install \"${o.words[1]}\"", hint: "windows, winappsdk, android, darwin or appimage", usage: true }
         }
     } catch {
         verx_toolchain.Trouble { what, fix } => fail Failed { text: what, hint: fix }

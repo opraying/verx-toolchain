@@ -571,6 +571,14 @@
       "description": "Windows Win32 / WinUI 3 packaging and WinAppSDK options.",
       "additionalProperties": false,
       "properties": {
+        "identity": {
+          "type": "string",
+          "description": "For an .msix: the name of the package, 3 to 50 letters, digits, dots and dashes (default: app.id)."
+        },
+        "publisher": {
+          "type": "string",
+          "description": "For an .msix: the subject of the certificate that signs it, such as CN=Example."
+        },
         "ui_backend": {
           "type": "string",
           "enum": [

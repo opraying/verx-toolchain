@@ -48,7 +48,7 @@ pub struct Sdk { pub id: str, pub target: str, pub installed: bool, pub path: st
 pub struct SdkList { pub ok: bool, pub count: u64, pub installed: u64, pub sdks: Vec<Sdk> }
 
 enum Look {
-    Blood, Clang, WasmLinker, Llvm { name: str }, Apple { sdk: AppleSdk }, Libtool, Ndk, BuildTools, Platform, Adb, Java, Zig, Linux { arch: Arch }, Windows { arch: Arch }, WinAppSdk { arch: Arch }, Xwin
+    Blood, Clang, WasmLinker, Llvm { name: str }, Apple { sdk: AppleSdk }, Libtool, Ndk, BuildTools, Platform, Adb, Java, Zig, Linux { arch: Arch }, Windows { arch: Arch }, WinAppSdk { arch: Arch }, Xwin, AppImage { arch: Arch }
 }
 
 struct Item { id: str, category: str, target: str, look: Look, state: State = .Missing }
@@ -76,6 +76,9 @@ fn items(host: Host) -> Vec<Item> {
         Item { id: "linux-x64", category: "linux", target: "linux-x64", look: .Linux { arch: .X64 } }
         Item { id: "linux-arm64", category: "linux", target: "linux-arm64", look: .Linux { arch: .Arm64 } }
         Item { id: "linux-zig", category: "linux", target: "linux", look: .Zig, state: .Warn }
+        // Only an .AppImage begins with it.
+        Item { id: "appimage-x64", category: "linux", target: "linux-x64", look: .AppImage { arch: .X64 }, state: .Warn }
+        Item { id: "appimage-arm64", category: "linux", target: "linux-arm64", look: .AppImage { arch: .Arm64 }, state: .Warn }
         Item { id: "ld.lld", category: "llvm", target: "linux", look: .Llvm { name: "ld.lld" }, state: .Warn }
         Item { id: "lld-link", category: "llvm", target: "windows", look: .Llvm { name: "lld-link" }, state: .Warn }
         Item { id: "llvm-lib", category: "llvm", target: "windows", look: .Llvm { name: "llvm-lib" }, state: .Warn }
@@ -124,6 +127,7 @@ fn look(it: Look) -> Seen needs { Machine } fails { Trouble } {
             .Installed { clang } => Seen { path: clang, detail: "clang finds Visual Studio's build tools when it links; whether they are there was not looked at" }
         }
         .WinAppSdk { arch } => { let p = find_winappsdk(WINAPPSDK, arch)?; let v = winappsdk_version(p); Seen { path: p, version: v } }
+        .AppImage { arch } => Seen { path: find_appimage_runtime(arch)?, version: APPIMAGE }
         .Xwin => { let p = find_xwin()?; let v = version_line(p); Seen { path: p, version: v } }
     }
 }
@@ -184,8 +188,6 @@ fn row(t: Target) -> Row needs { Machine } {
         .Windows => ("ok", if host.system is .Windows && (host.arch is .Arm64 || t is .WindowsX64) { "ok" } else { "na" })
         .Wasm => ("na", "na")
     }
-    // Blood makes programs for it, and the framework has no windows there.
-    if t is .MacX64 { return Row { target: t.name(), build, pack: "na", run, fix: if fix.is_empty() { "Only for a server: the bindings are for Apple silicon." } else { fix.clone() } } }
     Row { target: t.name(), build, pack, run, fix }
 }
 

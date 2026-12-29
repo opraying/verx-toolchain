@@ -1,0 +1,25 @@
+/// The items of a tree as archives for installing want them: every folder is named, before what is in it.
+namespace bundles
+
+enum Kind { Folder, File, Link }
+
+struct Placed { path: str, kind: Kind, mode: u32, data: Vec<u8> }
+
+/// The last part of a path, and where the folder that it is in ends.
+fn cut_of(path: str) -> u64 {
+    let cut = 0u64
+    for i in 0..path.len() { if path.byte(i) == '/' { cut = i + 1 } }
+    cut
+}
+
+fn Tree.placed(t: Tree) -> Vec<Placed> needs { std.sys.Fs } fails { Wrong } {
+    t.whole()?
+    let out: Vec<Placed> = []
+    for folder in t.folders() { out.push(Placed { path: folder.clone(), kind: .Folder, mode: PROGRAM, data: [] }) }
+    for item in t.all {
+        let kind: Kind = match item.source { .Folder => continue, .Link { .. } => .Link, .Bytes { .. } | .File { .. } => .File }
+        out.push(Placed { path: item.path.clone(), kind, mode: item.mode, data: item.load()? })
+    }
+    out.sort_by(|a, b| a.path.cmp(b.path))
+    out
+}

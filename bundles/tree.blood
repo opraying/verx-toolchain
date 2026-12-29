@@ -92,6 +92,17 @@ pub fn Tree.within(move t: Tree, folder: str) -> Tree fails { Wrong } {
     out
 }
 
+/// What is in this folder, without the folder.
+pub fn Tree.lifted(move t: Tree, folder: str) -> Tree fails { Wrong } {
+    let out = Tree.new()
+    let top = "$folder/"
+    for item in move t.all {
+        let Item { path, source, mode } = move item
+        if path.starts_with(top) { out.add(path[top.len()..path.len()].clone(), move source, mode)? }
+    }
+    out
+}
+
 /// Gives a file that is there another content, such as a program that has been signed.
 pub fn Tree.replace(mut t: Tree, path: str, move data: Vec<u8>) fails { Wrong } {
     let at = t.place(path) ?? fail wrong("there is no \"$path\" in the package that could be replaced")

@@ -1,0 +1,40 @@
+/// The program at the front of an .AppImage, which mounts the rest and starts the app. It is made by the project AppImage, under the MIT license.
+namespace verx_toolchain
+
+const APPIMAGE: str = "20251108"
+
+fn appimage_runtime(arch: Arch) -> Remote {
+    let (word, sha256) = match arch {
+        .X64 => ("x86_64", "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d")
+        .Arm64 => ("aarch64", "00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444")
+    }
+    Remote { url: "https://github.com/AppImage/type2-runtime/releases/download/$APPIMAGE/runtime-$word", sha256 }
+}
+
+pub fn find_appimage_runtime(arch: Arch) -> str needs { Machine } fails { Trouble } {
+    if Machine.variable("VERX_APPIMAGE_RUNTIME") is .Some(path) {
+        if is_file(path) { return path }
+        fail Trouble { what: "VERX_APPIMAGE_RUNTIME is $path, and there is no such file", fix: "Correct VERX_APPIMAGE_RUNTIME or unset it." }
+    }
+    let path = Machine.host().join(sdk_folder()?, "appimage/$APPIMAGE/runtime-${short_word(arch)}")
+    if is_file(path) { return path }
+    fail Trouble { what: "there is no $path, which every .AppImage begins with", fix: "Run verx sdk install appimage." }
+}
+
+/// Fetches it for these processors.
+pub fn install_appimage(archs: Vec<Arch>) -> Installed needs { Machine, http.Client, std.sys.Fs } fails { Trouble } {
+    let host = Machine.host()
+    let folder = sdk_folder()?
+    let to = host.join(folder, "appimage/$APPIMAGE")
+    let lock = alone(folder)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let already = true
+    for a in archs {
+        let path = host.join(to, "runtime-${short_word(a)}")
+        if is_file(path) { continue }
+        already = false
+        std.sys.Fs.make_dir_all(to) catch { e => fail unwritable(e) }
+        fetch(appimage_runtime(a), path)?
+    }
+    Installed { path: to, version: APPIMAGE, already }
+}

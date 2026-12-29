@@ -4,6 +4,7 @@ set -euo pipefail
 LLVM=20
 ZIG=0.16.0
 wants() { case "$TARGETS" in *,"$1"*) return 0 ;; *) return 1 ;; esac; }
+archs() { local a=""; if wants "$1-x64"; then a=x64; fi; if wants "$1-arm64"; then a="${a:+$a,}arm64"; fi; echo "${a:-x64}"; }
 accepted() { [ "$ACCEPTED" = true ] || { echo "::error::$1 is under a license. Read it, and if you accept it say accept-licenses: true"; exit 1; }; }
 
 if [ "$SYSTEM" = Linux ]; then
@@ -38,11 +39,13 @@ if wants android; then
   printf '%s\n' ANDROID_HOME= ANDROID_SDK_ROOT= ANDROID_NDK= ANDROID_NDK_HOME= ANDROID_NDK_ROOT= ANDROID_NDK_LATEST_HOME= >>"$GITHUB_ENV"
   ANDROID_HOME= ANDROID_SDK_ROOT= ANDROID_NDK= ANDROID_NDK_HOME= ANDROID_NDK_ROOT= ANDROID_NDK_LATEST_HOME= verx sdk install android --accept-license
 fi
+if [ "$SYSTEM" != Windows ] && wants windows; then
+  accepted "what builds for Windows"
+  verx sdk install windows --arch "$(archs windows)" --accept-license
+fi
+if wants linux; then verx sdk install appimage >/dev/null; fi
 if [ "$WINAPPSDK" = true ] && wants windows; then
   accepted "the Windows App SDK"
-  arch=""
-  if wants windows-x64; then arch=x64; fi
-  if wants windows-arm64; then arch="${arch:+$arch,}arm64"; fi
-  verx sdk install winappsdk --arch "${arch:-x64}" --accept-license
+  verx sdk install winappsdk --arch "$(archs windows)" --accept-license
 fi
 verx --version

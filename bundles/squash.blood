@@ -1,0 +1,166 @@
+/// The file system in an .AppImage: squashfs 4, packed with zlib. The system, or the program at the front of the file, mounts it.
+namespace bundles
+
+const SQUASH_BLOCK: u64 = 131072
+/// No fragments, and no attributes beside those of a Unix.
+const SQUASH_FLAGS: u16 = 0x0210
+const NOWHERE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// What describes the files is packed in pieces of 8 KB. A place in it is where the piece begins, and how far it is in there.
+struct Pieces { done: Vec<u8> = [], open: Vec<u8> = [] }
+
+fn Pieces.place(p: Pieces) -> (u64, u64) { (p.done.len(), p.open.len()) }
+
+fn Pieces.close(mut p: Pieces, size: u64) {
+    let packed = std.compress.deflate.deflate_zlib(p.open[0..size])
+    if packed.len() < size { p.done.push_u16_le(packed.len().to_u16()); p.done.push_bytes(packed) } else { p.done.push_u16_le((size | 0x8000).to_u16()); p.done.push_bytes(p.open[0..size]) }
+    let rest: Vec<u8> = []
+    rest.push_bytes(p.open[size..p.open.len()])
+    p.open = move rest
+}
+
+fn Pieces.add(mut p: Pieces, data: [u8]) {
+    p.open.push_bytes(data)
+    while p.open.len() >= 8192 { p.close(8192) }
+}
+
+fn Pieces.finish(mut p: Pieces) { if !p.open.is_empty() { p.close(p.open.len()) } }
+
+/// Where the description of a file is, and its kind and number.
+struct Node { block: u64, offset: u64, kind: u16, number: u64 }
+
+fn head(kind: u16, mode: u32, number: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in [kind, mode.to_u16(), 0, 0] { out.push_u16_le(n) }
+    out.push_u32_le(0)
+    out.push_u32_le(number.to_u32())
+    out
+}
+
+/// The tree as such a file system, whose top is that of the tree.
+pub fn Tree.squashed(t: Tree) -> Vec<u8> needs { std.sys.Fs } fails { Wrong } {
+    let all = t.placed()?
+    // Children by the folder that they are in. The top has the last number.
+    let children: Vec<Vec<u64>> = [[] for _ in 0..all.len() + 1]
+    let places: Map<str, u64> = Map.new()
+    let top = all.len()
+    for i in 0..all.len() {
+        let cut = cut_of(all[i].path)
+        let parent = if cut == 0 { top } else { places.lookup_str(all[i].path[0..cut - 1]) ?? top }
+        children[parent].push(i)
+        if all[i].kind is .Folder { places.insert(all[i].path.clone(), i) }
+    }
+    let out: Vec<u8> = [0u8 for _ in 0..96u64]
+    let inodes = Pieces {}
+    let folders = Pieces {}
+    let nodes: Vec<Node> = [Node { block: 0, offset: 0, kind: 0, number: i + 1 } for i in 0..all.len() + 1]
+    // Later paths are deeper or beside, so from the last to the first everything in a folder comes before it.
+    for back in 0..all.len() + 1 {
+        let i = if back == all.len() { top } else { all.len() - 1 - back }
+        let kind: Kind = if i == top { .Folder } else { all[i].kind }
+        let mode = if i == top { PROGRAM } else { all[i].mode }
+        let number = nodes[i].number
+        let said: Vec<u8> = []
+        match kind {
+            .File => {
+                let data = all[i].data.view_of()
+                if data.len > 0x7FFF_FFFF { fail wrong("\"${all[i].path}\" is larger than 2 GB, which verx does not put into an .AppImage: load it later") }
+                said = head(2, mode, number)
+                said.push_u32_le(out.len().to_u32())
+                said.push_u32_le(0xFFFF_FFFF)
+                said.push_u32_le(0)
+                said.push_u32_le(data.len.to_u32())
+                let at = 0u64
+                while at < data.len {
+                    let end = if at + SQUASH_BLOCK < data.len { at + SQUASH_BLOCK } else { data.len }
+                    let packed = std.compress.deflate.deflate_zlib(data[at..end])
+                    if packed.len() < end - at { said.push_u32_le(packed.len().to_u32()); out.push_bytes(packed) } else { said.push_u32_le((end - at).to_u32() | 0x0100_0000); out.push_bytes(data[at..end]) }
+                    at = end
+                }
+            }
+            .Link => {
+                said = head(3, 0o777, number)
+                said.push_u32_le(1)
+                said.push_u32_le(all[i].data.len().to_u32())
+                said.push_bytes(all[i].data)
+            }
+            .Folder => {
+                let (block, offset) = folders.place()
+                let size = 0u64
+                let below = 0u32
+                let from = 0u64
+                let within = children[i].view_of()
+                for c in within { if nodes[c].kind == 1 { below += 1 } }
+                while from < within.len {
+                    // One head is for at most 256, whose descriptions begin in the same piece.
+                    let first = nodes[within[from]].block
+                    let to = from
+                    while to < within.len && to - from < 256 && nodes[within[to]].block == first { to += 1 }
+                    let base = nodes[within[from]].number
+                    let row: Vec<u8> = []
+                    row.push_u32_le((to - from - 1).to_u32())
+                    row.push_u32_le(first.to_u32())
+                    row.push_u32_le(base.to_u32())
+                    for k in from..to {
+                        let c = within[k]
+                        let name = all[c].path[cut_of(all[c].path)..all[c].path.len()].clone()
+                        if nodes[c].number - base > 32767 { fail wrong("there are too many files for an .AppImage: put them into fewer files") }
+                        row.push_u16_le(nodes[c].offset.to_u16())
+                        row.push_u16_le((nodes[c].number - base).to_u16())
+                        row.push_u16_le(nodes[c].kind)
+                        row.push_u16_le((name.len() - 1).to_u16())
+                        row.push_bytes(name)
+                    }
+                    size += row.len()
+                    folders.add(row)
+                    from = to
+                }
+                let parent = if i == top { all.len() + 2 } else { let cut = cut_of(all[i].path); nodes[if cut == 0 { top } else { places.lookup_str(all[i].path[0..cut - 1]) ?? top }].number }
+                said = head(8, mode, number)
+                said.push_u32_le(below + 2)
+                said.push_u32_le((size + 3).to_u32())
+                said.push_u32_le(block.to_u32())
+                said.push_u32_le(parent.to_u32())
+                said.push_u16_le(0)
+                said.push_u16_le(offset.to_u16())
+                said.push_u32_le(0xFFFF_FFFF)
+            }
+        }
+        let (block, offset) = inodes.place()
+        nodes[i] = Node { block, offset, kind: match kind { .Folder => 1, .File => 2, .Link => 3 }, number }
+        inodes.add(said)
+        if out.len() > MOST { fail wrong("the app is larger than 4 GB, which an .AppImage of verx cannot be: load a part of it later") }
+    }
+    inodes.finish()
+    folders.finish()
+    let inodes_at = out.len()
+    out.push_bytes(inodes.done)
+    let folders_at = out.len()
+    out.push_bytes(folders.done)
+    // The one owner of everything is root.
+    let owners = out.len()
+    out.push_u16_le(0x8004)
+    out.push_u32_le(0)
+    let owners_at = out.len()
+    out.push_u64_le(owners)
+    let used = out.len()
+    while out.len() % 4096 != 0 { out.push(0) }
+    let top_node = nodes[top]
+    let lead: Vec<u8> = []
+    for n in [0x7371_7368u32, all.len().to_u32() + 1, 0, SQUASH_BLOCK.to_u32(), 0] { lead.push_u32_le(n) }
+    for n in [1u16, 17, SQUASH_FLAGS, 1, 4, 0] { lead.push_u16_le(n) }
+    for n in [(top_node.block << 16) | top_node.offset, used, owners_at, NOWHERE, inodes_at, folders_at, NOWHERE, NOWHERE] { lead.push_u64_le(n) }
+    for i in 0..96u64 { out[i] = lead[i] }
+    out
+}
+
+/// The tree as an .AppImage: a program that mounts what comes after it and starts `AppRun` in there. `runtime` is that program.
+pub fn Tree.write_appimage(t: Tree, runtime: [u8], path: str) needs { std.sys.Fs, Disk } fails { Wrong } {
+    if t.find("AppRun") is .None { fail wrong("an .AppImage needs AppRun at its top") }
+    let packed = t.squashed()?
+    whole_file(path, |fd| {
+        put(fd, runtime, path)?
+        put(fd, packed, path)?
+        try { Disk.allow(fd, PROGRAM)? } catch { e => fail failed("set the rights of", path, e) }
+    })?
+}

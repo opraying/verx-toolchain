@@ -1,0 +1,31 @@
+# The largest app of the framework for every system, with the verx of this commit: whether a user could do the same.
+name: gallery
+on:
+  workflow_dispatch:
+    inputs:
+      ref: { description: "The branch, tag or commit of verx", default: main }
+      targets: { description: "With commas between", default: "macos-arm64,macos-x64,ios-arm64,ios-sim-arm64,linux-x64,linux-arm64,windows-x64,windows-arm64,android-arm64" }
+      apple-on-linux: { description: "Build for macOS and iOS on Linux", type: boolean, default: false }
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    permissions: { contents: write }
+  gallery:
+    needs: build
+    uses: ./.github/workflows/app.yml
+    permissions: { contents: write }
+    with:
+      repository: opraying/verx
+      ref: ${{ inputs.ref }}
+      project: apps/gallery
+      targets: ${{ inputs.targets }}
+      made-here: true
+      # The owner of this repository has accepted Google's and Microsoft's licenses.
+      accept-licenses: true
+      winappsdk: true
+      apple-sdks: ${{ inputs.apple-on-linux && 'opraying/darwin-sdk-cache@xcode-26.6' || '' }}
+    secrets:
+      CHECKOUT_TOKEN: ${{ secrets.MBT_WORKSPACE_TOKEN }}
+      VERX_DARWIN_SDK_TOKEN: ${{ secrets.MX_DARWIN_SDK_TOKEN }}

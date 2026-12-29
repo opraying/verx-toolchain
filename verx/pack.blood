@@ -21,7 +21,7 @@ fn wrong(w: bundles.Wrong) -> Failed { Failed { text: w.text.clone() } }
 
 /// What can be made for a system so far.
 fn formats_for(f: verx_toolchain.Family) -> Vec<str> {
-    match f { .MacOs => ["app", "dmg"], .Ios => ["app", "ipa"], .Linux => ["tar.gz", "deb"], .Android => ["apk", "aab"], .Windows => ["exe", "zip"], .Wasm => [] }
+    match f { .MacOs => ["app", "dmg", "pkg"], .Ios => ["app", "ipa"], .Linux => ["tar.gz", "deb", "rpm", "appimage"], .Android => ["apk", "aab"], .Windows => ["exe", "zip", "msix"], .Wasm => [] }
 }
 
 fn formats_of(c: verx_config.Config, t: verx_toolchain.Target, only: Option<str>) -> Vec<str> fails { Failed } {
@@ -30,8 +30,6 @@ fn formats_of(c: verx_config.Config, t: verx_toolchain.Target, only: Option<str>
     let asked: Vec<str> = if only is .Some(f) { [f.clone()] } else {
         match t.family() { .MacOs => c.apple.macos.formats.clone(), .Ios => c.apple.ios.formats.clone(), .Linux => c.linux.formats.clone(), .Android => c.android.formats.clone(), .Windows => c.windows.formats.clone(), .Wasm => [] }
     }
-    // Windows installs only a signed one, and verx does not sign for Windows.
-    if t.family() is .Windows && asked.contains("msix") { fail Failed { text: "verx cannot make an .msix for ${t.name()} yet", hint: "zip is a folder that runs where it is unpacked, and exe the same folder: --format, or \"windows.formats\" in $FILE", usage: true } }
     for f in asked { if !can.contains(f) { fail Failed { text: "verx cannot make \"$f\" for ${t.name()}", hint: "it makes ${std.text.join(can, ", ")}", usage: true } } }
     asked
 }
@@ -155,6 +153,18 @@ fn pack_apple(m: Manner, p: Project, b: Built, inside: Vec<(Project, Built)>, gu
             let stem = "${c.app.slug}-${c.app.version}-${b.target.name()}"
             match f {
                 "app" => { let alone = bundles.Tree.new(); alone.collect("", "$stage/$name")?; alone.write_to("$out/$name")?; made.push("$out/$name") }
+                "pkg" => {
+                    let path = "$out/$stem.pkg"
+                    let about = bundles.Pkg { app: name.clone(), id: c.app.id.clone(), version: c.app.version.clone(), build: "${c.app.build}", archs: [if b.target.arch() is .X64 { "x86_64" } else { "arm64" }], min_os: c.apple.macos.min_os.clone() }
+                    match installer_signer(seconds_now())? {
+                        .Some(who) => signed.write_pkg(about, path, .Some(bundles.Seal { chain: who.certificates(), size: who.signature_size() })) { hash => who.sign_installer(hash)? }?
+                        .None => {
+                            if stamps { m.step("$stem.pkg is not signed: VERX_APPLE_INSTALLER_CERT_PEM and VERX_APPLE_INSTALLER_KEY_PEM name who does") }
+                            signed.write_pkg(about, path, .None) { _ => Vec<u8>.new() }?
+                        }
+                    }
+                    made.push(path)
+                }
                 "dmg" => { signed.write_dmg(c.app.name, "$out/$stem.dmg")?; made.push("$out/$stem.dmg") }
                 _ => { let whole = bundles.Tree.new(); whole.collect(name, "$stage/$name")?; bundles.write_ipa(move whole, "$out/$stem.ipa")?; made.push("$out/$stem.ipa") }
             }
@@ -178,7 +188,7 @@ fn linux_app(p: Project, b: Built, guests: Option<verx_guest.Made>) -> bundles.L
     }
 }
 
-fn pack_linux(p: Project, b: Built, guests: Option<verx_guest.Made>, formats: Vec<str>, out: str) -> Vec<str> needs { std.sys.Fs } fails { Failed } {
+fn pack_linux(p: Project, b: Built, guests: Option<verx_guest.Made>, formats: Vec<str>, out: str) -> Vec<str> needs { std.sys.Fs, bundles.Disk, verx_toolchain.Machine } fails { Failed } {
     let c = p.config
     let made: Vec<str> = []
     try {
@@ -191,6 +201,19 @@ fn pack_linux(p: Project, b: Built, guests: Option<verx_guest.Made>, formats: Ve
                 if !needs.unknown.is_empty() { fail Failed { text: "the program needs ${std.text.join(needs.unknown, ", ")}, and verx does not know the package of it", hint: "name the package in \"linux.depends\"" } }
                 let tree = linux_app(p, b, guests)?.installed(package)?
                 tree.write_deb(bundles.Deb { package, version: c.app.version.clone(), arch: arch.clone(), maintainer: c.linux.maintainer.clone(), depends: needs.packages.clone(), description: or_words(c.app.description, c.app.name) }, path)?
+                made.push(path)
+            } else if f == "rpm" {
+                let package = bundles.deb_name(c.app.slug)?
+                let arch = if b.target.arch() is .X64 { "x86_64" } else { "aarch64" }
+                let path = "$out/$package-${c.app.version}-1.$arch.rpm"
+                let depends = bundles.rpm_needs(needed(b.program)?)
+                // Those in "linux.depends" are the names of Debian, which mean nothing here.
+                linux_app(p, b, guests)?.installed(package)?.write_rpm(bundles.Rpm { package, version: c.app.version.clone(), arch: arch.clone(), maintainer: c.linux.maintainer.clone(), depends, description: or_words(c.app.description, c.app.name) }, path)?
+                made.push(path)
+            } else if f == "appimage" {
+                let runtime = read_all(verx_toolchain.find_appimage_runtime(b.target.arch()) catch { e => fail trouble(e) })?
+                let path = "$out/${c.app.slug}-${c.app.version}-${b.target.name()}.AppImage"
+                linux_app(p, b, guests)?.carried()?.write_appimage(runtime, path)?
                 made.push(path)
             } else {
                 let stem = "${c.app.slug}-${c.app.version}-${b.target.name()}"

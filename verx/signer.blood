@@ -121,4 +121,13 @@ fn read_named(path: str, by: str) -> Vec<u8> needs { std.sys.Fs } fails { Failed
     std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Failed { text: "the file that $by names cannot be read: ${kind.message()}" } }
 }
 
+/// Who signs an installer for the Mac. Apple gives out another certificate for that than for apps. Without one it is not signed.
+fn installer_signer(now: i64) -> Option<signing.Identity> needs { std.sys.Env, std.sys.Fs } fails { Failed } {
+    let (certificate, key) = (told("VERX_APPLE_INSTALLER_CERT_PEM"), told("VERX_APPLE_INSTALLER_KEY_PEM"))
+    if certificate.is_empty() && key.is_empty() { return .None }
+    if certificate.is_empty() || key.is_empty() { fail Failed { text: "of VERX_APPLE_INSTALLER_CERT_PEM and VERX_APPLE_INSTALLER_KEY_PEM only one is set", hint: "set both, to the certificate Developer ID Installer and its key" } }
+    let (one, other) = (read_named(certificate, "VERX_APPLE_INSTALLER_CERT_PEM")?, read_named(key, "VERX_APPLE_INSTALLER_KEY_PEM")?)
+    .Some(signing.Identity.read(one, other, now) catch { signing.SignError { path, why } => fail Failed { text: "${if path == "key" { "VERX_APPLE_INSTALLER_KEY_PEM" } else { "VERX_APPLE_INSTALLER_CERT_PEM" }}: $why" } })
+}
+
 fn seconds_now() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }

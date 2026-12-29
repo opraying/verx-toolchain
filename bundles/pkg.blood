@@ -1,0 +1,290 @@
+/// Installers of macOS: a .pkg is an archive in the form xar, with a list of the files (Bom), the files themselves (Payload, a cpio) and what Installer shows.
+namespace bundles
+
+/// What a .pkg says of the app in it.
+pub struct Pkg {
+    /// The folder of the app, such as `Notes.app`.
+    pub app: str
+    pub id: str
+    pub version: str
+    pub build: str
+    /// The processors that it runs on, as Apple names them: `arm64`, `x86_64`.
+    pub archs: Vec<str>
+    pub min_os: str
+}
+
+/// Who signs the installer. Its certificate is another one than that of the app: Developer ID Installer.
+pub struct Seal {
+    /// The certificate and those above it, in DER.
+    pub chain: Vec<Vec<u8>>
+    /// How long a signature is.
+    pub size: u64
+}
+
+fn octal(mut out: Vec<u8>, n: u64, width: u64) {
+    let digits: Vec<u8> = []
+    for i in 0..width { digits.push('0' + ((n >> ((width - 1 - i) * 3)) & 7).to_u8()) }
+    out.push_bytes(digits)
+}
+
+/// One file in the old cpio form, which Installer reads.
+fn cpio_old(mut out: Vec<u8>, number: u64, path: str, mode: u64, links: u64, data: [u8]) {
+    out.push_bytes("070707")
+    octal(mut out, 0, 6)
+    octal(mut out, number & 0o777777, 6)
+    octal(mut out, mode, 6)
+    octal(mut out, 0, 6)
+    octal(mut out, 0, 6)
+    octal(mut out, links, 6)
+    octal(mut out, 0, 6)
+    octal(mut out, 0, 11)
+    octal(mut out, path.len() + 1, 6)
+    octal(mut out, data.len, 11)
+    out.push_bytes(path)
+    out.push(0)
+    out.push_bytes(data)
+}
+
+fn Placed.whole_mode(p: Placed) -> u64 { (match p.kind { .Folder => 0o040000u64, .File => 0o100000u64, .Link => 0o120000u64 }) | p.mode.to_u64() }
+
+/// The checksum of the program `cksum`, which the list of files has.
+fn cksum(data: [u8]) -> u32 {
+    let table: Vec<u32> = []
+    for i in 0..256u32 {
+        let c = i << 24
+        for _ in 0..8 { c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04C1_1DB7 } else { c << 1 } }
+        table.push(c)
+    }
+    let crc = 0u32
+    for b in data { crc = (crc << 8) ^ table[((crc >> 24) ^ b.to_u32()).to_u64()] }
+    let n = data.len
+    while n > 0 { crc = (crc << 8) ^ table[((crc >> 24) ^ (n & 255).to_u32()).to_u64()]; n = n >> 8 }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// The parts of a Bom, which name each other by their numbers. The first is 1.
+struct Blocks { all: Vec<Vec<u8>> = [] }
+
+fn Blocks.add(mut b: Blocks, move data: Vec<u8>) -> u32 { b.all.push(move data); b.all.len().to_u32() }
+
+fn tree_head(root: u32, page: u32, count: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes("tree")
+    for n in [1u32, root, page, count] { out.push_u32_be(n) }
+    out.push(0)
+    out
+}
+
+fn page_of(leaf: bool, count: u64, next: u32, before: u32, pairs: [(u32, u32)], size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be(if leaf { 1 } else { 0 })
+    out.push_u16_be(count.to_u16())
+    out.push_u32_be(next)
+    out.push_u32_be(before)
+    for p in pairs { out.push_u32_be(p.0); out.push_u32_be(p.1) }
+    while out.len() < size { out.push(0) }
+    out
+}
+
+const PER_PAGE: u64 = 450
+
+/// The pages over these pairs of a value and its key. In a page above others stands which is the last key in each of them, but for the last.
+fn Blocks.pages(mut b: Blocks, pairs: Vec<(u32, u32)>) -> u32 {
+    let level: Vec<(u32, u32)> = [(p.0, p.1) for p in pairs]
+    let leaf = true
+    loop {
+        let count = if level.is_empty() { 1u64 } else { (level.len() + PER_PAGE - 1) / PER_PAGE }
+        let first = b.all.len().to_u32() + 1
+        let above: Vec<(u32, u32)> = []
+        for i in 0..count {
+            let from = i * PER_PAGE
+            let to = if from + PER_PAGE < level.len() { from + PER_PAGE } else { level.len() }
+            let part: Vec<(u32, u32)> = [(level[k].0, if !leaf && k + 1 == to { 0u32 } else { level[k].1 }) for k in from..to]
+            let last = if to > from { level[to - 1].1 } else { 0u32 }
+            let here = first + i.to_u32()
+            let n = if leaf { part.len() } else { part.len() - 1 }
+            let _ = b.add(page_of(leaf, n, if i + 1 < count { here + 1 } else { 0 }, if i > 0 { here - 1 } else { 0 }, part, 4096))
+            above.push((here, last))
+        }
+        if above.len() == 1 { return above[0].0 }
+        level = move above
+        leaf = false
+    }
+}
+
+/// The list of the files that are installed.
+fn bom_of(all: Vec<Placed>) -> Vec<u8> {
+    let b = Blocks {}
+    let size = 0u64
+    for p in all { if p.kind is .File { size += p.data.len() } }
+    let info: Vec<u8> = []
+    for n in [1u32, all.len().to_u32() + 1, 1, 0, 0, size.to_u32(), 0] { info.push_u32_be(n) }
+    let info_at = b.add(move info)
+    // By the number of the folder and then by the name.
+    let rows: Vec<(u32, str, u32, u32)> = []
+    let numbers: Map<str, u32> = Map.new()
+    numbers.insert("", 1u32)
+    for i in 0..all.len() + 1 {
+        let number = i.to_u32() + 1
+        let about: Vec<u8> = []
+        let (parent, name) = if i == 0 { (0u32, ".") } else { let p = all[i - 1]; let cut = cut_of(p.path); (numbers.lookup_str(if cut == 0 { "" } else { p.path[0..cut - 1] }) ?? 1u32, p.path[cut..p.path.len()].clone()) }
+        let kind: Kind = if i == 0 { .Folder } else { all[i - 1].kind }
+        let mode = if i == 0 { 0o040755u64 } else { all[i - 1].whole_mode() }
+        about.push(match kind { .File => 1, .Folder => 2, .Link => 3 })
+        about.push(1)
+        about.push_u16_be(15)
+        about.push_u16_be(mode.to_u16())
+        for _ in 0..3 { about.push_u32_be(0) }
+        about.push_u32_be(if i == 0 { 0u32 } else { all[i - 1].data.len().to_u32() })
+        about.push(1)
+        match kind {
+            .Folder => { about.push_u32_be(0); about.push_u32_be(0) }
+            .File => { about.push_u32_be(cksum(all[i - 1].data)); about.push_u32_be(0) }
+            .Link => { let to = all[i - 1].data.view_of(); about.push_u32_be(cksum(to)); about.push_u32_be(to.len.to_u32() + 1); about.push_bytes(to); about.push(0) }
+        }
+        if i > 0 && kind is .Folder { numbers.insert(all[i - 1].path.clone(), number) }
+        let about_at = b.add(move about)
+        let value: Vec<u8> = []
+        value.push_u32_be(number)
+        value.push_u32_be(about_at)
+        let value_at = b.add(move value)
+        let key: Vec<u8> = []
+        key.push_u32_be(parent)
+        key.push_bytes(name)
+        key.push(0)
+        rows.push((parent, name.clone(), value_at, b.add(move key)))
+    }
+    rows.sort_by(|x, y| if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) })
+    let root = b.pages([(r.2, r.3) for r in rows])
+    let paths = b.add(tree_head(root, 4096, rows.len().to_u32()))
+    // Three more trees, for what no app has: they have to be there, and are empty.
+    let hard = b.add(page_of(true, 0, 0, 0, [], 4096))
+    let hard_at = b.add(tree_head(hard, 4096, 0))
+    let versions = b.add(page_of(true, 0, 0, 0, [], 128))
+    let versions_tree = b.add(tree_head(versions, 128, 0))
+    let index: Vec<u8> = []
+    for n in [1u32, versions_tree, 0] { index.push_u32_be(n) }
+    index.push(0)
+    let versions_at = b.add(move index)
+    let long = b.add(page_of(true, 0, 0, 0, [], 4096))
+    let long_at = b.add(tree_head(long, 4096, 0))
+
+    let body: Vec<u8> = []
+    let table: Vec<u8> = []
+    table.push_u32_be(b.all.len().to_u32() + 1)
+    for _ in 0..2 { table.push_u32_be(0) }
+    for one in b.all { table.push_u32_be(512 + body.len().to_u32()); table.push_u32_be(one.len().to_u32()); body.push_bytes(one) }
+    table.push_u32_be(0)
+    let named: Vec<u8> = []
+    named.push_u32_be(5)
+    for v in [("BomInfo", info_at), ("Paths", paths), ("HLIndex", hard_at), ("VIndex", versions_at), ("Size64", long_at)] { named.push_u32_be(v.1); named.push(v.0.len().to_u8()); named.push_bytes(v.0) }
+    let out: Vec<u8> = []
+    out.push_bytes("BOMStore")
+    let vars = 512 + body.len().to_u32()
+    for n in [1u32, b.all.len().to_u32(), vars + named.len().to_u32(), table.len().to_u32(), vars, named.len().to_u32()] { out.push_u32_be(n) }
+    while out.len() < 512 { out.push(0) }
+    out.push_bytes(body)
+    out.push_bytes(named)
+    out.push_bytes(table)
+    out
+}
+
+fn hex(b: [u8]) -> str { std.enc.hex_str(b) }
+
+/// What is in the archive, by name, and where: the first bytes there are the checksum of the table and the signature.
+fn xar(folder: str, bom: [u8], info: [u8], payload: [u8], shown: [u8], seal: Option<Seal>, sign: |[u8]| -> Vec<u8> fails E) -> Vec<u8> fails { E } {
+    let size = match seal { .Some(s) => s.size, .None => 0u64 }
+    let at = 20 + size
+    let toc = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xar><toc><creation-time>1980-01-01T00:00:00</creation-time><checksum style=\"sha1\"><offset>0</offset><size>20</size></checksum>"
+    if seal is .Some(s) {
+        toc.push("<signature style=\"RSA\"><offset>20</offset><size>${s.size}</size><KeyInfo xmlns=\"http://www.w3.org/2000/09/xmldsig#\"><X509Data>")
+        for c in s.chain { toc.push("<X509Certificate>${std.enc.base64_str(c, .Standard)}</X509Certificate>") }
+        toc.push("</X509Data></KeyInfo></signature>")
+    }
+    let owner = "<uid>0</uid><gid>0</gid><user>root</user><group>wheel</group>"
+    toc.push("<file id=\"1\"><name>${xml(folder)}</name><type>directory</type><mode>0755</mode>$owner")
+    let number = 2u64
+    for part in [("Bom", bom), ("PackageInfo", info), ("Payload", payload), ("Distribution", shown)] {
+        let (name, data) = part
+        if name == "Distribution" { toc.push("</file>") }
+        let sum = hex(std.crypto.sha1(data))
+        toc.push("<file id=\"$number\"><name>$name</name><type>file</type><mode>0644</mode>$owner<data><length>${data.len}</length><offset>$at</offset><size>${data.len}</size><encoding style=\"application/octet-stream\"/><archived-checksum style=\"sha1\">$sum</archived-checksum><extracted-checksum style=\"sha1\">$sum</extracted-checksum></data></file>")
+        at += data.len
+        number += 1
+    }
+    toc.push("</toc></xar>")
+    let packed = std.compress.deflate.deflate_zlib(std.bytes.of_str(toc))
+    let sum = std.crypto.sha1(packed)
+    let out: Vec<u8> = []
+    out.push_bytes("xar!")
+    out.push_u16_be(28)
+    out.push_u16_be(1)
+    out.push_u64_be(packed.len())
+    out.push_u64_be(toc.len())
+    out.push_u32_be(1)
+    out.push_bytes(packed)
+    out.push_bytes(sum)
+    if seal is .Some(_) { out.push_bytes(sign(sum)?) }
+    for data in [bom, info, payload, shown] { out.push_bytes(data) }
+    out
+}
+
+/// The tree, which has the app at its top, as an installer at `path` that puts it into /Applications. `sign` is given a SHA-1 hash, if there is a seal.
+pub fn Tree.write_pkg(t: Tree, p: Pkg, path: str, seal: Option<Seal>, sign: |[u8]| -> Vec<u8> fails E) needs { std.sys.Fs } fails { Wrong, E } {
+    let all = t.placed()?
+    let files: Vec<u8> = []
+    cpio_old(mut files, 1, ".", 0o040755, 1, [])
+    let size = 0u64
+    for i in 0..all.len() {
+        cpio_old(mut files, i + 2, "./${all[i].path}", all[i].whole_mode(), 1, all[i].data)
+        if all[i].kind is .File { size += all[i].data.len() }
+    }
+    if size > MOST { fail wrong("the app is larger than 4 GB, which an installer cannot have: load a part of it later") }
+    cpio_old(mut files, 0, "TRAILER!!!", 0, 1, [])
+    let payload = std.compress.gzip.compress(files)
+    let kib = (size + 1023) / 1024
+    let (id, version, build, app) = (xml(p.id), xml(p.version), xml(p.build), xml(p.app))
+    let info = "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<pkg-info overwrite-permissions=\"true\" relocatable=\"false\" identifier=\"$id\" postinstall-action=\"none\" version=\"$version\" format-version=\"2\" install-location=\"/Applications\" auth=\"root\">
+    <payload numberOfFiles=\"${all.len() + 1}\" installKBytes=\"$kib\"/>
+    <bundle path=\"./$app\" id=\"$id\" CFBundleShortVersionString=\"$version\" CFBundleVersion=\"$build\"/>
+    <bundle-version>
+        <bundle id=\"$id\"/>
+    </bundle-version>
+    <upgrade-bundle>
+        <bundle id=\"$id\"/>
+    </upgrade-bundle>
+    <update-bundle/>
+    <atomic-update-bundle/>
+    <strict-identifier>
+        <bundle id=\"$id\"/>
+    </strict-identifier>
+    <relocate/>
+</pkg-info>
+"
+    let shown = "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<installer-gui-script minSpecVersion=\"2\">
+    <title>${xml(if p.app.ends_with(".app") { p.app[0..p.app.len() - 4].clone() } else { p.app.clone() })}</title>
+    <pkg-ref id=\"$id\"/>
+    <options customize=\"never\" require-scripts=\"false\" hostArchitectures=\"${std.text.join(p.archs, ",")}\"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min=\"${xml(p.min_os)}\"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice=\"default\">
+            <line choice=\"$id\"/>
+        </line>
+    </choices-outline>
+    <choice id=\"default\"/>
+    <choice id=\"$id\" visible=\"false\">
+        <pkg-ref id=\"$id\"/>
+    </choice>
+    <pkg-ref id=\"$id\" version=\"$version\" onConclusion=\"none\" installKBytes=\"$kib\">#$id.pkg</pkg-ref>
+    <product id=\"$id\" version=\"$version\"/>
+</installer-gui-script>
+"
+    let out = xar("${p.id}.pkg", bom_of(all), std.bytes.of_str(info), payload, std.bytes.of_str(shown), seal, sign)?
+    whole_file(path, |fd| put(fd, out, path)?)?
+}

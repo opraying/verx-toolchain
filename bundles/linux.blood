@@ -91,6 +91,21 @@ pub fn LinuxApp.installed(move a: LinuxApp, package: str) -> Tree fails { Wrong 
     (move a).laid(if own { "usr/lib/$package" } else { "usr" }, "usr", "usr/bin", script)?
 }
 
+/// The app as the top of an .AppImage wants it: `AppRun` starts it, and the entry for the menu and the picture are at the top too.
+pub fn LinuxApp.carried(move a: LinuxApp) -> Tree fails { Wrong } {
+    let (slug, id, entry) = (a.slug.clone(), a.id.clone(), a.entry()?)
+    let script = starter("$(dirname \"$(dirname \"$(readlink -f \"$0\")\")\")", slug)
+    let t = (move a).laid("usr", "usr", "usr/bin", script)?
+    t.link("AppRun", "usr/bin/$slug")?
+    t.text("$id.desktop", entry)?
+    for (from, ending) in [("usr/share/icons/hicolor/256x256/apps/$id.png", "png"), ("usr/share/icons/hicolor/scalable/apps/$id.svg", "svg")] {
+        if t.find(from) is .None { continue }
+        t.link("$id.$ending", from)?
+        t.link(".DirIcon", from)?
+    }
+    t
+}
+
 /// What a program needs of Debian, by the libraries that it names.
 pub struct Needs {
     pub packages: Vec<str>

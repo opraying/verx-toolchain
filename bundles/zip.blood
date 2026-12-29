@@ -15,10 +15,15 @@ fn Zip.add(mut z: Zip, path: str, mode: u32, data: [u8], mut out: Vec<u8>, lies:
     if data.len > 0 && lies == 0 { let _ = std.compress.deflate.deflate_level_with_scratch_into(data, 6, mut z.scratch, mut packed) }
     let smaller = lies == 0 && packed.len() < data.len
     let body: [u8] = if smaller { packed.view_of() } else { data }
+    z.put(path, mode, data.len, std.hash.crc32(data), smaller, body, mut out, lies)?
+}
+
+/// The same with a content that is packed already, or is not to be.
+fn Zip.put(mut z: Zip, path: str, mode: u32, whole: u64, sum: u32, smaller: bool, body: [u8], mut out: Vec<u8>, lies: u64) fails { Wrong } {
     // A field that Android's own tools fill up with: its number, its size, the multiple, and nothing.
     let gap: u64 = if lies == 0 { 0 } else { let bare = z.at + 30 + path.len() + 6; 6 + (lies - bare % lies) % lies }
     let size = 30 + path.len() + gap + body.len
-    if data.len > MOST || z.at + size > MOST { fail wrong("\"$path\" makes the archive larger than 4 GB, which not everything that opens a zip can read: leave files out or load them later") }
+    if whole > MOST || z.at + size > MOST { fail wrong("\"$path\" makes the archive larger than 4 GB, which not everything that opens a zip can read: leave files out or load them later") }
     if z.count == 65534 { fail wrong("there are more than 65534 files, which not everything that opens a zip can read: put them into fewer files") }
     let same: Vec<u8> = []
     same.push_u16_le(20)
@@ -27,9 +32,9 @@ fn Zip.add(mut z: Zip, path: str, mode: u32, data: [u8], mut out: Vec<u8>, lies:
     same.push_u16_le(if smaller { 8 } else { 0 })
     same.push_u16_le(0)
     same.push_u16_le(33)
-    same.push_u32_le(std.hash.crc32(data))
+    same.push_u32_le(sum)
     same.push_u32_le(body.len.to_u32())
-    same.push_u32_le(data.len.to_u32())
+    same.push_u32_le(whole.to_u32())
     same.push_u16_le(path.len().to_u16())
     out.push_bytes("PK\x03\x04")
     out.push_bytes(same)

@@ -20,6 +20,10 @@ on:
       accept-licenses: { type: boolean, default: false, description: "You have read and accept Google's license for Android and Microsoft's for the Windows App SDK" }
       winappsdk: { type: boolean, default: false, description: "The app uses WinUI" }
       apple-sdks: { type: string, default: "", description: "OWNER/NAME@TAG with Apple's SDKs: then macOS and iOS are built on Linux, and otherwise on a Mac" }
+      repository: { type: string, default: "", description: "OWNER/NAME of the app, if it is not this repository" }
+      ref: { type: string, default: "", description: "The branch, tag or commit of it" }
+      formats: { type: string, default: "", description: "One format for all targets, instead of those in verx.jsonc" }
+      made-here: { type: boolean, default: false, description: "Take verx from the artifacts of this run. For the tests of verx itself" }
       publish: { type: boolean, default: false, description: "For a tag: put the packages into a release of the repository" }
     secrets:
       CHECKOUT_TOKEN: { required: false }
@@ -27,6 +31,8 @@ on:
       VERX_APPLE_CERT_PEM: { required: false }
       VERX_APPLE_KEY_PEM: { required: false }
       VERX_APPLE_MOBILEPROVISION: { required: false }
+      VERX_APPLE_INSTALLER_CERT_PEM: { required: false }
+      VERX_APPLE_INSTALLER_KEY_PEM: { required: false }
       VERX_ANDROID_KEY: { required: false }
       VERX_ANDROID_KEY_PASSWORD: { required: false }
       VERX_ANDROID_KEY_ALIAS: { required: false }
@@ -68,9 +74,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.ref }}
           token: ${{ secrets.CHECKOUT_TOKEN || github.token }}
+      - if: inputs.made-here
+        uses: actions/download-artifact@v8
+        with: { path: "${{ runner.temp }}/verx", pattern: "verx-*", merge-multiple: true }
+      - if: inputs.made-here
+        run: cd "$RUNNER_TEMP/verx" && if command -v sha256sum >/dev/null; then sha256sum *.tar.gz; else shasum -a 256 *.tar.gz; fi >SHA256SUMS
       - uses: opraying/verx-toolchain/setup@main
         with:
+          from: ${{ inputs.made-here && format('{0}/verx', runner.temp) || '' }}
           version: ${{ inputs.version }}
           targets: ${{ matrix.target }}
           accept-licenses: ${{ inputs.accept-licenses }}
@@ -86,6 +100,8 @@ jobs:
           CERT: ${{ startsWith(matrix.target, 'macos') && secrets.VERX_APPLE_CERT_PEM || startsWith(matrix.target, 'ios') && secrets.VERX_APPLE_CERT_PEM || '' }}
           KEY: ${{ startsWith(matrix.target, 'macos') && secrets.VERX_APPLE_KEY_PEM || startsWith(matrix.target, 'ios') && secrets.VERX_APPLE_KEY_PEM || '' }}
           PROFILE: ${{ startsWith(matrix.target, 'ios') && secrets.VERX_APPLE_MOBILEPROVISION || '' }}
+          INSTALLER_CERT: ${{ startsWith(matrix.target, 'macos') && secrets.VERX_APPLE_INSTALLER_CERT_PEM || '' }}
+          INSTALLER_KEY: ${{ startsWith(matrix.target, 'macos') && secrets.VERX_APPLE_INSTALLER_KEY_PEM || '' }}
           ANDROID: ${{ startsWith(matrix.target, 'android') && secrets.VERX_ANDROID_KEY || '' }}
         run: |
           # verx wants files, whose names are said in the environment. They are only for this machine, which is thrown away.
@@ -96,6 +112,8 @@ jobs:
           kept VERX_APPLE_CERT_PEM "$CERT" cert.pem text
           kept VERX_APPLE_KEY_PEM "$KEY" key.pem text
           kept VERX_APPLE_MOBILEPROVISION "$PROFILE" app.mobileprovision base64
+          kept VERX_APPLE_INSTALLER_CERT_PEM "$INSTALLER_CERT" installer-cert.pem text
+          kept VERX_APPLE_INSTALLER_KEY_PEM "$INSTALLER_KEY" installer-key.pem text
           kept VERX_ANDROID_KEY "$ANDROID" android.key base64
       - run: blood pkg fetch
         working-directory: ${{ inputs.project }}
@@ -105,11 +123,13 @@ jobs:
           TARGET: ${{ matrix.target }}
           VARIANT: ${{ inputs.variant }}
           RELEASE: ${{ inputs.release }}
+          FORMAT: ${{ inputs.formats }}
           VERX_ANDROID_KEY_PASSWORD: ${{ startsWith(matrix.target, 'android') && secrets.VERX_ANDROID_KEY_PASSWORD || '' }}
           VERX_ANDROID_KEY_ALIAS: ${{ startsWith(matrix.target, 'android') && secrets.VERX_ANDROID_KEY_ALIAS || '' }}
         run: |
           words=(-t "$TARGET" -o "$RUNNER_TEMP/packed")
           if [ -n "$VARIANT" ]; then words+=(--variant "$VARIANT"); fi
+          if [ -n "$FORMAT" ]; then words+=(--format "$FORMAT"); fi
           if [ "$RELEASE" = true ]; then words+=(--release); fi
           verx pack "${words[@]}"
           # An artifact keeps neither links nor what may be run, and an .app has both.

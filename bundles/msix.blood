@@ -1,0 +1,227 @@
+/// Packages that Windows installs: a zip with a manifest, and a list of the hashes of all files in pieces of 64 KB.
+namespace bundles
+
+pub struct Msix {
+    /// How the store or the company knows the app: letters, digits, dots and dashes.
+    pub identity: str
+    /// The subject of the certificate that signs it, such as `CN=Example`.
+    pub publisher: str
+    pub name: str
+    pub description: str
+    pub version: str
+    /// `x64` or `arm64`.
+    pub arch: str
+    pub min_os: str
+    /// Without `.exe`.
+    pub slug: str
+    /// As `allowed` has them: `internetClient`, `uap:picturesLibrary`, `device:webcam`.
+    pub needs: Vec<str>
+    /// Another package that has to be there: its name, version and publisher.
+    pub other: Option<(str, str, str)>
+}
+
+/// Reads the bits of a packed piece, the lowest first.
+struct Bits { data: [u8], at: u64 = 0 }
+
+fn Bits.take(mut b: Bits, n: u64) -> u64 {
+    let out = 0u64
+    for i in 0..n {
+        let byte = b.at / 8
+        if byte < b.data.len { out |= ((b.data[byte] >> (b.at % 8).to_u8()) & 1).to_u64() << i }
+        b.at += 1
+    }
+    out
+}
+
+/// The codes of a block by their lengths: how many there are of each, and which they are in order.
+struct Codes { count: Vec<u64>, order: Vec<u64> }
+
+fn codes(lengths: [u64]) -> Codes {
+    let count: Vec<u64> = [0u64 for _ in 0..16u64]
+    for l in lengths { count[l] += 1 }
+    count[0] = 0
+    let order: Vec<u64> = []
+    for l in 1..16u64 { for i in 0..lengths.len { if lengths[i] == l { order.push(i) } } }
+    Codes { count, order }
+}
+
+fn Bits.code(mut b: Bits, c: Codes) -> Option<u64> {
+    let (code, first, index) = (0u64, 0u64, 0u64)
+    for l in 1..16u64 {
+        code |= b.take(1)
+        let n = c.count[l]
+        if code < first + n { return .Some(c.order[index + (code - first)]) }
+        index += n
+        first = (first + n) << 1
+        code = code << 1
+    }
+    .None
+}
+
+/// Where in a packed piece the last block begins and where it ends, in bits.
+fn last_block(data: [u8]) -> Option<(u64, u64)> {
+    let b = Bits { data }
+    loop {
+        if b.at >= data.len * 8 { return .None }
+        let from = b.at
+        let last = b.take(1) == 1
+        match b.take(2) {
+            0 => { b.at = (b.at + 7) / 8 * 8; let n = b.take(16); let _ = b.take(16); b.at += n * 8 }
+            1 => {
+                let lengths: Vec<u64> = [if i < 144 { 8u64 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 } for i in 0..288u64]
+                b.skip(codes(lengths), codes([5u64 for _ in 0..30u64]))?
+            }
+            2 => {
+                let (literals, distances, sizes) = (b.take(5) + 257, b.take(5) + 1, b.take(4) + 4)
+                let small: Vec<u64> = [0u64 for _ in 0..19u64]
+                let places: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+                for i in 0..sizes { small[places[i]] = b.take(3) }
+                let of_lengths = codes(small)
+                let lengths: Vec<u64> = []
+                while lengths.len() < literals + distances {
+                    let c = b.code(of_lengths)?
+                    if c < 16 { lengths.push(c); continue }
+                    let (value, times) = match c { 16 => (lengths[if lengths.is_empty() { return .None } else { lengths.len() - 1 }], b.take(2) + 3), 17 => (0u64, b.take(3) + 3), _ => (0u64, b.take(7) + 11) }
+                    for _ in 0..times { lengths.push(value) }
+                }
+                b.skip(codes(lengths[0..literals]), codes(lengths[literals..lengths.len()]))?
+            }
+            _ => return .None
+        }
+        if last { return .Some((from, b.at)) }
+    }
+}
+
+/// Goes over what a block has, up to its end.
+fn Bits.skip(mut b: Bits, literals: Codes, distances: Codes) -> Option<()> {
+    loop {
+        let c = b.code(literals)?
+        if c == 256 { return .Some(()) }
+        if c < 256 { continue }
+        let _ = b.take(if c < 265 || c == 285 { 0u64 } else { (c - 261) / 4 })
+        let d = b.code(distances)?
+        let _ = b.take(if d < 4 { 0u64 } else { (d - 2) / 2 })
+        if b.at > b.data.len * 8 { return .None }
+    }
+}
+
+/// A packed piece as one that others come after: its last block does not say that it is the last, and an empty one brings it to a whole byte.
+fn go_on(mut packed: Vec<u8>) -> bool {
+    let (from, end) = last_block(packed) ?? (return false)
+    packed[from / 8] = packed[from / 8] & (0xFFu8 ^ (1u8 << (from % 8).to_u8()))
+    while packed.len() * 8 < end + 3 { packed.push(0) }
+    packed.push_bytes(b"\x00\x00\xFF\xFF")
+    true
+}
+
+/// A file packed in pieces that can be read alone, and the hash and packed size of each.
+fn in_pieces(data: [u8]) -> (Vec<u8>, Vec<(str, u64)>) fails { Wrong } {
+    let out: Vec<u8> = []
+    let blocks: Vec<(str, u64)> = []
+    let at = 0u64
+    while at < data.len {
+        let end = if at + 65536 < data.len { at + 65536 } else { data.len }
+        let packed = std.compress.deflate.deflate_level(data[at..end], 6)
+        if end < data.len && !go_on(mut packed) { fail wrong("a file cannot be packed in pieces: this is a mistake of verx") }
+        blocks.push((std.enc.base64_str(std.crypto.sha256(data[at..end]), .Standard), packed.len()))
+        out.push_bytes(packed)
+        at = end
+    }
+    (out, blocks)
+}
+
+fn media_of(name: str) -> str {
+    match name.lower() { "png" => "image/png", "ico" => "image/x-icon", "exe" | "dll" => "application/x-msdownload", "xml" => "application/xml", "json" => "application/json", "txt" => "text/plain", _ => "application/octet-stream" }
+}
+
+/// A path as an address, which the names in this zip are.
+fn addressed(path: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(path) {
+        if std.text.is_ascii_alnum(b) || b == '/' || b == '.' || b == '-' || b == '_' || b == '~' { out.push_byte(b) } else { out.push("%"); out.push_hex_u64(b.to_u64(), 2) }
+    }
+    out
+}
+
+fn Msix.manifest(m: Msix) -> str fails { Wrong } {
+    let ok = m.identity.len() >= 3 && m.identity.len() <= 50
+    for b in std.bytes.of_str(m.identity) { if !(std.text.is_ascii_alnum(b) || b == '.' || b == '-') { ok = false } }
+    if !ok { fail wrong("\"${m.identity}\" cannot name an .msix: it has 3 to 50 letters, digits, dots and dashes (\"windows.identity\", and otherwise \"app.id\")") }
+    if !m.publisher.starts_with("CN=") { fail wrong("an .msix says who signs it: write the subject of the certificate into \"windows.publisher\", such as \"CN=Example\"") }
+    let who = ((m.publisher[3..m.publisher.len()].clone().split(","))[0]).trim()
+    let rows: Vec<(u64, str)> = [(2, "<rescap:Capability Name=\"runFullTrust\"/>")]
+    for n in m.needs {
+        rows.push(if n.starts_with("uap:") { (1u64, "<uap:Capability Name=\"${xml(n[4..n.len()].clone())}\"/>") } else if n.starts_with("device:") { (3u64, "<DeviceCapability Name=\"${xml(n[7..n.len()].clone())}\"/>") } else { (0u64, "<Capability Name=\"${xml(n)}\"/>") })
+    }
+    // Windows takes them in this order only.
+    let needs = ""
+    for step in 0..4u64 { for r in rows { if r.0 == step { needs.push("\n    ${r.1}") } } }
+    let other = match m.other { .Some(o) => "\n    <PackageDependency Name=\"${xml(o.0)}\" MinVersion=\"${four(o.1)?}\" Publisher=\"${xml(o.2)}\"/>", .None => "" }
+    let said = (m.description.trim().split("\n"))[0].clone()
+    let v = numbers(m.version)?
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<Package xmlns=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10\" xmlns:uap=\"http://schemas.microsoft.com/appx/manifest/uap/windows10\" xmlns:rescap=\"http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities\" IgnorableNamespaces=\"uap rescap\">
+  <Identity Name=\"${xml(m.identity)}\" Publisher=\"${xml(m.publisher)}\" Version=\"${v[0]}.${v[1]}.${v[2]}.${v[3]}\" ProcessorArchitecture=\"${m.arch}\"/>
+  <Properties>
+    <DisplayName>${xml(m.name)}</DisplayName>
+    <PublisherDisplayName>${xml(who)}</PublisherDisplayName>
+    <Logo>Assets\\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name=\"Windows.Desktop\" MinVersion=\"${four(m.min_os)?}\" MaxVersionTested=\"10.0.26100.0\"/>$other
+  </Dependencies>
+  <Resources>
+    <Resource Language=\"en-us\"/>
+  </Resources>
+  <Applications>
+    <Application Id=\"App\" Executable=\"${xml(m.slug)}.exe\" EntryPoint=\"Windows.FullTrustApplication\">
+      <uap:VisualElements DisplayName=\"${xml(m.name)}\" Description=\"${xml(if said.is_empty() { m.name.clone() } else { said })}\" BackgroundColor=\"transparent\" Square150x150Logo=\"Assets\\Square150x150Logo.png\" Square44x44Logo=\"Assets\\Square44x44Logo.png\"/>
+    </Application>
+  </Applications>
+  <Capabilities>$needs
+  </Capabilities>
+</Package>
+"
+}
+
+/// The tree, with the program at its top, as an .msix at `path`. It is not signed: Windows installs it once it is.
+pub fn Tree.write_msix(move t: Tree, m: Msix, icon: Icon, path: str) needs { std.sys.Fs } fails { Wrong } {
+    let manifest = m.manifest()?
+    for (name, size) in [("StoreLogo", 50u32), ("Square44x44Logo", 44), ("Square150x150Logo", 150)] { if t.find("Assets/$name.png") is .None { t.bytes("Assets/$name.png", icon.png(size)?)? } }
+    t.text("AppxManifest.xml", manifest)?
+    t.whole()?
+    whole_file(path, |fd| {
+        let z = Zip {}
+        let out: Vec<u8> = []
+        let map = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n<BlockMap xmlns=\"http://schemas.microsoft.com/appx/2010/blockmap\" HashMethod=\"http://www.w3.org/2001/04/xmlenc#sha256\">"
+        let kinds: Vec<str> = []
+        let types = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+        for item in t.all {
+            if item.source is .Folder { continue }
+            if item.source is .Link { .. } { fail wrong("\"${item.path}\" is a link, which an .msix cannot have") }
+            let data = item.load()?
+            let name = addressed(item.path)
+            let (packed, blocks) = in_pieces(data)?
+            let smaller = !packed.is_empty()
+            out.clear()
+            z.put(name, 0, data.len(), std.hash.crc32(data), smaller, if smaller { packed.view_of() } else { data.view_of() }, mut out, 0)?
+            put(fd, out, path)?
+            map.push("<File Name=\"${xml(item.path.replace("/", "\\"))}\" Size=\"${data.len()}\" LfhSize=\"${30 + name.len()}\">")
+            for b in blocks { map.push("<Block Hash=\"${b.0}\" Size=\"${b.1}\"/>") }
+            map.push("</File>")
+            let file = item.path[cut_of(item.path)..item.path.len()].clone()
+            let parts = file.split(".")
+            if parts.len() < 2 { types.push("<Override PartName=\"/${xml(name)}\" ContentType=\"application/octet-stream\"/>"); continue }
+            let ending = parts[parts.len() - 1].lower()
+            if item.path != "AppxManifest.xml" && !kinds.contains(ending) { kinds.push(ending) }
+        }
+        map.push("</BlockMap>")
+        for k in kinds { types.push("<Default Extension=\"${xml(k)}\" ContentType=\"${media_of(k)}\"/>") }
+        types.push("<Override PartName=\"/AppxManifest.xml\" ContentType=\"application/vnd.ms-appx.manifest+xml\"/><Override PartName=\"/AppxBlockMap.xml\" ContentType=\"application/vnd.ms-appx.blockmap+xml\"/></Types>")
+        out.clear()
+        z.add("AppxBlockMap.xml", 0, std.bytes.of_str(map), mut out)?
+        z.add("[Content_Types].xml", 0, std.bytes.of_str(types), mut out)?
+        z.finish(mut out)?
+        put(fd, out, path)?
+    })?
+}

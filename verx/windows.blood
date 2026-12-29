@@ -78,7 +78,14 @@ fn pack_windows(m: Manner, p: Project, b: Built, guests: Option<verx_guest.Made>
     let made: Vec<str> = []
     for f in formats {
         try {
-            if f == "zip" { tree.write_zip("$out/$stem.zip")?; made.push("$out/$stem.zip") } else {
+            if f == "msix" {
+                let w = p.config.windows
+                let icon = icon_of(p)? ?? (fail Failed { text: "an .msix needs a picture of the app", hint: "name a PNG of 1024 × 1024 in \"app.icon\"" })
+                let alone = windows_app(m, p, b, guests, "app")?.lifted("app")?
+                let about = bundles.Msix { identity: or_words(w.identity, p.config.app.id), publisher: w.publisher.clone(), name: p.config.app.name.clone(), description: p.config.app.description.clone(), version: p.config.app.version.clone(), arch: if b.target.arch() is .X64 { "x64" } else { "arm64" }, min_os: w.min_os.clone(), slug: p.config.app.slug.clone(), needs: verx_config.allowed(p.config.capabilities.allow, p.config.capabilities.reasons).windows.clone(), other: .None }
+                (move alone).write_msix(about, icon, "$out/$stem.msix")?
+                made.push("$out/$stem.msix")
+            } else if f == "zip" { tree.write_zip("$out/$stem.zip")?; made.push("$out/$stem.zip") } else {
                 // The tree has the folder at its top, and what is beside it in `out` stays.
                 tree.write_to("${b.work}/stage")?
                 let alone = bundles.Tree.new()
@@ -90,6 +97,7 @@ fn pack_windows(m: Manner, p: Project, b: Built, guests: Option<verx_guest.Made>
         } catch {
             bundles.Wrong { text } => fail Failed { text }
             std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
+            Failed { text, hint, usage } => fail Failed { text, hint, usage }
         }
     }
     made

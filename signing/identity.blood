@@ -83,3 +83,12 @@ pub fn Identity.team(i: Identity) -> Option<str> { if i.kind == .Own { .None } e
 
 /// Whether this is the certificate, in DER.
 pub fn Identity.is(i: Identity, der: [u8]) -> bool { std.bytes.eq(i.chain[0].der, der) }
+
+/// The certificate and those above it, in DER: an installer has them in it.
+pub fn Identity.certificates(i: Identity) -> Vec<Vec<u8>> { [c.der.clone() for c in i.chain] }
+
+/// How long a signature of an installer is.
+pub fn Identity.signature_size(i: Identity) -> u64 { i.key.size() }
+
+/// Signs the SHA-1 hash that stands for an installer.
+pub fn Identity.sign_installer(i: Identity, hash: [u8]) -> Vec<u8> fails { SignError } { i.key.sign_as(SHA1, hash)? }

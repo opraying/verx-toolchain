@@ -1,8 +1,9 @@
 {
-  // The smallest thing that can be packed: for trying the action in setup/, which cannot read the framework.
+  // The smallest thing that can be packed, in every format: for trying the action in setup/, which cannot read the framework.
   "schema_version": 1,
-  "app": { "name": "Trial", "id": "org.example.trial", "version": "0.1.0" },
+  "app": { "name": "Trial", "id": "org.example.trial", "version": "0.1.0", "icon": "icon.png", "description": "Says that verx made it." },
   "entry": { "default": "cmd" },
-  "linux": { "formats": ["tar.gz"] },
-  "windows": { "formats": ["zip"] }
+  "apple": { "macos": { "formats": ["app", "dmg", "pkg"] } },
+  "linux": { "formats": ["tar.gz", "deb", "rpm", "appimage"], "maintainer": "Example <trial@example.org>" },
+  "windows": { "formats": ["zip", "msix"], "publisher": "CN=Example", "subsystem": "console" }
 }

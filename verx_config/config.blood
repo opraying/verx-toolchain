@@ -168,6 +168,9 @@ pub struct Windows {
     pub winappsdk: str
     pub winappsdk_mode: str
     pub winappsdk_profile: str
+    /// For an .msix: how the package is known, and the subject of the certificate that signs it.
+    pub identity: str
+    pub publisher: str
 }
 
 pub struct Variant { pub name: str, pub id_suffix: str, pub name_suffix: str, pub version_suffix: str, pub channel: Option<Channel> }
@@ -572,7 +575,7 @@ fn linux_of(t: Table, app: str) -> Linux fails { Wrong } {
 }
 
 fn windows_of(t: Table) -> Windows fails { Wrong } {
-    t.only(["ui_backend", "arch", "min_os", "dpi_awareness", "utf8_codepage", "formats", "subsystem", "winappsdk", "winappsdk_mode", "winappsdk_profile"])?
+    t.only(["ui_backend", "arch", "min_os", "dpi_awareness", "utf8_codepage", "formats", "subsystem", "winappsdk", "winappsdk_mode", "winappsdk_profile", "identity", "publisher"])?
     let ui_backend = t.one("ui_backend", ["win32", "winui3", "none"], "win32")?
     let subsystem = t.one("subsystem", ["windows", "console"], if ui_backend == "none" { "console" } else { "windows" })?
     if ui_backend == "winui3" && subsystem != "windows" { fail wrong("\"windows.subsystem\" has to be \"windows\" with \"winui3\"") }
@@ -587,6 +590,8 @@ fn windows_of(t: Table) -> Windows fails { Wrong } {
         formats: t.some("formats", ["exe", "zip", "msix"], ["exe", "zip"])?
         winappsdk_mode: t.one("winappsdk_mode", ["self-contained", "framework", "framework-bootstrap", "framework-unpackaged"], "self-contained")?
         winappsdk_profile: t.one("winappsdk_profile", ["ui", "full"], "ui")?
+        identity: t.text("identity", "")?
+        publisher: t.text("publisher", "")?
     }
 }
 
