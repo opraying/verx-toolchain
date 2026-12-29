@@ -21,10 +21,10 @@ Only what was seen gets into this table, with a line below that says how. The ap
 
 | Target | on macOS | on Linux | on Windows |
 | --- | --- | --- | --- |
-| macOS, iOS | Xcode | Apple's SDKs from a private repository of your own (`templates/apple-sdks`), LLVM 19 or newer; for iOS `llvm-libtool-darwin` as `/usr/bin/libtool` | |
+| macOS, iOS | Xcode 26 or newer | Apple's SDKs from a private repository of your own (`templates/apple-sdks`), LLVM 19 or newer; for iOS `llvm-libtool-darwin` as `/usr/bin/libtool` | |
 | Android | `verx sdk install android`, a JDK | the same | the same |
 | Linux | `verx sdk install linux` | the same | the same |
-| Windows | `verx sdk install windows` | the same | the C++ build tools of Visual Studio |
+| Windows | `verx sdk install windows` | the same | the C++ build tools of Visual Studio; `verx sdk install winappsdk` for an app with WinUI, as `verx new` makes it |
 
 `verx doctor -t TARGET` says which of it is missing.
 
@@ -34,6 +34,7 @@ For Linux verx uses zig, which has the C library of every Linux in it. What an a
 
 | When | What | How |
 | --- | --- | --- |
+| 2026-12-30 | verx 0.13.0 as everybody gets it | `released.yml` on GitHub's ubuntu-24.04, ubuntu-24.04-arm and windows-2025: the installer of the release, `verx new`, `verx pack`, `verx run`; on Linux x64 and Windows the open window was right on a screenshot. The same on macOS 27.2, where Blood was there already |
 | 2026-12-29 | linux-arm64, linux-x64 on macOS | what `verx new` makes, with zig and no library of GTK. The one for arm64 was opened on Ubuntu 24.04 and on Debian 12, and its window was right on screenshots |
 | 2026-12-29 | android-arm64 on Windows x64 and Linux x64 | what `verx new` makes, as .apk with the debug key, on GitHub's windows-2025 and ubuntu-24.04; both opened in an emulator with Android 11 (x64, which translates arm64), and the screen was right. Not on a real phone |
 | 2026-12-29 | linux-x64 on Windows x64 | what `verx new` makes, on GitHub's windows-2025 with zig; opened on Debian 12, its window was right on a screenshot |

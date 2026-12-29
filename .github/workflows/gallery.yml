@@ -30,8 +30,6 @@ jobs:
       winappsdk: ${{ inputs.app == 'gallery' }}
       apple-sdks: ${{ inputs.apple-on-linux && 'opraying/darwin-sdk-cache@xcode-26.6' || '' }}
     secrets:
-      # May read verx, which is private for now.
-      CHECKOUT_TOKEN: ${{ inputs.app == 'gallery' && secrets.MBT_WORKSPACE_TOKEN || '' }}
       VERX_DARWIN_SDK_TOKEN: ${{ secrets.MX_DARWIN_SDK_TOKEN }}
   # That it was packed does not say that it opens.
   look-windows:
