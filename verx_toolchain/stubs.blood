@@ -1,0 +1,68 @@
+/// The libraries of a Linux with windows, for a machine that has none. A program only has to know the name of a library and which functions are in it: the linker writes down
+/// both, and the Linux that the program runs on has the rest. So zig makes a library for each of nothing but names.
+namespace verx_toolchain
+
+pub struct Stub { pub name: str, pub symbols: Vec<str> }
+
+/// The name that the packages of the framework give to the linker, the file that the program asks its Linux for, and how the functions in it begin.
+fn known_stubs() -> Vec<(str, str, Vec<str>)> {
+    [
+        ("glib-2.0", "libglib-2.0.so.0", ["g_", "glib_"])
+        ("gobject-2.0", "libgobject-2.0.so.0", ["g_"])
+        ("gio-2.0", "libgio-2.0.so.0", ["g_"])
+        ("gtk-4", "libgtk-4.so.1", ["gtk_", "gdk_", "gsk_"])
+        ("adwaita-1", "libadwaita-1.so.0", ["adw_"])
+        ("cairo", "libcairo.so.2", ["cairo_"])
+        ("cairo-gobject", "libcairo-gobject.so.2", ["cairo_gobject_"])
+        ("gdk_pixbuf-2.0", "libgdk_pixbuf-2.0.so.0", ["gdk_pixbuf_"])
+        ("graphene-1.0", "libgraphene-1.0.so.0", ["graphene_"])
+        ("pango-1.0", "libpango-1.0.so.0", ["pango_"])
+        ("pangocairo-1.0", "libpangocairo-1.0.so.0", ["pango_cairo_"])
+        ("soup-3.0", "libsoup-3.0.so.0", ["soup_"])
+        ("javascriptcoregtk-6.0", "libjavascriptcoregtk-6.0.so.1", ["jsc_"])
+        ("webkitgtk-6.0", "libwebkitgtk-6.0.so.4", ["webkit_"])
+    ]
+}
+
+/// What is a number there and no function. A program may take it over into itself, so its size has to be right: each of them is one `int`.
+fn is_number(name: str) -> bool { match name { "glib_binary_age" | "glib_interface_age" | "glib_major_version" | "glib_micro_version" | "glib_minor_version" => true, _ => false } }
+
+fn is_word(b: u8) -> bool { (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 }
+
+/// The stubs for what these files name: package files with the libraries and their functions, and sources in C. A name too many does no harm, for nobody asks for it.
+pub fn stubs_for(texts: [str]) -> Vec<Stub> {
+    let known = known_stubs()
+    let words: Map<str, bool> = Map.new()
+    let names: Map<str, bool> = Map.new()
+    for t in texts {
+        for k in known { if t.contains("\"${k.0}\"") { names.insert(k.0.clone(), true) } }
+        let from: u64 = 0
+        for i in 0..t.len() + 1 {
+            if i < t.len() && is_word(t.byte(i)) { continue }
+            if i > from + 2 {
+                let w = t[from..i]
+                if !words.contains(w) && known.any({ k => k.2.any({ p => w.starts_with(p) }) }) { words.insert(w.clone(), true) }
+            }
+            from = i + 1
+        }
+    }
+    let all: Vec<str> = [w.clone() for (w, _) in words.entries()]
+    all.sort()
+    [Stub { name: k.0.clone(), symbols: [w.clone() for w in all if k.2.any({ p => w.starts_with(p) })] } for k in known if names.contains(k.0)]
+}
+
+/// Adds what makes them to a plan, and answers the folder that they are in; nothing if there are none.
+fn add_stubs(mut out: Plan, work: str, stubs: [Stub], zig: str, triple: str) -> Option<str> needs { Machine } {
+    if stubs.is_empty() { return .None }
+    let host = Machine.host()
+    let dir = host.join(work, "stubs")
+    for s in stubs {
+        let file = s.name.clone()
+        for k in known_stubs() { if k.0 == s.name { file = k.1.clone() } }
+        let source = host.join(dir, "${s.name}.c")
+        let lines = [if is_number(w) { "const int $w = 1;\n" } else { "void $w(void) {}\n" } for w in s.symbols]
+        out.files.push(Written { path: source.clone(), text: std.text.join(lines, "") })
+        out.first.push([zig.clone(), "cc", "-target", triple.clone(), "-shared", "-nostdlib", "-fPIC", "-w", "-Wl,-soname,$file", "-o", host.join(dir, "lib${s.name}.so"), source])
+    }
+    .Some(dir)
+}

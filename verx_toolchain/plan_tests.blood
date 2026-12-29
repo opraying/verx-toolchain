@@ -132,6 +132,26 @@ test "zig comes after a folder with stubs and before the machine's own libraries
     assert words(planned(it, Ask { target: .LinuxX64, product: .Library, work: "/b" })?.args) == "--target linux-x64 --release --emit cdylib --lto off"
 }
 
+test "zig gets the libraries of a Linux with windows as nothing but names" {
+    let package = "ffi: Ffi { symbols: [\"gtk_init\", \"adw_init\", \"g_free\"], linux: Link { libs: [\"gtk-4\"] } }"
+    let stubs = stubs_for([package, "extern void g_object_ref(void *);\nNEWER(gtk_newest)\n// GTK_X, agtk_y", "libs: [\"glib-2.0\"]"])
+    assert stubs.len() == 2 && stubs[0].name == "glib-2.0" && stubs[0].symbols == ["g_free", "g_object_ref"] && stubs[1].symbols == ["gtk_init", "gtk_newest"]
+    let it = ubuntu(.X64)
+    it.variables = [("PATH", "/usr/bin"), ("HOME", "/root")]
+    it.files.push(there("/nix/store/def-zig-0.16.0/bin/zig"))
+    let p = planned(it, Ask { target: .LinuxArm64, work: "/b", stubs })?
+    assert p.files[1].text == "void gtk_init(void) {}\nvoid gtk_newest(void) {}\n"
+    assert words(p.first[1]) == "/nix/store/def-zig-0.16.0/bin/zig cc -target aarch64-linux-gnu.2.28 -shared -nostdlib -fPIC -w -Wl,-soname,libgtk-4.so.1 -o /b/stubs/libgtk-4.so /b/stubs/gtk-4.c"
+    assert wrapper(p).contains("-L /b/stubs ")
+}
+
+test "zig on Windows is started by a program that leaves out the same words" {
+    let c = zig_starter("C:\\zig\\zig.exe", "C:\\LLVM\\clang.exe", "x86_64-linux-gnu.2.28", .None)?
+    // The backslash of C is written as two.
+    assert c.contains("while (*word == '\\\\')") && c.contains("static const wchar_t zig[] = { 34, 67, 58, 92,")
+    for word in ["--target=", "-Wl,--icf=", "-Wl,--exclude-libs"] { assert c.contains("L\"$word\"") && zig_script("z", "c", "t", .None).contains(word) }
+}
+
 test "a program that is to need nothing of the system has musl in it" {
     let it = ubuntu(.X64)
     // Without zig it is as an app, and says so.
@@ -153,7 +173,7 @@ test "zig is told the processor in its own words" {
         std.sys.Fs.make_dir_all(dir)?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         std.sys.Fs.write("$dir/zig", std.bytes.of_str("#!/bin/sh\nfor a; do echo \"$$a\"; done\n"))?
-        std.sys.Fs.write("$dir/cc", std.bytes.of_str(zig_script("$dir/run", "clang", "aarch64-linux-musl")))?
+        std.sys.Fs.write("$dir/cc", std.bytes.of_str(zig_script("$dir/run", "clang", "aarch64-linux-musl", .None)))?
         std.sys.Fs.write("$dir/run", std.bytes.of_str("#!/bin/sh\nexec /bin/sh '$dir/zig' \"$$@\"\n"))?
         let mode = std.sys.command("/bin/chmod")
         mode.args = ["755", "$dir/run"]

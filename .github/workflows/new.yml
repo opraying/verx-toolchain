@@ -34,12 +34,12 @@ jobs:
       - uses: ./setup
         with:
           from: ${{ runner.temp }}/verx
-          targets: ${{ matrix.target }}
+          targets: "${{ matrix.target }},linux-x64"
           # The owner of this repository has accepted Microsoft's.
           accept-licenses: true
           winappsdk: true
       - if: runner.os == 'Linux'
-        run: sudo apt-get install -qqy xvfb imagemagick dbus-x11 >/dev/null
+        run: sudo apt-get install -qqy xvfb imagemagick dbus-x11 libgtk-4-1 libadwaita-1-0 >/dev/null
       # verx is private for now.
       - env: { TOKEN: "${{ secrets.MBT_WORKSPACE_TOKEN }}" }
         run: |
@@ -51,3 +51,24 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v7
         with: { name: "day-${{ matrix.target }}", path: "${{ runner.temp }}/day" }
+  # The app for Linux that each of them packed is opened on the oldest Linux that has GTK 4 and libadwaita as the framework wants them.
+  opened:
+    needs: day
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        from: [macos-arm64, linux-x64, windows-x64]
+    name: ${{ matrix.from }} for linux
+    runs-on: ubuntu-24.04
+    container: debian:12
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { name: "day-${{ matrix.from }}", path: day }
+      - run: |
+          (apt-get update -qq && apt-get install -qqy xvfb imagemagick dbus-x11 procps libgtk-4-1 libadwaita-1-0) >/dev/null 2>&1
+          mkdir opened && tar -xzf day/packed/linux-x64/*.tar.gz -C opened
+          GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 700x500x24" dbus-run-session -- sh -c 'opened/*/bin/hello 2>said.txt & p=$!; sleep 15; import -window root shot.png; cat said.txt; kill $p'
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: "opened-from-${{ matrix.from }}", path: shot.png }

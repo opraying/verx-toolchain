@@ -16,6 +16,8 @@ pub struct Ask {
     pub work: str
     /// A program that needs nothing of the system it is put on, as far as that goes: for a server.
     pub alone: bool = false
+    /// For Linux: the libraries that the program is linked with, where zig has to make them.
+    pub stubs: Vec<Stub> = []
 }
 
 @derive(Eq, Show)
@@ -76,7 +78,7 @@ pub fn plan(ask: Ask) -> Plan needs { Machine } fails { Trouble } {
             plan_android(mut out, ask, oldest, ndk, other)?
         }
         .Linux => {
-            let zig: Option<str> = if ask.alone && !(Machine.host().system is .Windows) { find_zig()? } else { .None }
+            let zig: Option<str> = if ask.alone { find_zig()? } else { .None }
             if zig is .Some(z) { plan_linux(mut out, ask, "musl", .Zig { zig: z.clone(), clang: find_clang()? })? } else {
                 if ask.alone { out.notes.push("the program needs glibc: only with zig is it made without any library of the system") }
                 plan_linux(mut out, ask, "gnu.$oldest", find_linux(ask.target.arch())?)?
@@ -178,10 +180,17 @@ fn plan_linux(mut out: Plan, ask: Ask, library: str, tools: LinuxTools) needs { 
         .Own => {}
         .Sysroot { dir, clang } => wrap(mut out, ask.work, [clang.clone(), "--sysroot=$dir", "-fuse-ld=lld", "-Wno-unused-command-line-argument"])?
         .Zig { zig, clang } => {
-            let path = Machine.host().join(ask.work, "clang")
+            let host = Machine.host()
+            let path = host.join(ask.work, host.program("clang"))
+            let triple = "${arch_word(ask.target.arch())}-linux-$library"
+            let libraries = add_stubs(mut out, ask.work, ask.stubs, zig, triple)
             // zig's linker has no words for Blood's link-time optimization, which libraries have by default.
             if ask.product is .Library { add(mut out.args, ["--lto", "off"]) }
-            out.files.push(Written { path: path.clone(), text: zig_script(zig, clang, "${arch_word(ask.target.arch())}-linux-$library"), runs: true })
+            if host.system is .Windows {
+                let source = host.join(ask.work, "clang.c")
+                out.files.push(Written { path: source.clone(), text: zig_starter(zig, clang, triple, libraries)? })
+                out.first.push([clang.clone(), "-w", "-o", path.clone(), source])
+            } else { out.files.push(Written { path: path.clone(), text: zig_script(zig, clang, triple, libraries), runs: true }) }
             out.env.push(Setting { name: "BLOOD_CC", value: path })
         }
     }
@@ -219,7 +228,7 @@ fn wrap(mut out: Plan, work: str, words: Vec<str>) needs { Machine } fails { Tro
 
 /// zig knows glibc of any age, but neither LLVM's own files nor some words for the linker that only make a program smaller or
 /// that repeat what zig does. A processor it knows only by its own word for it, which matters where a package has C.
-fn zig_script(zig: str, clang: str, triple: str) -> str {
+fn zig_script(zig: str, clang: str, triple: str, libraries: Option<str>) -> str {
     let leaves_out = "--|--target=*|--ld-path=*|-Wl,--no-dependent-libraries|-Wl,--push-state*|-Wl,--pop-state*|-Wl,--icf=*|-Wl,--exclude-libs*|-Wl,-z,nopack-relative-relocs"
     let lines: Vec<str> = [
         "#!/bin/sh"
@@ -234,21 +243,84 @@ fn zig_script(zig: str, clang: str, triple: str) -> str {
         "    *) set -- \"$$@\" \"$$a\";;"
         "  esac"
         "done"
-        "exec ${std.os.shell_quote(zig)} cc -target $triple \"$$@\""
+        "exec ${std.os.shell_quote(zig)} cc -target $triple ${match libraries { .Some(dir) => "-L ${std.os.shell_quote(dir)} ", .None => "" }}\"$$@\""
         ""
     ]
     std.text.join(lines, "\n")
 }
 
-/// A program for Windows that starts another one with these words before its own.
-fn starter(words: Vec<str>) -> str fails { Trouble } {
+/// These words at the beginning of a line of Windows, as an array in C.
+fn wide(name: str, words: Vec<str>) -> str fails { Trouble } {
     let units: Vec<str> = []
     for w in words {
         if w.contains("\"") { fail Trouble { what: "the path $w has a quotation mark in it", fix: "Move it to a folder without one." } }
         for u in std.utf16.utf8_to_utf16("\"$w\" ") { units.push("$u") }
     }
-    "#include <windows.h>\nstatic const wchar_t before[] = { ${std.text.join(units, ", ")}, 0 };\n$STARTER_C"
+    "static const wchar_t $name[] = { ${std.text.join(units, ", ")}, 0 };\n"
 }
+
+/// A program for Windows that starts another one with these words before its own.
+fn starter(words: Vec<str>) -> str fails { Trouble } { "#include <windows.h>\n${wide("before", words)?}$STARTER_C" }
+
+/// The same as `zig_script`.
+fn zig_starter(zig: str, clang: str, triple: str, libraries: Option<str>) -> str fails { Trouble } {
+    let words: Vec<str> = [zig.clone(), "cc", "-target", triple.clone()]
+    if libraries is .Some(dir) { add(mut words, ["-L", dir.clone()]) }
+    "#include <windows.h>\n#include <stdlib.h>\n#include <wchar.h>\n${wide("zig", words)?}${wide("clang", [clang.clone(), "-Wno-unused-command-line-argument"])?}$ZIG_STARTER_C"
+}
+
+const ZIG_STARTER_C: str = """
+static int begins(const wchar_t *a, const wchar_t *with) { return !wcsncmp(a, with, wcslen(with)); }
+static int ends(const wchar_t *a, const wchar_t *with) { size_t n = wcslen(a), m = wcslen(with); return n >= m && !wcscmp(a + n - m, with); }
+static const wchar_t *out[] = { L"--target=", L"--ld-path=", L"-Wl,--no-dependent-libraries", L"-Wl,--push-state", L"-Wl,--pop-state", L"-Wl,--icf=", L"-Wl,--exclude-libs", L"-Wl,-z,nopack-relative-relocs" };
+static wchar_t *say(wchar_t *at, const wchar_t *word) {
+    *at++ = '"';
+    for (;; word++) {
+        size_t n = 0;
+        while (*word == '\\\\') { word++; n++; }
+        if (!*word) { while (n--) { *at++ = '\\\\'; *at++ = '\\\\'; } break; }
+        if (*word == '"') { while (n--) { *at++ = '\\\\'; *at++ = '\\\\'; } *at++ = '\\\\'; }
+        else while (n--) *at++ = '\\\\';
+        *at++ = *word;
+    }
+    *at++ = '"';
+    *at++ = ' ';
+    return at;
+}
+int wmain(int count, wchar_t **words) {
+    int own = 0;
+    size_t room = wcslen(zig) + wcslen(clang) + 1;
+    for (int i = 1; i < count; i++) {
+        const wchar_t *a = words[i];
+        if (ends(a, L".ll") || ends(a, L".bc") || !wcscmp(a, L"--version") || begins(a, L"-print-") || begins(a, L"--print-")) own = 1;
+        room += 2 * wcslen(a) + 32;
+    }
+    wchar_t *line = malloc(room * sizeof *line), *at = line;
+    if (!line) return 126;
+    wcscpy(at, own ? clang : zig);
+    at += wcslen(at);
+    for (int i = 1; i < count; i++) {
+        const wchar_t *a = words[i];
+        wchar_t other[128];
+        if (!own) {
+            int leave = !wcscmp(a, L"--");
+            for (size_t k = 0; k < sizeof out / sizeof *out; k++) leave |= begins(a, out[k]);
+            if (leave) continue;
+            if (begins(a, L"-march=x86-64-v") && wcslen(a) < 60) { wcscpy(other, L"-mcpu=x86_64_v"); wcscat(other, a + 15); a = other; }
+            else if (begins(a, L"-march=armv8.2-a") && wcslen(a) < 60) { wcscpy(other, L"-mcpu=generic+v8_2a"); wcscat(other, a + 16); a = other; }
+        }
+        at = say(at, a);
+    }
+    *at = 0;
+    STARTUPINFOW how = { sizeof how };
+    PROCESS_INFORMATION it;
+    if (!CreateProcessW(0, line, 0, 0, TRUE, 0, 0, 0, &how, &it)) return 127;
+    WaitForSingleObject(it.hProcess, INFINITE);
+    DWORD code = 125;
+    GetExitCodeProcess(it.hProcess, &code);
+    return (int)code;
+}
+"""
 
 const STARTER_C: str = """
 int main(void) {

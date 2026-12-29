@@ -74,7 +74,6 @@ fn windows_app(m: Manner, p: Project, b: Built, guests: Option<verx_guest.Made>,
 /// `exe` is the folder that the zip has in it.
 fn pack_windows(m: Manner, p: Project, b: Built, guests: Option<verx_guest.Made>, formats: Vec<str>, out: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, bundles.Disk, verx_toolchain.Machine } fails { Failed } {
     let stem = "${p.config.app.slug}-${p.config.app.version}-${b.target.name()}"
-    let tree = windows_app(m, p, b, guests, stem)?
     let made: Vec<str> = []
     for f in formats {
         try {
@@ -85,18 +84,13 @@ fn pack_windows(m: Manner, p: Project, b: Built, guests: Option<verx_guest.Made>
                 let about = bundles.Msix { identity: or_words(w.identity, p.config.app.id), publisher: w.publisher.clone(), name: p.config.app.name.clone(), description: p.config.app.description.clone(), version: p.config.app.version.clone(), arch: if b.target.arch() is .X64 { "x64" } else { "arm64" }, min_os: w.min_os.clone(), slug: p.config.app.slug.clone(), needs: verx_config.allowed(p.config.capabilities.allow, p.config.capabilities.reasons).windows.clone(), other: .None }
                 (move alone).write_msix(about, icon, "$out/$stem.msix")?
                 made.push("$out/$stem.msix")
-            } else if f == "zip" { tree.write_zip("$out/$stem.zip")?; made.push("$out/$stem.zip") } else {
+            } else if f == "zip" { windows_app(m, p, b, guests, stem)?.write_zip("$out/$stem.zip")?; made.push("$out/$stem.zip") } else {
                 // The tree has the folder at its top, and what is beside it in `out` stays.
-                tree.write_to("${b.work}/stage")?
-                let alone = bundles.Tree.new()
-                alone.collect("", "${b.work}/stage/$stem")?
-                alone.write_to("$out/$stem")?
-                std.sys.Fs.remove_tree("${b.work}/stage")?
+                windows_app(m, p, b, guests, stem)?.lifted(stem)?.write_to("$out/$stem")?
                 made.push("$out/$stem")
             }
         } catch {
             bundles.Wrong { text } => fail Failed { text }
-            std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
             Failed { text, hint, usage } => fail Failed { text, hint, usage }
         }
     }

@@ -1,0 +1,41 @@
+/// zig, with which programs for any Linux are made anywhere: it has the C library of all of them in it. It is under the MIT license.
+namespace verx_toolchain
+
+const ZIG: str = "0.16.0"
+
+fn zig_archive(host: Host) -> Option<Remote> {
+    let (file, sha256) = match (host.system, host.arch) {
+        (.MacOs, .Arm64) => ("aarch64-macos-$ZIG.tar.xz", "b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489")
+        (.Linux, .X64) => ("x86_64-linux-$ZIG.tar.xz", "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00")
+        (.Linux, .Arm64) => ("aarch64-linux-$ZIG.tar.xz", "ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17")
+        (.Windows, .X64) => ("x86_64-windows-$ZIG.zip", "68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e")
+        _ => return .None
+    }
+    .Some(Remote { url: "https://ziglang.org/download/$ZIG/zig-$file", sha256 })
+}
+
+/// Where verx puts it.
+fn kept_zig() -> str needs { Machine } fails { Trouble } { let host = Machine.host(); host.join(sdk_folder()?, "zig/$ZIG/${host.program("zig")}") }
+
+/// Fetches what an app for Linux is made with on any system.
+pub fn install_linux() -> Installed needs { Machine, http.Client, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let host = Machine.host()
+    let program = kept_zig()?
+    let to = above(program)
+    if is_file(program) { return Installed { path: to, version: ZIG, already: true } }
+    let from = zig_archive(host) ?? (fail Trouble { what: "zig is not fetched for this machine", fix: "Install zig $ZIG and put it on PATH." })
+    let folder = sdk_folder()?
+    let lock = alone(folder)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let archive = host.join(folder, "downloads/zig-$ZIG${if from.url.ends_with(".zip") { ".zip" } else { ".tar.xz" }}")
+    fetch(from, archive)?
+    let made = "$to.new"
+    fresh(made)?
+    let _ = run(command_of(unpacking(host, archive, made)))?
+    let inner = Machine.names(made)
+    if inner.len() != 1 { fail Trouble { what: "the archive of zig has not one folder in it", fix: "Write to those who make verx: it takes the wrong one." } }
+    put(host.join(made, inner[0]), to)?
+    try { std.sys.Fs.remove_tree(made)?; std.sys.Fs.remove(archive)? } catch { e => fail unwritable(e) }
+    if !is_file(program) { fail Trouble { what: "zig was unpacked, and there is no $program", fix: "Write to those who make verx: it takes the wrong archive." } }
+    Installed { path: to, version: ZIG }
+}

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # The first day of somebody new: verx new, verx dev, and a change of one word. Leaves a picture of the screen before and after it in OUT.
+# Then the app is packed for Linux too, wherever this is.
 #     scripts/try_new.sh FRAMEWORK VERSION OUT
 set -euo pipefail
 framework=$1 version=$2 out=$3
@@ -23,7 +24,7 @@ ready() {
 cd "$(mktemp -d)"
 verx new hello --framework "$framework" --framework-version "$version"
 cd hello
-verx dev >"$said" 2>&1 &
+verx dev > >(while IFS= read -r line; do echo "$(date +%T) $line"; done >"$said") 2>&1 &
 dev=$!
 trap 'kill $dev 2>/dev/null || true' EXIT
 ready 1 900
@@ -35,3 +36,6 @@ sleep 10
 shot after
 if grep -q "the app was closed" "$said"; then echo "the app ended by itself" >&2; cat "$said" >&2; exit 1; fi
 cat "$said"
+kill $dev 2>/dev/null || true
+sleep 3
+verx pack -t linux-x64 -f tar.gz -o "$out/packed"

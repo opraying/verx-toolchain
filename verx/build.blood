@@ -91,6 +91,22 @@ fn compile(m: Manner, plan: verx_toolchain.Plan, job: verx_toolchain.Job) needs 
     } }
 }
 
+/// What the packages of a workspace say of the libraries of Linux.
+fn stubs_in(workspace: str) -> Vec<verx_toolchain.Stub> needs { std.sys.Fs } {
+    let texts: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for m in members_of(std.sys.Fs.read_text("$workspace/workspace.blood") catch { _ => return [] }) {
+        for at in spread(workspace, m) {
+            if seen.contains(at) { continue }
+            seen.insert(at.clone(), true)
+            let files: Vec<str> = []
+            walked("$workspace/$at", mut files)
+            for f in files { if f.ends_with("/package.blood") || f.ends_with(".c") || f.ends_with(".h") { if (try std.sys.Fs.read_text(f)).ok() is .Some(text) { texts.push(text.clone()) } } }
+        }
+    }
+    verx_toolchain.stubs_for(texts)
+}
+
 fn make(m: Manner, p: Project, t: verx_toolchain.Target, release: bool, near: Option<Near> = .None) -> Built needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
     let folder = whole(p.folder)?
     let entry = entry_of(p.config.entry, t)?
@@ -108,7 +124,8 @@ fn make(m: Manner, p: Project, t: verx_toolchain.Target, release: bool, near: Op
     try {
         // That of the last build has other names.
         if keeps && there("$out.dSYM") { try { std.sys.Fs.remove_tree("$out.dSYM")? } catch { e => fail unwritten(e) } }
-        let plan = verx_toolchain.plan(verx_toolchain.Ask { target: t, product: if library { .Library } else { .Program }, release, symbols: keeps, oldest: oldest_of(p.config, t), work: work.clone() })?
+        let stubs: Vec<verx_toolchain.Stub> = if t.family() is .Linux { stubs_in(workspace) } else { [] }
+        let plan = verx_toolchain.plan(verx_toolchain.Ask { stubs, target: t, product: if library { .Library } else { .Program }, release, symbols: keeps, oldest: oldest_of(p.config, t), work: work.clone() })?
         for n in plan.notes { m.step("${t.name()}: $n") }
         plan.prepare()?
         let raw = if plan.ending is .Some(_) { "$work/app.a" } else { out.clone() }

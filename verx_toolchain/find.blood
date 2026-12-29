@@ -371,7 +371,8 @@ pub fn find_zig() -> Option<str> needs { Machine } fails { Trouble } {
         let path = host.join(dir, host.program("zig"))
         if is_file(path) { return .Some(path) }
     }
-    .None
+    let kept = kept_zig()?
+    if is_file(kept) { .Some(kept) } else { .None }
 }
 
 fn arch_word(a: Arch) -> str { match a { .Arm64 => "aarch64", .X64 => "x86_64" } }
@@ -395,14 +396,13 @@ pub fn find_linux(arch: Arch) -> LinuxTools needs { Machine } fails { Trouble } 
     let kept = host.join(sdk_folder()?, "linux/$short")
     if is_folder(kept) { return .Sysroot { dir: kept, clang: find_clang()? } }
     let own = host.system is .Linux && host.arch == arch
-    // zig has glibc for every Linux, and no GTK.
+    // zig has glibc for every Linux, and what is of GTK it gets from `stubs.blood`.
     if own && has_gtk(arch) { return .Own }
-    // Windows starts programs only, and what zig does not understand is taken out by a script.
-    if !(host.system is .Windows) { if find_zig()? is .Some(zig) { return .Zig { zig, clang: find_clang()? } } }
+    if find_zig()? is .Some(zig) { return .Zig { zig, clang: find_clang()? } }
     if own { return .Own }
     fail Trouble {
-        what: "there are no libraries of a Linux for ${arch_word(arch)}: VERX_LINUX_SYSROOT is not set, $kept is not there${if host.system is .Windows { "" } else { ", and zig is not on PATH" }}"
-        fix: if host.system is .Windows { "Set VERX_LINUX_SYSROOT to a folder with them, or build in WSL." } else { "Install zig, or set VERX_LINUX_SYSROOT to a folder with them." }
+        what: "there are no libraries of a Linux for ${arch_word(arch)}: VERX_LINUX_SYSROOT is not set, $kept is not there, and zig is not on PATH"
+        fix: "Run verx sdk install linux."
     }
 }
 

@@ -11,8 +11,8 @@ Only what was seen gets into this table, with a line below that says how. The ap
 | ios-arm64 | built | built | no | .app, .ipa |
 | ios-sim-arm64 | built | ran | no | .app |
 | android-arm64 | built | built on x64 | open | .apk, .aab |
-| linux-x64 | built, without windows | ran on x64 | open | .tar.gz, .deb, .rpm, .AppImage |
-| linux-arm64 | built, without windows | ran on arm64 | open | .tar.gz, .deb, .rpm, .AppImage |
+| linux-x64 | built | ran on x64 | open | .tar.gz, .deb, .rpm, .AppImage |
+| linux-arm64 | ran | ran on arm64 | open | .tar.gz, .deb, .rpm, .AppImage |
 | windows-x64 | built | built on arm64 | ran | .zip, .msix |
 | windows-arm64 | built | built on arm64 | built on x64 | .zip, .msix |
 | android-x64 | no: Blood has no such target | no | no | |
@@ -23,18 +23,19 @@ Only what was seen gets into this table, with a line below that says how. The ap
 | --- | --- | --- | --- |
 | macOS, iOS | Xcode | Apple's SDKs from a private repository of your own (`templates/apple-sdks`), LLVM 19 or newer; for iOS `llvm-libtool-darwin` as `/usr/bin/libtool` | |
 | Android | `verx sdk install android`, a JDK | the same | the same |
-| Linux, with windows | a folder with the libraries of that Linux in `VERX_LINUX_SYSROOT` | on the same processor the packages for developing with GTK 4, libadwaita and WebKitGTK; for the other processor a folder as on macOS | a folder as on macOS |
-| Linux, without windows | zig | zig, or nothing on the same processor | a folder as on macOS |
+| Linux | `verx sdk install linux` | the same | the same |
 | Windows | `verx sdk install windows` | the same | the C++ build tools of Visual Studio |
 
 `verx doctor -t TARGET` says which of it is missing.
 
-An app for Linux with windows needs a Linux at least as new as the one it was built on. zig would make it run on older ones, but zig has no GTK.
+For Linux verx uses zig, which has the C library of every Linux in it. What an app needs of GTK, libadwaita and WebKitGTK are only names while it is built, and those verx takes from the packages of the framework: no Linux and no GTK is needed on the machine that builds. On a Linux that has the packages for developing with GTK its own libraries are used, and then the app needs one at least as new. `VERX_LINUX_SYSROOT` names a folder with other libraries.
 
 ## What was seen
 
 | When | What | How |
 | --- | --- | --- |
+| 2026-12-29 | linux-arm64, linux-x64 on macOS | what `verx new` makes, with zig and no library of GTK. The one for arm64 was opened on Ubuntu 24.04 and on Debian 12, and its window was right on screenshots |
+| 2026-12-29 | `verx new` and `verx dev` | `new.yml` on GitHub's ubuntu-24.04 and windows-2025: installed verx, made an app, worked on it, changed a word; the new window was right on screenshots. `trial/ci` with `scripts/try_dev.sh` also on macos-15 and ubuntu-24.04-arm |
 | 2026-12-29 | Gallery on GitHub | one run of `gallery.yml` packed it for all nine targets: those of Apple on macos-26, linux-x64 and android-arm64 on ubuntu-24.04, linux-arm64 on ubuntu-24.04-arm, both of Windows on windows-2025. The ones for windows-x64 and linux-x64 were then opened on fresh machines, and their first pages were right on screenshots; Windows opened no console. The others were not started |
 | 2026-12-29 | `verx run` | `trial/ci` on GitHub's macos-15, ubuntu-24.04, ubuntu-24.04-arm and windows-2025 |
 | 2026-12-29 | windows-x64, windows-arm64 on Linux arm64 | what `verx new` makes, as .zip, in a container of Ubuntu 24.04; not started |
