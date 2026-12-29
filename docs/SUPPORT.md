@@ -10,7 +10,7 @@ Only what was seen gets into this table, with a line below that says how. The ap
 | macos-x64 | ran, under Rosetta | open | no | .app, .dmg, .pkg |
 | ios-arm64 | built | built | no | .app, .ipa |
 | ios-sim-arm64 | built | ran | no | .app |
-| android-arm64 | built | built on x64 | open | .apk, .aab |
+| android-arm64 | built | ran, built on x64 | ran | .apk, .aab |
 | linux-x64 | built | ran on x64 | ran | .tar.gz, .deb, .rpm, .AppImage |
 | linux-arm64 | ran | ran on arm64 | open | .tar.gz, .deb, .rpm, .AppImage |
 | windows-x64 | built | built on arm64 | ran | .zip, .msix |
@@ -35,6 +35,7 @@ For Linux verx uses zig, which has the C library of every Linux in it. What an a
 | When | What | How |
 | --- | --- | --- |
 | 2026-12-29 | linux-arm64, linux-x64 on macOS | what `verx new` makes, with zig and no library of GTK. The one for arm64 was opened on Ubuntu 24.04 and on Debian 12, and its window was right on screenshots |
+| 2026-12-29 | android-arm64 on Windows x64 and Linux x64 | what `verx new` makes, as .apk with the debug key, on GitHub's windows-2025 and ubuntu-24.04; both opened in an emulator with Android 11 (x64, which translates arm64), and the screen was right. Not on a real phone |
 | 2026-12-29 | linux-x64 on Windows x64 | what `verx new` makes, on GitHub's windows-2025 with zig; opened on Debian 12, its window was right on a screenshot |
 | 2026-12-29 | linux-arm64 on macOS | Gallery with `--release`; opened on Debian 12, its first page was right on a screenshot |
 | 2026-12-29 | `verx new` and `verx dev` | `new.yml` on GitHub's ubuntu-24.04 and windows-2025: installed verx, made an app, worked on it, changed a word; the new window was right on screenshots. `trial/ci` with `scripts/try_dev.sh` also on macos-15 and ubuntu-24.04-arm |
