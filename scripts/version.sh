@@ -11,4 +11,5 @@ done
 [ -z "${1:-}" ] || [ "$1" = "v$version" ] || { echo "version.sh: the tag is $1 and the version $version" >&2; exit 1; }
 blood="$(sed -n 's/^    toolchain: "\(.*\)"$/\1/p' workspace.blood)"
 grep -q "^BLOOD=$blood$" install.sh || { echo "version.sh: install.sh does not install Blood $blood" >&2; exit 1; }
+grep -q "blood = \"$blood\"" install.ps1 || { echo "version.sh: install.ps1 does not install Blood $blood" >&2; exit 1; }
 echo "$version"

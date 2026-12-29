@@ -1,0 +1,8 @@
+{
+  // The smallest thing that can be packed: for trying the action in setup/, which cannot read the framework.
+  "schema_version": 1,
+  "app": { "name": "Trial", "id": "org.example.trial", "version": "0.1.0" },
+  "entry": { "default": "cmd" },
+  "linux": { "formats": ["tar.gz"] },
+  "windows": { "formats": ["zip"] }
+}

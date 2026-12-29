@@ -1,0 +1,7 @@
+Package {
+    name: "ci_trial"
+    version: "0.1.0"
+    entry: "ci_trial.main"
+    caps: [.Stdio]
+    deps: []
+}

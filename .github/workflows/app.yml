@@ -1,0 +1,136 @@
+# Packs an app for several systems at once, each on a machine of its own. For the repositories of apps:
+#
+#   jobs:
+#     app:
+#       uses: opraying/verx-toolchain/.github/workflows/app.yml@v0.13.0
+#       with: { targets: "macos-arm64,ios-arm64,linux-x64,windows-x64,android-arm64", accept-licenses: true }
+#       secrets: inherit
+#
+# docs/CI.md says what each input and secret is for.
+name: app
+on:
+  workflow_call:
+    inputs:
+      targets: { type: string, required: true, description: "As verx takes them, with commas between" }
+      project: { type: string, default: ".", description: "The folder with verx.jsonc" }
+      variant: { type: string, default: "", description: "One of the variants of verx.jsonc" }
+      version: { type: string, default: "", description: "The version of verx (default: the newest)" }
+      release: { type: boolean, default: true, description: "Small and fast, instead of quickly built" }
+      accept-licenses: { type: boolean, default: false, description: "You have read and accept Google's license for Android and Microsoft's for the Windows App SDK" }
+      winappsdk: { type: boolean, default: false, description: "The app uses WinUI" }
+      apple-sdks: { type: string, default: "", description: "OWNER/NAME@TAG with Apple's SDKs: then macOS and iOS are built on Linux, and otherwise on a Mac" }
+      publish: { type: boolean, default: false, description: "For a tag: put the packages into a release of the repository" }
+    secrets:
+      CHECKOUT_TOKEN: { required: false }
+      VERX_DARWIN_SDK_TOKEN: { required: false }
+      VERX_APPLE_CERT_PEM: { required: false }
+      VERX_APPLE_KEY_PEM: { required: false }
+      VERX_APPLE_MOBILEPROVISION: { required: false }
+      VERX_ANDROID_KEY: { required: false }
+      VERX_ANDROID_KEY_PASSWORD: { required: false }
+      VERX_ANDROID_KEY_ALIAS: { required: false }
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - id: plan
+        env:
+          TARGETS: ${{ inputs.targets }}
+          APPLE_SDKS: ${{ inputs.apple-sdks }}
+        run: |
+          jobs="$(jq -cn --arg targets "$TARGETS" --arg sdks "$APPLE_SDKS" '
+            [$targets | split(",")[] | gsub("\\s"; "") | select(. != "") | {target: ., on: (
+              if test("^(macos|ios)") then (if $sdks == "" then "macos-26" else "ubuntu-24.04" end)
+              elif test("^windows") then "windows-2025"
+              elif test("^(linux|android|server)") then "ubuntu-24.04"
+              else error("no machine is known for the target " + .) end)}]
+            | if length == 0 then error("targets is empty") else . end')"
+          echo "jobs=$jobs" >>"$GITHUB_OUTPUT"
+  pack:
+    needs: plan
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 60
+    defaults:
+      run: { shell: bash }
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          token: ${{ secrets.CHECKOUT_TOKEN || github.token }}
+      - uses: opraying/verx-toolchain/setup@main
+        with:
+          version: ${{ inputs.version }}
+          targets: ${{ matrix.target }}
+          accept-licenses: ${{ inputs.accept-licenses }}
+          winappsdk: ${{ inputs.winappsdk }}
+          apple-sdks: ${{ inputs.apple-sdks }}
+          apple-sdks-token: ${{ secrets.VERX_DARWIN_SDK_TOKEN }}
+      - uses: actions/cache@v5
+        with:
+          path: ~/.cache/blood/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ hashFiles('**/package.lock') }}
+      - name: Keys
+        env:
+          CERT: ${{ startsWith(matrix.target, 'macos') && secrets.VERX_APPLE_CERT_PEM || startsWith(matrix.target, 'ios') && secrets.VERX_APPLE_CERT_PEM || '' }}
+          KEY: ${{ startsWith(matrix.target, 'macos') && secrets.VERX_APPLE_KEY_PEM || startsWith(matrix.target, 'ios') && secrets.VERX_APPLE_KEY_PEM || '' }}
+          PROFILE: ${{ startsWith(matrix.target, 'ios') && secrets.VERX_APPLE_MOBILEPROVISION || '' }}
+          ANDROID: ${{ startsWith(matrix.target, 'android') && secrets.VERX_ANDROID_KEY || '' }}
+        run: |
+          # verx wants files, whose names are said in the environment. They are only for this machine, which is thrown away.
+          umask 077
+          keys="$RUNNER_TEMP/keys"
+          mkdir -p "$keys"
+          kept() { if [ -n "$2" ]; then if [ "$4" = base64 ]; then printf %s "$2" | base64 -d >"$keys/$3"; else printf '%s\n' "$2" >"$keys/$3"; fi; echo "$1=$keys/$3" >>"$GITHUB_ENV"; fi; }
+          kept VERX_APPLE_CERT_PEM "$CERT" cert.pem text
+          kept VERX_APPLE_KEY_PEM "$KEY" key.pem text
+          kept VERX_APPLE_MOBILEPROVISION "$PROFILE" app.mobileprovision base64
+          kept VERX_ANDROID_KEY "$ANDROID" android.key base64
+      - run: blood pkg fetch
+        working-directory: ${{ inputs.project }}
+      - name: Pack
+        working-directory: ${{ inputs.project }}
+        env:
+          TARGET: ${{ matrix.target }}
+          VARIANT: ${{ inputs.variant }}
+          RELEASE: ${{ inputs.release }}
+          VERX_ANDROID_KEY_PASSWORD: ${{ startsWith(matrix.target, 'android') && secrets.VERX_ANDROID_KEY_PASSWORD || '' }}
+          VERX_ANDROID_KEY_ALIAS: ${{ startsWith(matrix.target, 'android') && secrets.VERX_ANDROID_KEY_ALIAS || '' }}
+        run: |
+          words=(-t "$TARGET" -o "$RUNNER_TEMP/packed")
+          if [ -n "$VARIANT" ]; then words+=(--variant "$VARIANT"); fi
+          if [ "$RELEASE" = true ]; then words+=(--release); fi
+          verx pack "${words[@]}"
+          # An artifact keeps neither links nor what may be run, and an .app has both.
+          cd "$RUNNER_TEMP/packed"
+          find . -name '*.app' -type d -prune | while IFS= read -r app; do tar -czf "$app-$TARGET.tar.gz" -C "$(dirname "$app")" "$(basename "$app")" && rm -rf "$app"; done
+          find . -type f | xargs -I{} ls -l "{}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ runner.temp }}/packed
+          if-no-files-found: error
+  publish:
+    if: inputs.publish && github.ref_type == 'tag'
+    needs: pack
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { path: packed }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir dist && find packed -type f -exec mv -n -t dist {} +
+          cd dist && sha256sum * >SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *

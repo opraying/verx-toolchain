@@ -1,0 +1,33 @@
+# Puts Apple's SDKs from the Xcode on GitHub's own Mac into a release of this repository, which has to be private.
+name: publish
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "The Mac to take them from"
+        type: choice
+        default: macos-26
+        options: [macos-26, macos-15]
+      xcode:
+        description: "The version of Xcode, such as 26.6 (default: the one the machine uses)"
+        default: ""
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ${{ inputs.image }}
+    steps:
+      - name: Only in a private repository
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = true ] || { echo "::error::Apple's license does not let its SDKs be given to others. Make this repository private first."; exit 1; }
+      - uses: actions/checkout@v7
+      - name: Publish
+        env: { GH_TOKEN: "${{ github.token }}", XCODE: "${{ inputs.xcode }}" }
+        run: |
+          if [ -n "$XCODE" ]; then app="/Applications/Xcode_$XCODE.app"; else app="$(xcode-select -p)"; app="${app%/Contents/Developer}"; fi
+          [ -d "$app" ] || { echo "::error::there is no $app here, only:"; ls -d /Applications/Xcode*; exit 1; }
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          tag="xcode-$version"
+          bash slim-sdk.sh --xcode "$app" --tag "$tag" --out dist
+          gh release create "$tag" dist/* --title "Apple's SDKs of Xcode $version" --notes "For our own builds with verx. Not to be given to others." || gh release upload "$tag" dist/* --clobber

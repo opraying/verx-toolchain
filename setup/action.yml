@@ -1,0 +1,61 @@
+name: "Set up verx"
+description: "Installs verx, Blood and what the targets need, so that the next step can say verx pack"
+inputs:
+  targets:
+    description: "What will be built here, with commas between, as verx takes them: linux-x64,android-arm64. Only what these need is installed"
+    default: ""
+  version:
+    description: "The version of verx, such as 0.13.0 (default: the newest)"
+    default: ""
+  accept-licenses:
+    description: "'true' if you have read and accept the licenses of what is installed for the targets: Google's for Android, Microsoft's for the Windows App SDK"
+    default: "false"
+  winappsdk:
+    description: "'true' for an app with WinUI: installs the Windows App SDK for targets of Windows"
+    default: "false"
+  apple-sdks:
+    description: "For macOS and iOS on Linux: your private repository with Apple's SDKs and the release in it, OWNER/NAME@TAG. See templates/apple-sdks"
+    default: ""
+  apple-sdks-token:
+    description: "A token that may read the contents of that repository, and nothing else"
+    default: ""
+  from:
+    description: "A folder with the archives and SHA256SUMS, instead of a release. For the tests of verx itself"
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: verx and Blood
+      if: runner.os != 'Windows'
+      shell: bash
+      env: { VERX_YES: "1", VERX_VERSION: "${{ inputs.version }}", VERX_FROM: "${{ inputs.from }}", ACTION: "${{ github.action_path }}" }
+      run: |
+        sh "$ACTION/../install.sh"
+        printf '%s\n' "$HOME/.verx/bin" "$HOME/.blood/bin" >>"$GITHUB_PATH"
+    - name: verx and Blood
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env: { VERX_YES: "1", VERX_VERSION: "${{ inputs.version }}", VERX_FROM: "${{ inputs.from }}", ACTION: "${{ github.action_path }}" }
+      run: |
+        & "$env:ACTION\..\install.ps1"
+        "$env:LOCALAPPDATA\Programs\verx", "$env:LOCALAPPDATA\Programs\Blood\bin", "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+    # Never Apple's SDKs: a cache of a public repository can be read by a pull request from anybody.
+    - name: SDKs that were fetched before
+      if: contains(inputs.targets, 'android') || inputs.winappsdk == 'true'
+      uses: actions/cache@v5
+      with:
+        path: |
+          ~/.cache/verx/sdk/android
+          ~/AppData/Local/verx/sdk/winappsdk
+        key: verx-sdks-1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ contains(inputs.targets, 'android') }}
+    - name: What the targets need
+      shell: bash
+      env:
+        TARGETS: ",${{ inputs.targets }},"
+        ACCEPTED: ${{ inputs.accept-licenses }}
+        WINAPPSDK: ${{ inputs.winappsdk }}
+        APPLE_SDKS: ${{ inputs.apple-sdks }}
+        VERX_DARWIN_SDK_TOKEN: ${{ inputs.apple-sdks-token }}
+        SYSTEM: ${{ runner.os }}
+        ACTION: ${{ github.action_path }}
+      run: bash "$ACTION/tools.sh"

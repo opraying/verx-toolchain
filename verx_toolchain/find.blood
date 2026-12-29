@@ -118,6 +118,8 @@ pub fn find_blood() -> str needs { Machine } fails { Trouble } {
     }
     let folders = on_path()
     if home() is .Some(h) { folders.push(host.join(h, ".blood/bin")) }
+    // Where its installer for Windows puts it.
+    if host.system is .Windows { if Machine.variable("LOCALAPPDATA") is .Some(dir) { folders.push(host.join(dir, "Programs/Blood/bin")) } }
     for dir in folders {
         let path = host.join(dir, host.program("blood"))
         if is_file(path) { return path }

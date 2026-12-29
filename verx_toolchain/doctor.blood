@@ -184,6 +184,8 @@ fn row(t: Target) -> Row needs { Machine } {
         .Windows => ("ok", if host.system is .Windows && (host.arch is .Arm64 || t is .WindowsX64) { "ok" } else { "na" })
         .Wasm => ("na", "na")
     }
+    // Blood makes programs for it, and the framework has no windows there.
+    if t is .MacX64 { return Row { target: t.name(), build, pack: "na", run, fix: if fix.is_empty() { "Only for a server: the bindings are for Apple silicon." } else { fix.clone() } } }
     Row { target: t.name(), build, pack, run, fix }
 }
 
