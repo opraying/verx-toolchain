@@ -1,0 +1,29 @@
+# Opens the apps for Android that a run of new.yml packed in an emulator. By itself for a run that is over: gh workflow run phone.yml -f run=ID
+name: phone
+on:
+  workflow_call:
+    inputs:
+      run: { type: string, required: true }
+  workflow_dispatch:
+    inputs:
+      run: { description: "The number of a run of new.yml", required: true }
+permissions:
+  contents: read
+  actions: read
+jobs:
+  phone:
+    strategy:
+      fail-fast: false
+      matrix:
+        from: [linux-x64, windows-x64]
+    name: ${{ matrix.from }} for android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: "day-${{ matrix.from }}", path: day, run-id: "${{ inputs.run }}", github-token: "${{ github.token }}" }
+      - run: bash scripts/try_android.sh day/packed/android-arm64/*.apk shot.png
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: "phone-from-${{ matrix.from }}", path: shot.png }

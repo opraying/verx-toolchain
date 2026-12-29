@@ -78,18 +78,6 @@ jobs:
   phone:
     needs: day
     if: ${{ !cancelled() }}
-    strategy:
-      fail-fast: false
-      matrix:
-        from: [linux-x64, windows-x64]
-    name: ${{ matrix.from }} for android
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with: { name: "day-${{ matrix.from }}", path: day }
-      - run: bash scripts/try_android.sh day/packed/android-arm64/*.apk shot.png
-      - if: always()
-        uses: actions/upload-artifact@v7
-        with: { name: "phone-from-${{ matrix.from }}", path: shot.png }
+    permissions: { contents: read, actions: read }
+    uses: ./.github/workflows/phone.yml
+    with: { run: "${{ github.run_id }}" }

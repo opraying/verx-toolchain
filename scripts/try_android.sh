@@ -5,6 +5,8 @@ set -euo pipefail
 apk=$1 picture=$2
 image="system-images;android-30;google_apis;x86_64"
 tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+export ANDROID_AVD_HOME="$PWD/avd"
+mkdir -p "$ANDROID_AVD_HOME"
 export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
 sudo chmod 666 /dev/kvm
 yes | "$tools/sdkmanager" --licenses >/dev/null 2>&1 || true
