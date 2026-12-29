@@ -241,6 +241,9 @@ fn with_members(text: str, more: [str]) -> Option<str> {
 /// Whether a folder, which need not be there, is in a workspace.
 fn is_in_workspace(folder: str) -> bool needs { std.sys.Fs } { try { let _ = workspace_of(folder)?; true } catch { _ => false } }
 
+/// Whether git leaves this folder out of the repository around `above`: what is made there is no part of the workspace either.
+fn is_ignored(above: str, folder: str) -> bool needs { std.sys.Process } { try { let _ = told_in(above, ["git", "check-ignore", "-q", folder.clone()])?; true } catch { _ => false } }
+
 fn new(m: Manner, o: NewArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
     let asked = o.folder.clone()
     while asked.len() > 1 && asked.ends_with("/") { asked = asked[0..asked.len() - 1].clone() }
@@ -259,7 +262,7 @@ fn new(m: Manner, o: NewArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pro
     // Nothing of anybody's is written over.
     for (path, _) in files { if there("$folder/$path") { fail Failed { text: "$folder/$path is there already", hint: "take another folder", usage: true } } }
     // Who names a framework wants it for this app, whatever lies above.
-    let alone = o.framework is .Some(_) || !is_in_workspace(folder)
+    let alone = o.framework is .Some(_) || !is_in_workspace(folder) || is_ignored(whole(above)?, folder)
     if alone { begin(m, folder, or(o.framework, FRAMEWORK), o.framework_version.clone())? }
     else if o.framework_version is .Some(_) { fail Failed { text: "$folder is in a workspace already, which has its framework", hint: "with --framework it gets one of its own", usage: true } }
     let (workspace, at) = workspace_of(folder)?
