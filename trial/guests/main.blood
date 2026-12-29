@@ -1,0 +1,45 @@
+namespace verx_guest_trial
+
+struct Bench { root: str, tools: verx_guest.Tools, ran: u64, wrong: Vec<str> }
+
+/// `verx_guest_trial make VERX.JSONC WORKSPACE OUT [FILE.ops …]` makes the guests of an app; without words all cases are tried, those with `ONE` in their names if it is given.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        if verx_guest.stand_in() is .Some(code) { return code }
+        let words = std.os.args()
+        let tools = verx_guest.Tools { blood: or(std.sys.Env.var("BLOOD"), "blood"), wasm_ld: or(std.sys.Env.var("BLOOD_WASM_LD"), "/opt/homebrew/opt/lld@23/bin/wasm-ld"), clang: std.sys.Env.var("BLOOD_CC") }
+        if words.len() >= 4 && words[0] == "make" {
+            let (ok, said) = made(words[1], words[2], words[3], tools, [words[i].clone() for i in 4..words.len()])
+            std.sys.Stdio.eprintln(said)
+            return if ok { 0 } else { 1 }
+        }
+        let b = Bench { root: "../.scratch/verx guest trial", tools, ran: 0, wrong: [] }
+        provide { std.tasks.PoolTasks, http.LiteralLookup, guest_vm.Kernel } { provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+            all(mut b, if words.is_empty() { "" } else { words[0].clone() })
+        } }
+        std.sys.Stdio.eprintln("${b.ran} tried, ${b.wrong.len()} wrong${if b.wrong.is_empty() { "" } else { ": ${std.text.join(b.wrong, "; ")}" }}")
+        if b.wrong.is_empty() { 0 } else { 1 }
+    }
+}
+fn or(a: Option<str>, b: str) -> str { match a { .Some(s) => s.clone(), .None => b.clone() } }
+
+fn made(config: str, workspace: str, out: str, tools: verx_guest.Tools, shipped: Vec<str>) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let text = std.sys.Fs.read_text(config) catch { _ => return (false, "there is no $config") }
+    let c = verx_config.read(text) catch { e => return (false, e.text.clone()) }
+    let app = std.path.parent_in(.Posix, config) ?? "."
+    let whole = std.sys.Fs.resolve(app) ?? app.clone()
+    let guest = c.guest ?? return (false, "no guest")
+    let host = std.path.file_name_in(.Posix, app) ?? ""
+    let plan = verx_guest.Plan { guest, name: c.app.slug.clone(), workspace: workspace.clone(), out: out.clone(), app: whole, host: host.clone(), check_folder: "$workspace/apps/${host}_check", shipped: shipped.clone() }
+    try {
+        let m = verx_guest.make(plan, tools)?
+        let rows: Vec<str> = [m.ops.clone()]
+        for g in m.modules {
+            rows.push("${g.file}: ${g.size} bytes, of ${std.text.join(["${s.0} ${s.1}" for s in g.shares], ", ")}")
+            rows.push("  it asks for ${g.needs.len() + g.may.len()} of the ${g.all} operations of its services; the interpreter knows ${std.text.join(g.native, ", ")}")
+            if !g.may.is_empty() { rows.push("  it can do without ${std.text.join([o.name.clone() for o in g.may], ", ")}") }
+        }
+        for n in m.notes { rows.push("  $n") }
+        (true, std.text.join(rows, "\n"))
+    } catch { e => (false, "$e") }
+}

@@ -1,0 +1,176 @@
+namespace verx_guest_trial
+
+bundle Here = { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+
+const GUEST: str = "keeper_guest/guest.blood"
+const APP: str = "keeper/verx.jsonc"
+
+fn Bench.case(mut b: Bench, name: str, ok: bool, said: str) needs { std.sys.Stdio } {
+    b.ran += 1
+    std.sys.Stdio.eprintln("${if ok { "ok   " } else { "WRONG" }} $name")
+    if !ok { b.wrong.push(name.clone()); std.sys.Stdio.eprintln(said) }
+}
+fn Bench.workspace(b: Bench) -> str { "${b.root}/ws" }
+fn Bench.file(b: Bench, name: str) -> str { "${b.root}/out/$name" }
+fn Bench.make(b: Bench, shipped: Vec<str> = []) -> (bool, str) needs { Here } { made("${b.workspace()}/apps/keeper/verx.jsonc", b.workspace(), "${b.root}/out", b.tools, shipped) }
+
+/// Writes the app as it is right, but for these.
+fn Bench.fresh(b: Bench, changes: Vec<Change>) needs { std.sys.Fs } {
+    let apps = "${b.workspace()}/apps"
+    let _ = try std.sys.Fs.remove_tree(apps)
+    let all = files()
+    for c in changes {
+        let hits: u64 = 0
+        for i in 0..all.len() {
+            if all[i].0 != c.file { continue }
+            hits += 1
+            if c.was.is_empty() { all[i].1 = c.now.clone(); continue }
+            assert all[i].1.split(c.was).len() == 2
+            all[i].1 = all[i].1.replace(c.was, c.now).clone()
+        }
+        assert hits == 1
+    }
+    for (name, text) in all { put("$apps/$name", text) }
+}
+fn put(path: str, text: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent_in(.Posix, path) ?? ".")
+    let ok = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    assert ok is .Ok(_)
+}
+fn quoted(s: str) -> str { "\"$s/*\"" }
+fn copied(from: str, to: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(to)
+    for e in std.sys.Fs.list(from) ?? [] {
+        if e.kind is .Dir { copied("$from/${e.name}", "$to/${e.name}") } else { let _ = try std.sys.Fs.copy_file_with("$from/${e.name}", "$to/${e.name}", std.sys.CopyOptions {}) }
+    }
+}
+
+fn run(program: str, words: Vec<str>, at: str = "") -> (bool, str) needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    c.args = words.clone()
+    c.cwd = at.clone()
+    c.stderr = .MergeStdout
+    let o = std.sys.Process.run_status(c) catch { e => return (false, "$e") }
+    (o.status is .Code { code } && code == 0, o.stdout.trim().clone())
+}
+/// The app itself, with its guest or another one.
+fn Bench.build(b: Bench) -> (bool, str) needs { std.sys.Process, std.sys.Fs } { run(b.tools.blood, ["build", "keeper.main", "-o", "${std.sys.Fs.resolve(b.root) ?? ""}/keeper"], b.workspace()) }
+fn Bench.says(b: Bench, program: str = "keeper", guest: str = "") -> str needs { std.sys.Process } { run("${b.root}/$program", [if guest.is_empty() { b.file("files/keeper.wasm") } else { guest.clone() }]).1 }
+
+fn both(a: Vec<Change>, b: Vec<Change>) -> Vec<Change> { let out = a.clone(); for c in b { out.push(c.clone()) }; out }
+fn change(file: str, was: str, now: str) -> Vec<Change> { [Change { file: file.clone(), was: was.clone(), now: now.clone() }] }
+
+fn all(mut b: Bench, only: str) needs { Here, Net } {
+    // Our packages that a guest and an app need, in a workspace of their own: the mistakes are not to be in ours.
+    let _ = try std.sys.Fs.make_dir_all(b.workspace())
+    b.root = std.sys.Fs.resolve(b.root) ?? b.root.clone()
+    let known = verx_guest.Known.load(".", b.tools.blood, ["guest_side", "guest_check"]) catch { e => { b.case("Blood knows our packages", false, "$e"); return } }
+    // Where they are here too: the batches of a package name their files from the root.
+    let shelves: Vec<str> = ["apps"]
+    for p in known.packages {
+        let shelf = std.path.parent_in(.Posix, p.shown) ?? ""
+        if shelf.is_empty() || shelf == "." { continue }
+        if !shelves.contains(shelf) { shelves.push(shelf.clone()); let _ = try std.sys.Fs.remove_tree("${b.workspace()}/$shelf") }
+        copied(p.shown, "${b.workspace()}/${p.shown}")
+    }
+    let ours = std.sys.Fs.read_text("workspace.blood") ?? ""
+    let at = ours.split("toolchain: ")
+    put("${b.workspace()}/workspace.blood", "Workspace { members: [${std.text.join([quoted(s) for s in shelves], ", ")}], toolchain: ${if at.len() > 1 { at[1].split("\n")[0].clone() } else { "" }} }\n")
+
+    if only.is_empty() || "update".contains(only) { update(mut b) }
+    if only.is_empty() { versions(mut b) }
+    for m in mistakes() {
+        if !m.name.contains(only) { continue }
+        // Something of an earlier time, which must not be taken for the new one.
+        put(b.file("files/keeper.wasm"), "old")
+        b.fresh(m.changes)
+        let (ok, said) = b.make()
+        let missing = [w.clone() for w in m.words if !said.contains(w)]
+        // A mistake in verx.jsonc is found before anything is touched.
+        let kept = (std.sys.Fs.exists(b.file("files")) ?? false) && m.changes[0].file != APP
+        b.case(m.name, !ok && missing.is_empty() && !kept, "made: $ok, kept: $kept, not said: ${std.text.join(missing, "; ")}\n$said")
+    }
+}
+
+/// Apps and guests of different versions.
+fn versions(mut b: Bench) needs { Here } {
+    b.fresh([])
+    let (ok, said) = b.make()
+    let (built, why) = b.build()
+    b.case("an app and its guest", ok && built && b.says() == "it says thing 42" && said.contains("keeper_guest ") && said.contains("it asks for 1 of the 2") && !said.contains("is not the one"), "$said\n$why\n${b.says()}")
+    if !ok || !built { return }
+    let shipped = b.file("../shipped.ops")
+    let _ = try std.sys.Fs.copy_file_with(b.file("test-keeper.ops"), shipped, std.sys.CopyOptions {})
+    let _ = try std.sys.Fs.copy_file_with("${b.root}/keeper", "${b.root}/keeper_old", std.sys.CopyOptions {})
+    b.fresh(change(APP, ", \"check\": \"keeper.check.main\"", ""))
+    let (ok, said) = b.make([shipped.clone()])
+    b.case("a program made for an app that has none", ok && b.says() == "it says thing 42", said)
+    b.fresh(both(front(), change(APP, ", \"check\": \"keeper.check.main\"", "")))
+    let (ok, said) = b.make()
+    b.case("the same, with questions for the thread of the windows", ok || said.contains("keeper.behind"), said)
+    b.fresh(front())
+    let (ok, said) = b.make()
+    b.case("questions that go on to the thread of the windows", ok, said)
+
+    b.fresh(more())
+    let (ok, said) = b.make([shipped.clone()])
+    b.case("a service that has grown, for a shipped app: it runs there", ok && b.says("keeper_old") == "it says thing 42" && said.contains("it asks for 1 of the 3"), said)
+    b.fresh(both(more(), counts()))
+    let (ok, said) = b.make([shipped.clone()])
+    b.case("a guest that asks for the new operation is not for a shipped app", !ok && said.contains("that has no shelf.Shelf.count") && !said.contains("Shelf.put") && !said.contains("Shelf.take"), said)
+    let (ok, said) = b.make()
+    let (built, why) = b.build()
+    b.case("it runs in the new app, and the shipped one refuses it", ok && built && b.says() == "it says thing 54" && b.says("keeper_old") == "refused, it needs [shelf.Shelf.count]", "$said\n$why")
+
+    b.fresh(both(more(), asks()))
+    let (ok, said) = b.make([shipped.clone()])
+    b.case("a guest that tries does without it in a shipped app", ok && b.says("keeper_old") == "it says thing 42" && said.contains("it can do without shelf.Shelf.count") && said.contains("does without shelf.Shelf.count in the app of $shipped") && !said.contains("in this app"), said)
+    b.case("and uses it in the new one", b.says() == "it says thing 54", b.says())
+    // Asked in one place, and used in another without: once right behind the question, once in another function and package.
+    let guarded = asks()
+    guarded[0].now = guarded[0].now.replace("(shelf.Shelf.Try.count() ?? 1)", "if shelf.Shelf.Has.count() { shelf.Shelf.count() } else { 1 }").clone()
+    let elsewhere = both(both(more(), asks()), change(GUEST, "stock.first(guest_side.told(n))", "stock.first(guest_side.told(n) + shelf.Shelf.count())"))
+    for (name, changes, at) in [("a use behind Has", both(more(), guarded), "apps/stock/stock.blood:3"), ("a use in another function", elsewhere.clone(), "apps/keeper_guest/guest.blood:8")] {
+        b.fresh(changes)
+        let (ok, said) = b.make()
+        b.case("$name, without asking", !ok && said.contains("asks whether there is shelf.Shelf.count, and uses it without asking too") && said.contains("Use shelf.Shelf.Try.count everywhere") && said.contains("\n    $at") && said.split("\n    ").len() == 2, said)
+    }
+    b.fresh(both(elsewhere, change(APP, "\"check\"", "\"needs\": [\"shelf.Shelf.count\"], \"check\"")))
+    let (ok, said) = b.make()
+    b.case("unless the app says that it is needed", ok && b.says() == "it says thing 68" && b.says("keeper_old") == "refused, it needs [shelf.Shelf.count]", said)
+    let (ok, said) = b.make([shipped.clone()])
+    b.case("and then it is not for a shipped app", !ok && said.contains("that has no shelf.Shelf.count"), said)
+    let only = asks()
+    only[0].now = only[0].now.replace("(shelf.Shelf.Try.count() ?? 1)", "if shelf.Shelf.Has.count() { 5 } else { 1 }").clone()
+    b.fresh(both(more(), only))
+    let (ok, said) = b.make([shipped.clone()])
+    b.case("one that only asks", ok && b.says("keeper_old") == "it says thing 42" && said.contains("it can do without shelf.Shelf.count"), said)
+    let before = b.file("../before.ops")
+    put(before, std.text.join([l.clone() for l in (std.sys.Fs.read_text(shipped) ?? "").split("\n") if !l.contains("crossing.Offers")], "\n"))
+    let (ok, said) = b.make([before])
+    b.case("an app from before one could ask", !ok && said.contains("that has no crossing.Offers.has") && !said.contains("Shelf"), said)
+    b.fresh(both(more(), [c.clone() for c in asks()[0..3]]))
+    let (ok, said) = b.make()
+    b.case("a guest that asks, and does not say so", !ok && said.contains("keeper.wasm asks for crossing.Offers, but its guest_needs does not say so"), said)
+    b.fresh(both(more(), [c.clone() for c in asks()[0..2]]))
+    let (ok, said) = b.make()
+    b.case("a guest that asks nobody", !ok && said.contains("The app can answer crossing.Offers: provide crossing.Offers.Far in keeper_guest"), said)
+
+    b.fresh([Change { file: "shelf/shelf.blood", was: "take(n: u32)", now: "take(n: u64)" }, Change { file: "stock/stock.blood", was: "take(n + 1)", now: "take((n + 1).to_u64())" },
+        Change { file: "shelf_c/shelf.blood", was: "fn take(n: u32) -> str { \"thing $${Wood.twice(n)}\" }", now: "fn take(n: u64) -> str { \"thing $${Wood.twice(n.to_u32())}\" }" }])
+    let (ok, said) = b.make([shipped.clone()])
+    b.case("an update that asks an older app for something new", !ok && said.contains("cannot go to the app of") && said.contains("shelf.Shelf.take (there is one, but with other types)") && !said.contains("Shelf.put"), said)
+    let (ok, said) = b.make()
+    b.case("the same for the app of now", ok, said)
+    let (ok, said) = b.make(["${b.workspace()}/apps/$APP"])
+    b.case("something that no app has written", !ok && said.contains("does not say what an app has"), said)
+    b.fresh(change(APP, "\"check\"", "\"releases\": \"releases\", \"check\""))
+    let (ok, said) = b.make()
+    b.case("no folder with what was given out", !ok && said.contains("there is no folder"), said)
+    put("${b.workspace()}/apps/keeper/releases/0.9/macos.ops", "7 shelf.Shelf.take\n")
+    let (ok, said) = b.make()
+    b.case("each version in that folder counts", !ok && said.contains("releases/0.9/macos.ops: that has no shelf.Shelf.take (there is one, but with other types)"), said)
+    b.fresh(change(APP, "keeper.wasm", "other.wasm"))
+    let (ok, said) = b.make()
+    b.case("a guest with another name leaves no old one", ok && [e.name.clone() for e in std.sys.Fs.list(b.file("files")) ?? []] == ["other.wasm"], said)
+}

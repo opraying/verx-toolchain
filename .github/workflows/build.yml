@@ -15,28 +15,45 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { host: macos-arm64, runs-on: macos-15 }
+          # The tests compare with lipo and codesign byte by byte, and those of older systems write other bytes. What is built runs from macOS 15 on: see install.
+          - { host: macos-arm64, runs-on: macos-26 }
           - { host: linux-x64, runs-on: ubuntu-24.04 }
+          - { host: windows-x64, runs-on: windows-2025 }
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 45
+    defaults:
+      run: { shell: bash }
     steps:
-      - uses: actions/checkout@v4
+      # The tests compare texts byte by byte.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
       - name: Versions agree
         run: sh scripts/version.sh ${{ github.ref_type == 'tag' && github.ref_name || '' }}
       - name: musl
         if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -qy musl-dev
       - name: Blood
+        if: runner.os != 'Windows'
         run: |
           version="$(sed -n 's/^    toolchain: "\(.*\)"$/\1/p' workspace.blood)"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
           sh "$RUNNER_TEMP/blood.sh" --version "$version"
           echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
+      - name: Blood for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path workspace.blood -Pattern '^    toolchain: "(.*)"$').Matches[0].Groups[1].Value
+          $script = Join-Path $env:RUNNER_TEMP "blood.ps1"
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.ps1" -OutFile $script
+          & $script -Version $version -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
       - run: blood pkg fetch
       - run: blood check
       - run: blood test
       - run: sh scripts/package.sh ${{ matrix.host }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: verx-${{ matrix.host }}
           path: out/dist/*
@@ -51,8 +68,8 @@ jobs:
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with: { path: dist, merge-multiple: true }
       - name: Install
         run: |
@@ -68,8 +85,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with: { path: dist, merge-multiple: true }
       - name: Release
         env:

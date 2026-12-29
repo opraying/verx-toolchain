@@ -28,6 +28,6 @@ blood check && blood test
 blood build verx.main -o out/verx
 ```
 
-The packages in `shared/` come from the framework: change them there, then run `scripts/shared.py take ../verx`. A release is a tag, `v` and the version that `scripts/version.sh` prints.
+The packages in `shared/` come from the framework: change them there, then run `scripts/shared.py take ../verx`. `scripts/trial.py ../verx` tries the guests that `verx` makes in the framework's interpreter; it takes some minutes. A release is a tag, `v` and the version that `scripts/version.sh` prints.
 
 Apache 2.0, see [LICENSE](LICENSE).

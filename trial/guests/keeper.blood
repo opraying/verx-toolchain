@@ -1,0 +1,267 @@
+/// The app that is right, and what is wrong with the others.
+namespace verx_guest_trial
+
+struct Change { file: str, was: str, now: str }
+struct Mistake { name: str, changes: Vec<Change>, words: Vec<str> }
+
+fn lines(all: Vec<str>) -> str { std.text.join(all, "\n") }
+
+fn files() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    out.push(("shelf/package.blood", "Package { name: \"shelf\", version: \"0.1.0\", caps: [], deps: [Dep { name: \"crossing\" }] }\n"))
+    out.push(("shelf/shelf.blood", lines([
+        "namespace shelf"
+        ""
+        "@derive(crossing.Crosses)"
+        "pub shareable service Shelf { fn take(n: u32) -> str; fn put(name: str) -> bool }"
+        ""
+    ])))
+    out.push(("shelf_c/package.blood", lines([
+        "Package {"
+        "    name: \"shelf_c\""
+        "    version: \"0.1.0\""
+        "    caps: []"
+        "    deps: [Dep { name: \"shelf\" }]"
+        "    ffi: Ffi { symbols: [\"shelf_*\"], common: Link { c_sources: [\"shelf.c\"] } }"
+        "}"
+        ""
+    ])))
+    out.push(("shelf_c/shelf.c", lines([
+        "#include <stdint.h>"
+        "#include <stdio.h>"
+        "uint32_t shelf_twice(uint32_t n) { char s[16]; return n * 2 + (snprintf(s, sizeof s, \"%u\", n) < 0); }"
+        ""
+    ])))
+    out.push(("shelf_c/shelf.blood", lines([
+        "namespace shelf_c"
+        ""
+        "pub shareable extern service Wood { fn twice(n: u32) -> u32 = \"shelf_twice\" }"
+        "pub layer Real: shelf.Shelf needs { Wood } {"
+        "    fn take(n: u32) -> str { \"thing $${Wood.twice(n)}\" }"
+        "    fn put(name: str) -> bool { !name.is_empty() }"
+        "}"
+        ""
+    ])))
+    out.push(("stock/package.blood", "Package { name: \"stock\", version: \"0.1.0\", caps: [], deps: [Dep { name: \"shelf\" }] }\n"))
+    out.push(("stock/stock.blood", lines([
+        "namespace stock"
+        ""
+        "pub fn first(n: u32) -> str needs { shelf.Shelf } { shelf.Shelf.take(n + 1) }"
+        ""
+    ])))
+    out.push(("keeper_guest/package.blood", lines([
+        "Package {"
+        "    name: \"keeper_guest\""
+        "    version: \"0.1.0\""
+        "    caps: []"
+        "    deps: ["
+        "        Dep { name: \"guest_side\", allow_ffi: true }"
+        "        Dep { name: \"crossing\" }"
+        "        Dep { name: \"shelf\" }"
+        "        Dep { name: \"stock\" }"
+        "    ]"
+        "    ffi: Ffi { symbols: [\"guest_*\"] }"
+        "}"
+        ""
+    ])))
+    out.push(("keeper_guest/guest.blood", lines([
+        "namespace keeper_guest"
+        ""
+        "@export(\"guest_needs\")"
+        "pub fn guest_needs() { provide { guest_side.Host } { guest_side.need([shelf.Shelf.ops()]) } }"
+        ""
+        "@export(\"guest_call\")"
+        "pub fn guest_call(n: u32) {"
+        "    provide { guest_side.Host } { provide { guest_side.ToHost } { provide { shelf.Shelf.Far } { guest_side.tell(stock.first(guest_side.told(n))) } } }"
+        "}"
+        ""
+    ])))
+    out.push(("keeper/package.blood", lines([
+        "Package {"
+        "    name: \"keeper\""
+        "    version: \"0.1.0\""
+        "    entry: \"keeper.main\""
+        "    deps: ["
+        "        Dep { name: \"guest_host\" }"
+        "        Dep { name: \"guest_check\", caps: [.Env, .Fs, .Stdio] }"
+        "        Dep { name: \"guest_vm\", allow_ffi: true }"
+        "        Dep { name: \"crossing\" }"
+        "        Dep { name: \"shelf\" }"
+        "        Dep { name: \"shelf_c\", allow_ffi: true }"
+        "    ]"
+        "}"
+        ""
+    ])))
+    out.push(("keeper/main.blood", lines([
+        "namespace keeper"
+        ""
+        "pub fn has() -> Vec<crossing.Op> { shelf.Shelf.ops() }"
+        ""
+        "pub fn answer(id: u64, mut ask: crossing.Reader, beside: [u8]) -> Vec<u8> needs { shelf.Shelf } {"
+        "    try { if shelf.Shelf.answers(id) { shelf.Shelf.reply(id, mut ask, beside)? } else { [] } } catch { _ => [] }"
+        "}"
+        ""
+        "pub fn main() -> u8 {"
+        "    provide { std.sys.Host, std.tasks.PoolTasks, guest_vm.Kernel, shelf_c.Wood } { provide { shelf_c.Real } {"
+        "        let path = std.sys.Env.arg(0) ?? guest_host.installed(std.sys.Process.self_path() ?? \"\", \"keeper.wasm\")"
+        "        let file = std.sys.Fs.read(path) ?? []"
+        "        try {"
+        "            let r = guest_host.Runner.open(move file, has().view_of(), guest_host.Limits {})?"
+        "            let said: str = r.tell(20u32, { => true }) { id, mut ask, beside => answer(id, mut ask, beside) }?"
+        "            std.sys.Stdio.eprintln(\"it says $$said\")"
+        "            0"
+        "        } catch {"
+        "            guest_host.Refused.Needs(what) => { std.sys.Stdio.eprintln(\"refused, it needs $$what\"); 1 }"
+        "            guest_host.Refused.NotForUs(why) => { std.sys.Stdio.eprintln(\"refused, $$why\"); 1 }"
+        "            guest_host.End.Crashed { why, .. } => { std.sys.Stdio.eprintln(\"ended, $$why\"); 1 }"
+        "            _ => 1"
+        "        }"
+        "    } }"
+        "}"
+        ""
+    ])))
+    out.push(("keeper/check.blood", lines([
+        "namespace keeper.check"
+        ""
+        "pub fn main() -> u8 {"
+        "    provide { std.sys.Host, guest_vm.Kernel, guest_check.Nobody } { provide { shelf.Shelf.Far } {"
+        "        guest_check.run(keeper.has().view_of()) { id, mut ask, beside => keeper.answer(id, mut ask, beside) }"
+        "    } }"
+        "}"
+        ""
+    ])))
+    out.push(("keeper/verx.jsonc", lines([
+        "{"
+        "  // Comments may stand here."
+        "  \"schema_version\": 1,"
+        "  \"app\": { \"name\": \"test keeper\", \"id\": \"dev.blood.test-keeper\" },"
+        "  \"entry\": { \"model\": \"guest\" },"
+        "  \"guest\": { \"modules\": { \"keeper.wasm\": \"keeper_guest\" }, \"check\": \"keeper.check.main\" }"
+        "}"
+        ""
+    ])))
+    out
+}
+
+/// The next version of the service: an operation more, and another type in one that the guest never calls.
+fn more() -> Vec<Change> { [Change { file: "shelf/shelf.blood", was: "fn put(name: str) -> bool", now: "fn put(name: str, at: u32) -> bool; fn count() -> u32" }, Change { file: "shelf_c/shelf.blood", was: "fn put(name: str) -> bool { !name.is_empty() }", now: "fn put(name: str, at: u32) -> bool { !name.is_empty() && at > 0 }\n    fn count() -> u32 { 7 }" }] }
+fn asks() -> Vec<Change> { [Change { file: "stock/stock.blood", was: "needs { shelf.Shelf } { shelf.Shelf.take(n + 1) }", now: "needs { shelf.Shelf, crossing.Offers } { shelf.Shelf.take(n + (shelf.Shelf.Try.count() ?? 1)) }" }, Change { file: "stock/package.blood", was: "deps: [", now: "deps: [Dep { name: \"crossing\" }, " }, Change { file: "keeper_guest/guest.blood", was: "shelf.Shelf.Far", now: "shelf.Shelf.Far, crossing.Offers.Far" }, Change { file: "keeper_guest/guest.blood", was: "need([shelf.Shelf.ops()])", now: "need([shelf.Shelf.ops(), crossing.Offers.ops()])" }] }
+fn counts() -> Vec<Change> { [Change { file: "stock/stock.blood", was: "shelf.Shelf.take(n + 1)", now: "shelf.Shelf.take(n + shelf.Shelf.count())" }] }
+/// As with `guest_host.Front`: some questions go on to a second function.
+fn front() -> Vec<Change> { [Change { file: "keeper/main.blood", was: "pub fn main()", now: "pub fn front(id: u64, mut ask: crossing.Reader, beside: [u8]) -> Vec<u8> needs { shelf.Shelf } { shelf.Shelf.reply(id, mut ask, beside) catch { _ => [] } }\npub fn behind(id: u64, mut ask: crossing.Reader, beside: [u8]) -> Vec<u8> needs { guest_host.Visiting } { guest_host.Visiting.ask(id, mut ask, beside) }\n\npub fn main()" }, Change { file: "keeper/check.blood", was: "guest_check.Nobody }", now: "guest_check.Nobody, guest_check.ToFront }" }, Change { file: "keeper/check.blood", was: "guest_check.run(keeper.has().view_of()) { id, mut ask, beside => keeper.answer(id, mut ask, beside) }", now: "guest_check.run_with_front(keeper.has().view_of(), { id, mut ask, beside => keeper.behind(id, mut ask, beside) }, { id, mut ask, beside => keeper.front(id, mut ask, beside) })" }] }
+
+/// What is wrong, how, and what has to be said about it.
+fn mistakes() -> Vec<Mistake> {
+    let out: Vec<Mistake> = []
+    out.push(Mistake {
+        name: "a package with C in the guest"
+        changes: [Change { file: "keeper_guest/guest.blood", was: "provide { shelf.Shelf.Far } {", now: "provide { shelf_c.Wood } { provide { shelf_c.Real } {" }, Change { file: "keeper_guest/package.blood", was: "Dep { name: \"stock\" }", now: "Dep { name: \"stock\" }\n        Dep { name: \"shelf_c\", allow_ffi: true }" }, Change { file: "keeper_guest/guest.blood", was: ") } } }\n}", now: ") } } } }\n}" }]
+        words: ["keeper.wasm: keeper_guest cannot become Wasm: shelf_c has C in it that is not for Wasm (shelf.c)", "keeper_guest -> shelf_c", "provide shelf.Shelf.Far instead"]
+    })
+    out.push(Mistake {
+        name: "a function that only the app has"
+        changes: [Change { file: "keeper_guest/guest.blood", was: "provide { shelf.Shelf.Far } {", now: "provide { shelf_c.Wood } { provide { shelf_c.Real } {" }, Change { file: "keeper_guest/package.blood", was: "Dep { name: \"stock\" }", now: "Dep { name: \"stock\" }\n        Dep { name: \"shelf_c\", allow_ffi: true }" }, Change { file: "keeper_guest/guest.blood", was: ") } } }\n}", now: ") } } } }\n}" }, Change { file: "shelf_c/package.blood", was: ", common: Link { c_sources: [\"shelf.c\"] }", now: "" }]
+        words: ["shelf_c calls shelf_twice, which no guest has", "keeper_guest -> shelf_c"]
+    })
+    out.push(Mistake {
+        name: "the system in the guest"
+        changes: [Change { file: "keeper_guest/guest.blood", was: "provide { guest_side.Host } { provide { guest_side.ToHost }", now: "provide { guest_side.Host, std.sys.Host } { provide { guest_side.ToHost }" }, Change { file: "keeper_guest/guest.blood", was: "guest_side.tell(stock.first(guest_side.told(n)))", now: "let a = std.sys.Fs.read(\"/etc/hosts\") ?? []; guest_side.tell(\"$${a.len()} $${stock.first(guest_side.told(n))}\")" }, Change { file: "keeper_guest/package.blood", was: "caps: []", now: "caps: [.Clock, .Db, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]" }]
+        words: ["it asks the system for", "open", "std.sys.Host"]
+    })
+    out.push(Mistake {
+        name: "a service that nobody provides"
+        changes: [Change { file: "keeper_guest/guest.blood", was: "provide { shelf.Shelf.Far } {", now: "{" }]
+        words: ["shelf.Shelf", "The app can answer shelf.Shelf: provide shelf.Shelf.Far in keeper_guest"]
+    })
+    out.push(Mistake {
+        name: "a guest that does not say what it needs"
+        changes: [Change { file: "keeper_guest/guest.blood", was: "need([shelf.Shelf.ops()])", now: "need([])" }]
+        words: ["keeper.wasm asks for shelf.Shelf.take, but its guest_needs does not say so"]
+    })
+    out.push(Mistake {
+        name: "the same, and the app does not have it"
+        changes: [Change { file: "keeper_guest/guest.blood", was: "need([shelf.Shelf.ops()])", now: "need([])" }, Change { file: "keeper/main.blood", was: "{ shelf.Shelf.ops() }", now: "{ [] }" }]
+        words: ["keeper.wasm asks for shelf.Shelf, but its guest_needs does not say so"]
+    })
+    out.push(Mistake {
+        name: "an app that lacks a service"
+        changes: [Change { file: "keeper/main.blood", was: "{ shelf.Shelf.ops() }", now: "{ [] }" }]
+        words: ["keeper.wasm needs shelf.Shelf.take, which the app does not have"]
+    })
+    out.push(Mistake {
+        name: "a service that the app says it has, and forgot to answer"
+        changes: [Change { file: "keeper/main.blood", was: "if shelf.Shelf.answers(id) { shelf.Shelf.reply(id, mut ask, beside)? } else { [] }", now: "if id == 0 { shelf.Shelf.reply(id, mut ask, beside)? } else { [] }" }]
+        words: ["the app says that it has shelf.Shelf.take, and does not answer it", "the app says that it has shelf.Shelf.put, and does not answer it", "Hand it to shelf.Shelf.reply where keeper.check.main answers"]
+    })
+    out.push(Mistake {
+        name: "one operation that is not answered, though no guest asks for it"
+        changes: [Change { file: "keeper/main.blood", was: "if shelf.Shelf.answers(id) { shelf.Shelf.reply(id, mut ask, beside)? } else { [] }", now: "if shelf.Shelf.answers(id) && id != shelf.Shelf.ops()[1].id { shelf.Shelf.reply(id, mut ask, beside)? } else { [] }" }]
+        words: ["the app says that it has shelf.Shelf.put, and does not answer it"]
+    })
+    out.push(Mistake {
+        name: "a service that another one stands before"
+        changes: [Change { file: "keeper/main.blood", was: "if shelf.Shelf.answers(id) { shelf.Shelf.reply(id, mut ask, beside)? } else { [] }", now: "if id > 0 { [1] } else { shelf.Shelf.reply(id, mut ask, beside)? }" }]
+        words: ["the app says that it has shelf.Shelf.take, and does not answer it", "the app says that it has shelf.Shelf.put, and does not answer it"]
+    })
+    out.push(Mistake {
+        name: "a question that nobody answers on the thread of the windows"
+        changes: [Change { file: "keeper/main.blood", was: "pub fn main()", now: "pub fn front(id: u64, mut ask: crossing.Reader, beside: [u8]) -> Vec<u8> needs { shelf.Shelf } { shelf.Shelf.reply(id, mut ask, beside) catch { _ => [] } }\npub fn behind(id: u64, mut ask: crossing.Reader, beside: [u8]) -> Vec<u8> needs { guest_host.Visiting } { guest_host.Visiting.ask(id, mut ask, beside) }\n\npub fn main()" }, Change { file: "keeper/check.blood", was: "guest_check.Nobody }", now: "guest_check.Nobody, guest_check.ToFront }" }, Change { file: "keeper/check.blood", was: "guest_check.run(keeper.has().view_of()) { id, mut ask, beside => keeper.answer(id, mut ask, beside) }", now: "guest_check.run_with_front(keeper.has().view_of(), { id, mut ask, beside => keeper.behind(id, mut ask, beside) }, { id, mut ask, beside => keeper.front(id, mut ask, beside) })" }, Change { file: "keeper/main.blood", was: "{ shelf.Shelf.reply(id, mut ask, beside) catch { _ => [] } }\n", now: "{ [] }\n" }]
+        words: ["the app says that it has shelf.Shelf.take, and does not answer it", "the app says that it has shelf.Shelf.put, and does not answer it"]
+    })
+    out.push(Mistake {
+        name: "an app that does something before it answers"
+        changes: [Change { file: "keeper/main.blood", was: "if shelf.Shelf.answers(id) { shelf.Shelf.reply(id, mut ask, beside)? } else { [] }", now: "let _ = shelf.Shelf.put(\"x\"); shelf.Shelf.reply(id, mut ask, beside)?" }]
+        words: ["whoever answers shelf.Shelf.take uses a service before the question is with S.reply"]
+    })
+    out.push(Mistake {
+        name: "a guest that cannot be called"
+        changes: [Change { file: "keeper_guest/guest.blood", was: "@export(\"guest_call\")", now: "@export(\"guest_other\")" }]
+        words: ["our interpreter cannot run it: it has no function guest_call"]
+    })
+    out.push(Mistake {
+        name: "a guest without a line to the host"
+        changes: [Change { file: "keeper_guest/guest.blood", was: "", now: "namespace keeper_guest\n\n@export(\"guest_call\")\npub fn guest_call(n: u32) -> u32 { n }\n" }, Change { file: "keeper_guest/package.blood", was: "        Dep { name: \"guest_side\", allow_ffi: true }\n", now: "" }]
+        words: ["keeper_guest does not use guest_side"]
+    })
+    out.push(Mistake {
+        name: "a guest that Blood refuses"
+        changes: [Change { file: "keeper_guest/guest.blood", was: "guest_side.told(n)", now: "nowhere(n)" }]
+        words: ["nowhere"]
+    })
+    out.push(Mistake {
+        name: "one of two guests"
+        changes: [Change { file: "keeper/verx.jsonc", was: "\"keeper.wasm\": \"keeper_guest\"", now: "\"a.wasm\": \"keeper_guest\", \"b.wasm\": \"nobody\"" }]
+        words: ["b.wasm: Blood knows no package nobody"]
+    })
+    out.push(Mistake {
+        name: "a program that checks nothing"
+        changes: [Change { file: "keeper/check.blood", was: "guest_check.run(keeper.has().view_of()) { id, mut ask, beside => keeper.answer(id, mut ask, beside) }", now: "0" }]
+        words: ["keeper.check.main did not come to its end; is it guest_check.run?"]
+    })
+    out.push(Mistake {
+        name: "a word that means nothing"
+        changes: [Change { file: "keeper/verx.jsonc", was: "\"check\"", now: "\"checks\"" }]
+        words: ["\"guest.checks\" is not known"]
+    })
+    out.push(Mistake {
+        name: "no guests"
+        changes: [Change { file: "keeper/verx.jsonc", was: "{ \"keeper.wasm\": \"keeper_guest\" }", now: "{}" }]
+        words: ["\"guest.modules\" is missing"]
+    })
+    out.push(Mistake {
+        name: "a guest that would lie elsewhere"
+        changes: [Change { file: "keeper/verx.jsonc", was: "keeper.wasm", now: "../keeper.wasm" }]
+        words: ["a file and its package"]
+    })
+    out.push(Mistake {
+        name: "a verx.jsonc that is none"
+        changes: [Change { file: "keeper/verx.jsonc", was: "\"guest\": ", now: "" }]
+        words: ["not JSON"]
+    })
+    out.push(Mistake {
+        name: "an id that is none"
+        changes: [Change { file: "keeper/verx.jsonc", was: "dev.blood.test-keeper", now: "../keeper" }]
+        words: ["\"../keeper\""]
+    })
+    out
+}

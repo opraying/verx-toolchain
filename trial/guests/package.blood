@@ -1,0 +1,19 @@
+/// `verx_guest_trial`: small apps with every mistake that `verx_guest` has to find, made for real in a workspace of their own. It takes some minutes, so it is a program and no test:
+/// `blood run verx_guest_trial.main`. What `scripts/pack_test.py` was.
+Package {
+    name: "verx_guest_trial"
+    version: "0.1.0"
+    entry: "verx_guest_trial.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "crossing" }
+        Dep { name: "guest_host" }
+        Dep { name: "guest_release" }
+        Dep { name: "guest_updates", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "guest_vm", allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "updates" }
+        Dep { name: "verx_config" }
+        Dep { name: "verx_guest", caps: [.Env, .Fs, .Process] }
+    ]
+}
