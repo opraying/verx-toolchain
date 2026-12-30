@@ -47,7 +47,7 @@ Each machine gets only the keys for its own target.
 ```yaml
 - uses: actions/checkout@v7
   with: { submodules: recursive }
-- uses: opraying/verx-toolchain/setup@v0.14.1
+- uses: opraying/verx-toolchain/setup@v0.15.0
   with: { targets: linux-x64 }
 - run: verx pack -t linux-x64 --release -o dist
 ```

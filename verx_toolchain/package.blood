@@ -1,7 +1,7 @@
 /// `verx_toolchain`: what Blood and the linker need to build for a target on this machine, where that is found, and how what is missing is installed.
 Package {
     name: "verx_toolchain"
-    version: "0.14.1"
+    version: "0.15.0"
     caps: [.Env, .Fs, .Process, .Clock, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

@@ -2,7 +2,7 @@
 #
 #   jobs:
 #     app:
-#       uses: opraying/verx-toolchain/.github/workflows/app.yml@v0.14.1
+#       uses: opraying/verx-toolchain/.github/workflows/app.yml@v0.15.0
 #       with: { targets: "macos-arm64,ios-arm64,linux-x64,windows-x64,android-arm64", accept-licenses: true }
 #       permissions: { contents: write }   # GitHub asks for it even if nothing is published
 #       secrets: inherit
