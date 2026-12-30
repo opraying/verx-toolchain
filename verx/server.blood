@@ -92,9 +92,14 @@ fn server_tree(p: Project, program: str, folder: str) -> bundles.Tree needs { st
     } catch { w => fail wrong(w) }
 }
 
+/// Looked at before anything is built, which takes long.
+fn Project.has_server_files(p: Project) needs { std.sys.Fs } fails { Failed } {
+    for a in p.config.server.assets { if !there(beside(p.folder, a)) { fail Failed { text: "\"server.assets\" names $a, but there is no such file" } } }
+}
+
 fn pack_server(m: Manner, p: Project, t: verx_toolchain.Target, only: Option<str>, release: bool, out: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
     let formats = server_formats(p.config, only)?
-    for a in p.config.server.assets { if !there(beside(p.folder, a)) { fail Failed { text: "\"server.assets\" names $a, but there is no such file" } } }
+    p.has_server_files()?
     let b = make_server(m, p, t, release)?
     let folder = "$out/${server_name(t)}"
     let made: Vec<str> = []
@@ -188,6 +193,7 @@ fn run_server(m: Manner, o: RunArgs, t: verx_toolchain.Target) -> u8 needs { std
     let p = Project.open(o.place)?
     // Before anything is built, which takes long.
     has_secrets(p.config)?
+    p.has_server_files()?
     let program = if o.no_build { packed_server(p, t)? } else { make_server(m, p, t, o.release)?.program }
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail unwritten(e) }
     defer { signals.close() ?? () }

@@ -87,7 +87,7 @@ fn pack_hosts(m: Manner, p: Project, hosts: [JsHost], only: Option<str>, release
     let formats = server_formats(p.config, only)?
     // Before the work begins.
     for h in hosts { let _ = start_for(p, h)? }
-    for a in p.config.server.assets { if !there(beside(p.folder, a)) { fail Failed { text: "\"server.assets\" names $a, but there is no such file" } } }
+    p.has_server_files()?
     let wasm = make_server_guest(m, p, release)?
     for h in hosts {
         let folder = "$out/${h.name()}"

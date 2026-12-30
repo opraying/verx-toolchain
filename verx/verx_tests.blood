@@ -30,6 +30,17 @@ test "an app is looked at with the files that it names" {
     }
 }
 
+test "a server whose files are missing is not begun" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s")?
+        put("/s/verx.jsonc", "{ \"schema_version\": 1, \"app\": { \"name\": \"S\", \"slug\": \"s\", \"id\": \"org.example.s\", \"version\": \"1.0.0\" }, \"entry\": { \"server\": \"cmd\" }, \"server\": { \"assets\": [\"pages\"] } }")
+        let p = Project.open(place("/s"))?
+        assert (try { p.has_server_files()?; "" } catch { Failed { text, .. } => text }).contains("names pages")
+        put("/s/pages", "")
+        assert (try p.has_server_files()) is .Ok(_)
+    }
+}
+
 test "a folder without the file" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/old")?

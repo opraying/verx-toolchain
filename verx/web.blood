@@ -220,6 +220,7 @@ fn pack_web(m: Manner, p: Project, format: Option<str>, host: Option<str>, out: 
     let at = beside(folder, start)
     let package = package_in(at)
     if package.is_empty() { fail Failed { text: "\"entry.web\" is $start, but there is no package in that folder" } }
+    if p.config.web.files is .Some(own) && !there(beside(folder, own)) { fail Failed { text: "\"web.files\" is $own, but there is no such folder" } }
     let _ = p.renew(m)?
     let (home, _) = workspace_of(whole(at)?)?
     suits(home)?
