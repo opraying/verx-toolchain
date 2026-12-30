@@ -15,7 +15,7 @@ Only what was seen gets into this table, with a line below that says how. The ap
 | linux-arm64 | ran | ran on arm64 | open | .tar.gz, .deb, .rpm, .AppImage |
 | windows-x64 | built | built on arm64 | ran | .zip, .msix |
 | windows-arm64 | built | built on arm64 | built on x64 | .zip, .msix |
-| web | ran | open | open | a folder of files; `--for cloudflare` adds what Cloudflare reads |
+| web | ran | ran on x64, built on arm64 | ran | a folder of files; `--for cloudflare` adds what Cloudflare reads |
 | android-x64 | no: Blood has no such target | no | no | |
 
 ## What each needs
@@ -23,6 +23,7 @@ Only what was seen gets into this table, with a line below that says how. The ap
 | Target | on macOS | on Linux | on Windows |
 | --- | --- | --- | --- |
 | macOS, iOS | Xcode 26 or newer | Apple's SDKs from a private repository of your own (`templates/apple-sdks`), LLVM 19 or newer; for iOS `llvm-libtool-darwin` as `/usr/bin/libtool` | |
+| web | `wasm-ld` of LLVM 23 or newer: `brew install lld` | `clang` and `wasm-ld` of LLVM 20 or newer | `winget install LLVM.LLVM`, 23 or newer |
 | Android | `verx sdk install android`, a JDK | the same | the same |
 | Linux | `verx sdk install linux` | the same | the same |
 | Windows | `verx sdk install windows` | the same | the C++ build tools of Visual Studio; `verx sdk install winappsdk` for an app with WinUI, as `verx new` makes it |
@@ -35,6 +36,7 @@ For Linux verx uses zig, which has the C library of every Linux in it. What an a
 
 | When | What | How |
 | --- | --- | --- |
+| 2026-12-30 | web on Linux and Windows | what `verx new` makes, with `verx pack -t web --for cloudflare` on GitHub's ubuntu-24.04, ubuntu-24.04-arm and windows-2025. On the two for x64 it was then opened in Chrome without a window, and the app drew its page; nobody clicked. Windows has the linker of LLVM 23.1.7 from `setup` |
 | 2026-12-30 | verx 0.13.1 as everybody gets it | `released.yml` on GitHub's macos-15 with Xcode 26.3, ubuntu-24.04, ubuntu-24.04-arm and windows-2025, none with Blood before: the installer of the release, `verx new`, `verx pack`, `verx run`; the open window was right on screenshots of the Mac, Linux arm64 and Windows, and on Linux x64 with 0.13.0 |
 | 2026-12-30 | web on macOS | the website of verx with `verx pack -t web`, without its pages as HTML; its first page was right in Chrome on a screenshot |
 | 2026-12-30 | web on macOS | what `verx new` makes, with a framework that has its scripts finished: opened in Chrome, clicked, the numbers were right and the console was empty. The same with `--for cloudflare` in `wrangler dev` on this Mac, which also gave out the headers as they are meant; not put online |

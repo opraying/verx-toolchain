@@ -95,7 +95,7 @@ jobs:
         working-directory: trial/ci
       - run: sh scripts/try_dev.sh verx
       - name: A new app for browsers
-        env: { CHROME: "${{ matrix.on == 'ubuntu-24.04' && 'google-chrome' || '' }}" }
+        env: { CHROME: "${{ matrix.on == 'ubuntu-24.04' && 'google-chrome' || matrix.on == 'windows-2025' && '/c/Program Files/Google/Chrome/Application/chrome.exe' || '' }}" }
         run: sh scripts/try_web.sh verx "$RUNNER_TEMP/web"
       # The bindings are written with a newer Xcode than most people have, and what is new in it must not be asked of theirs.
       - if: runner.os == 'macOS'

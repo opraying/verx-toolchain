@@ -50,7 +50,8 @@ if wants web && [ "$SYSTEM" = Windows ]; then
   curl -fsSL --retry 3 -o "$at/llvm.tar.zst" "https://github.com/llvm/llvm-project/releases/download/llvmorg-$lld/${name/+/%2B}"
   echo "525654af41500b4ead89a02f1657d23fc1351ffb3950a936155fd19bf77c5322  $at/llvm.tar.zst" | sha256sum -c -
   # Only the linker: the clang of the machine stays the one that is used.
-  /c/Windows/System32/tar.exe -xf "$(cygpath -w "$at/llvm.tar.zst")" -C "$(cygpath -w "$at")" --strip-components 2 '*/bin/wasm-ld.exe' '*/bin/lld.exe'
+  # Its frames look back further than the tar of Windows lets them.
+  zstd -dc --long=31 "$at/llvm.tar.zst" | /c/Windows/System32/tar.exe -xf - -C "$(cygpath -w "$at")" --strip-components 2 '*/bin/wasm-ld.exe'
   rm "$at/llvm.tar.zst"
   "$at/wasm-ld.exe" --version
   echo "BLOOD_WASM_LD=$(cygpath -m "$at/wasm-ld.exe")" >>"$GITHUB_ENV"
