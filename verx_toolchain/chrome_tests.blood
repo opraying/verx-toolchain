@@ -1,0 +1,14 @@
+namespace verx_toolchain
+
+fn chrome_on(system: System, move variables: Vec<(str, str)>, file: str) -> str {
+    provide { Machine.Drawing(Drawn { host: Host { system, arch: .X64 }, variables, files: [(file.clone(), "")] }) } { try { find_chrome()? } catch { Trouble { what, .. } => what } }
+}
+
+test "Chrome is where its installer puts it, or what CHROME says: a path, or a name as in a shell" {
+    assert chrome_on(.MacOs, [], "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome").starts_with("/Applications")
+    assert chrome_on(.Linux, [("PATH", "/bin:/usr/bin")], "/usr/bin/google-chrome") == "/usr/bin/google-chrome"
+    assert chrome_on(.Linux, [("PATH", "/bin:/usr/bin"), ("CHROME", "my-chrome")], "/usr/bin/my-chrome") == "/usr/bin/my-chrome"
+    assert chrome_on(.Linux, [("CHROME", "/opt/c")], "/opt/c") == "/opt/c"
+    // One that is named and not there is no reason to take another.
+    assert chrome_on(.Linux, [("PATH", "/usr/bin"), ("CHROME", "none")], "/usr/bin/google-chrome").contains("no such file")
+}

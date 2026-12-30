@@ -182,6 +182,8 @@ pub fn find_chrome() -> str needs { Machine } fails { Trouble } {
     let host = Machine.host()
     if Machine.variable("CHROME") is .Some(path) {
         if is_file(path) { return path }
+        // A name alone is a program on PATH, as a shell takes it.
+        if !path.contains("/") && !path.contains("\\") { for dir in on_path() { let at = host.join(dir, if path.ends_with(".exe") { path.clone() } else { host.program(path) }); if is_file(at) { return at } } }
         fail Trouble { what: "CHROME is $path, and there is no such file", fix: "Correct CHROME or unset it." }
     }
     let all: Vec<str> = []
