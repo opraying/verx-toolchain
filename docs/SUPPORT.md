@@ -36,7 +36,7 @@ For Linux verx uses zig, which has the C library of every Linux in it. What an a
 
 | When | What | How |
 | --- | --- | --- |
-| 2026-12-30 | verx 0.15.0 as everybody gets it | `released.yml` on GitHub's macos-15, ubuntu-24.04, ubuntu-24.04-arm and windows-2025, with the framework's tag v0.14.1: installed from verx.app, a new app opened and was right on all four screenshots, and `app.yml` packed it for Linux and Windows |
+| 2026-12-30 | verx 0.15.0 as everybody gets it | `released.yml` on GitHub's macos-15, ubuntu-24.04, ubuntu-24.04-arm and windows-2025, with the framework's tag v0.14.1 and again with v0.15.0: installed from verx.app, a new app opened and was right on all four screenshots, and `app.yml` packed it for Linux and Windows |
 | 2026-12-30 | the website of verx, with `--after https://verx.app` | 682 pages in 10 minutes on a busy Mac, and 28 files of the version that was online. In `wrangler dev` Chrome opened all 680 of its map, and the tests of the framework for that site passed; they count the 404 of three addresses that are not there as words on the console. Not put online |
 | 2026-12-30 | `"push"` in `capabilities.allow` | the entitlements for iPhone and Mac with throwaway certificates and profiles made for the tests. What `verx new` makes opened on this Mac with it, ad hoc and so without the right. No profile of Apple was there, so no message was ever received |
 | 2026-12-30 | `--after` and `web.worker` on macOS | what `verx new` makes, packed three times after a site on this Mac: the Wasm of the version from before was in the next two, a site that does not answer ends it before the work, and one without an app is a first time. Not tried in CI or with a deployment |
