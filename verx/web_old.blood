@@ -1,0 +1,122 @@
+/// The files of the versions that are online. Whoever has a page of one of them open still asks for its files, and a host that is given a new folder deletes all that is not in it.
+namespace verx
+
+/// Which versions the folder has beside its own, for the next one. It is not in f: a browser keeps for good what is there.
+const BEFORE: str = "f-before.json"
+const DAYS: i64 = 30
+const ONE_FILE: u64 = 32 * 1024 * 1024
+const ALL_FILES: u64 = 512 * 1024 * 1024
+
+@derive(std.Json)
+struct OldPart { pages: Vec<str> = [], mark: str }
+@derive(std.Json)
+struct OldFile { name: str, mark: str, parts: Vec<OldPart> = [] }
+@derive(std.Json)
+struct OldList { apart: bool, served: bool, files: Vec<OldFile> }
+/// `until`: when it was replaced, in seconds since 1970.
+@derive(std.Json)
+struct OldSet { until: i64, files: Vec<OldFile> }
+@derive(std.Json)
+struct OldSets { format: u32, sets: Vec<OldSet> }
+
+/// One file of f/MARK, by its path.
+struct Kept { mark: str, path: str, data: Vec<u8> }
+struct Old { sets: Vec<OldSet> = [], files: Vec<Kept> = [] }
+
+/// What a website has at an address, at most so much of it: nothing if it says that there is none.
+service Online { fn read(url: str, most: u64) -> Option<Vec<u8>> fails { Failed } }
+
+/// It does not follow to another address, so that it is this site that answers and no other.
+layer NetOnline: Online needs { Web } {
+    fn read(url: str, most: u64) -> Option<Vec<u8>> fails { Failed } {
+        let here = is_here(url)
+        provide { http.DnsLookup } { provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: here, allow_private_ips: here }) } { online(url, most)? } }
+    }
+}
+
+fn is_here(url: str) -> bool { url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") }
+
+fn online(url: str, most: u64) -> Option<Vec<u8>> needs { http.Client } fails { Failed } {
+    let ask = http.ClientRequest.get(url).with_max_response_bytes(most).with_timeout(http.ClientTimeout { total_ms: 120_000 })
+    let r = http.Client.execute(ask) catch { e => fail not_online("$url cannot be read: $e") }
+    if r.status == 404 { return .None }
+    if r.status != 200 { fail not_online("$url answered ${r.status}") }
+    .Some(r.body)
+}
+
+fn not_online(text: str) -> Failed { Failed { text: text.clone(), hint: "--after takes the address of the site itself, not one that leads to it; without --after, pages that are open now lose their files" } }
+
+fn is_a_mark(s: str) -> bool { s.len() == 16 && std.enc.is_lower_hex(s) }
+/// A name goes into a path here, and it comes from outside.
+fn is_plain(s: str) -> bool { !s.is_empty() && s.len() <= 64 && !s.starts_with(".") && std.bytes.of_str(s).all({ b => b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b == 45u8 || b == 46u8 || b == 95u8 }) }
+
+/// The paths of a file and its parts, each with the mark that it must have.
+fn OldFile.paths(f: OldFile) -> Vec<(str, str)> {
+    if !is_a_mark(f.mark) || !is_plain(f.name) || f.parts.any({ p => !is_a_mark(p.mark) }) { return [] }
+    let out: Vec<(str, str)> = [("f/${f.mark}/${f.name}", f.mark.clone())]
+    let stem = if f.name.ends_with(".wasm") { f.name[0..f.name.len() - ".wasm".len()].clone() } else { f.name.clone() }
+    for i in 0..f.parts.len() { out.push(("f/${f.mark}/$stem.$i.wasm", f.parts[i].mark.clone())) }
+    out
+}
+
+/// All that the site at `url` has of the version that is online and of those that were replaced in the last days. `now`: in seconds.
+fn old_files(m: Manner, url: str, now: i64) -> Old needs { std.sys.Stdio, Online } fails { Failed } {
+    let site = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
+    if !(site.starts_with("https://") || is_here(site)) || site.contains("?") || site.contains("#") { fail Failed { text: "--after takes the address of a site, such as https://example.com, and not $url", usage: true } }
+    let out = Old {}
+    let nothing: Vec<u8> = []
+    let said = Online.read("$site/f/marks.json", 1024 * 1024)? ?? nothing.clone()
+    // Many hosts give out the first page where there is nothing.
+    let list = std.json.decode<OldList>(std.text.from_utf8_lossy(said.view_of())) catch { _ => {
+        m.step("web: $site has no app of verx yet, so nothing is taken along")
+        return out
+    } }
+    if !list.apart { m.step("web: the files at $site do not lie in f, so nothing is taken along"); return out }
+    let sets: Vec<OldSet> = [OldSet { until: now, files: list.files.clone() }]
+    let more = Online.read("$site/$BEFORE", 1024 * 1024)? ?? nothing
+    if (try std.json.decode<OldSets>(std.text.from_utf8_lossy(more.view_of()))).ok() is .Some(b) && b.format == 1 { for s in b.sets { if s.until >= now - DAYS * 86_400 && s.until <= now { sets.push(s.clone()) } } }
+    let had: Vec<str> = []
+    let size = 0u64
+    for s in sets {
+        let kept = OldSet { until: s.until, files: [] }
+        for f in s.files {
+            if had.contains(f.mark) { continue }
+            had.push(f.mark.clone())
+            let paths = f.paths()
+            let got: Vec<Kept> = []
+            for (path, mark) in paths {
+                let .Some(data) = Online.read("$site/$path", ONE_FILE)? else { break }
+                if mark_of(data.view_of()) != mark { break }
+                size += data.len()
+                if size > ALL_FILES { fail not_online("$site has more than ${ALL_FILES / 1024 / 1024} MB of files from before") }
+                got.push(Kept { mark: f.mark.clone(), path: path.clone(), data })
+            }
+            // Half of one is of no use: the page would start and then stand still.
+            if paths.is_empty() || got.len() != paths.len() { m.step("web: ${f.name} ${f.mark} is not whole at $site, and is left out"); continue }
+            for one in got { out.files.push(one.clone()) }
+            kept.files.push(f.clone())
+        }
+        if !kept.files.is_empty() { out.sets.push(kept) }
+    }
+    out
+}
+
+/// Puts them beside the files of the new version, which has some of them itself.
+fn Old.put(o: Old, m: Manner, to: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let own: Vec<str> = []
+    try {
+        for e in std.sys.Fs.list("$to/f")? { own.push(e.name.clone()) }
+        let n: u64 = 0
+        for f in o.files {
+            if own.contains(f.mark) { continue }
+            std.sys.Fs.make_dir_all("$to/f/${f.mark}")?
+            std.sys.Fs.write("$to/${f.path}", f.data)?
+            n += 1
+        }
+        let sets: Vec<OldSet> = []
+        for s in o.sets { let left = [f.clone() for f in s.files if !own.contains(f.mark)]; if !left.is_empty() { sets.push(OldSet { until: s.until, files: left }) } }
+        if sets.is_empty() { return }
+        std.sys.Fs.write("$to/$BEFORE", std.bytes.of_str(std.json.encode(OldSets { format: 1, sets })))?
+        m.step("web: $n files of versions from before are taken along")
+    } catch { e => fail unwritten(e) }
+}

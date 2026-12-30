@@ -76,7 +76,7 @@ fn run(v: Verx) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.F
     match v {
         .Check(o) => { let m = Manner.of(o.common); try { check(m, o)? } catch { f => m.fail(f) } }
         .Build(o) => { let m = Manner.of(o.common); try { build(m, o)? } catch { f => m.fail(f) } }
-        .Pack(o) => { let m = Manner.of(o.common); if o.no_timestamp { provide { signing.NoStamps, NetShelf } { try { pack(m, o)? } catch { f => m.fail(f) } } } else { provide { AppleStamps, NetShelf } { try { pack(m, o)? } catch { f => m.fail(f) } } } }
+        .Pack(o) => { let m = Manner.of(o.common); if o.no_timestamp { provide { signing.NoStamps, NetShelf, NetOnline } { try { pack(m, o)? } catch { f => m.fail(f) } } } else { provide { AppleStamps, NetShelf, NetOnline } { try { pack(m, o)? } catch { f => m.fail(f) } } } }
         .Assets(o) => { let m = Manner.of(o.common); try { give_assets(m, o)? } catch { f => m.fail(f) } }
         .Run(o) => { let m = Manner.of(o.common); provide { signing.NoStamps, NetShelf } { try { run_app(m, o)? } catch { f => m.fail(f) } } }
         .Dev(o) => { let m = Manner.of(o.common); provide { signing.NoStamps, NetShelf } { try { dev(m, o)? } catch { f => m.fail(f) } } }

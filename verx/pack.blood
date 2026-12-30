@@ -15,6 +15,8 @@ struct PackArgs {
     release: bool
     @cli.Command(long: "for", value_name: "HOST", help: "With -t web: also what this host wants in files of its own: cloudflare")
     for_host: Option<str>
+    @cli.Command(value_name: "URL", help: "With -t web: where the app is online; the files of its versions of the last 30 days go along, for whoever has one open")
+    after: Option<str>
     @cli.Command(help: "Do not ask Apple for time stamps, which signatures with a Developer ID get and notarization needs")
     no_timestamp: bool
 }
@@ -299,14 +301,17 @@ fn packed(m: Manner, p: Project, targets: Vec<verx_toolchain.Target>, format: Op
     all
 }
 
-fn pack(m: Manner, o: PackArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
+fn pack(m: Manner, o: PackArgs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf, Online } fails { Failed } {
     let asked = asked_of(o.target)?
     let p = Project.open(o.place)?
+    if !asked.web && o.after is .Some(_) { fail Failed { text: "--after is for -t web", usage: true } }
+    // First, so that a site that does not answer is known before the long work.
+    let old = match o.after { .Some(url) => old_files(m, url, std.sys.Clock.wall().ns / 1_000_000_000)?, .None => Old {} }
     let held = Held {}
     let out = or(o.out, beside(whole(p.folder)?, "dist"))
     let made: Vec<(str, str)> = if asked.apps.is_empty() { [] } else { [(t.name(), path.clone()) for (t, path) in packed(m, p, asked.apps, o.format, o.release, out, mut held)?] }
     for t in asked.servers { for path in pack_server(m, p, t, o.format, o.release, out)? { made.push((server_name(t), path.clone())) } }
-    if asked.web { made.push((WEB, pack_web(m, p, o.format, o.for_host, out)?)) } else if o.for_host is .Some(_) { fail Failed { text: "--for is for -t web", usage: true } }
+    if asked.web { made.push((WEB, pack_web(m, p, o.format, o.for_host, out, true, old)?)) } else if o.for_host is .Some(_) { fail Failed { text: "--for is for -t web", usage: true } }
     made.append_move(pack_hosts(m, p, asked.hosts, o.format, o.release, out)?)
     let rows: Vec<str> = []
     for (name, path) in made { if m.json { rows.push("    { \"target\": \"$name\", \"path\": ${quoted(path)} }") } else { report(path)? } }

@@ -213,4 +213,6 @@ test "the pages by which an app for browsers is divided are addresses, each name
     assert w.files == .Some("site") && w.split.len() == 2 && w.split[1] == "/docs/a,/docs/b"
     assert says(on_web("{ \"split\": [\"docs\"] }"), ["web.split", "no address"]) && says(on_web("{ \"split\": [\"/a\", \"/b,/a\"] }"), ["twice"])
     assert says(on_web("{ \"split\": [\"/a,\"] }"), ["no address"]) && says(on_web("{ \"entry\": \"cmd/web\" }"), ["entry.web"])
+    assert read(on_web("{ \"worker\": \"my-app\", \"split\": [\"/docs/*\"] }"))?.web.worker == .Some("my-app")
+    assert says(on_web("{ \"worker\": \"My App\" }"), ["web.worker"]) && says(on_web("{ \"split\": [\"/*/a\"] }"), ["star"])
 }

@@ -181,10 +181,15 @@
           "type": "string",
           "description": "A folder whose files are given out beside the app as they are, such as robots.txt. Programs that write pages find them too."
         },
+        "worker": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]{1,63}$",
+          "description": "The name of the worker on Cloudflare (default: app.slug)."
+        },
         "split": {
           "type": "array",
           "items": { "type": "string", "pattern": "^/" },
-          "description": "Addresses of the app by which its Wasm is divided, so that each page loads first what it needs. Name one of each kind that somebody opens directly, or several with commas between that share a part. Packing then needs node and Chrome."
+          "description": "Addresses of the app by which its Wasm is divided, so that each page loads first what it needs. Name one of each kind that somebody opens directly, or several with commas between that share a part. /docs/* stands for the pages of entry.ssg below /docs that no other entry names. Packing then needs node and Chrome."
         }
       }
     },

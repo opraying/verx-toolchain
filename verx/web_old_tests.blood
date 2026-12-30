@@ -1,0 +1,58 @@
+namespace verx
+
+/// A site by its paths. What it does not have, it answers with its first page or not at all.
+struct Site { files: Vec<(str, str)>, page: bool }
+layer Site.Up(s: Site): Online {
+    fn read(url: str, _most: u64) -> Option<Vec<u8>> fails { Failed } {
+        for (path, text) in s.files { if url == "https://a.b/$path" { return .Some(std.bytes.of_str(text)) } }
+        if s.page { .Some(std.bytes.of_str("<!doctype html>")) } else { .None }
+    }
+}
+
+const SOME_DAY: i64 = 1_800_000_000
+fn marked(text: str) -> str { mark_of(std.bytes.of_str(text).view_of()) }
+fn listed_file(name: str, text: str, part: str) -> str { "{\"name\": \"$name\", \"mark\": \"${marked(text)}\", \"parts\": [${if part.is_empty() { "" } else { "{\"pages\": [], \"mark\": \"${marked(part)}\"}" }}]}" }
+fn marks_of(files: str) -> str { "{\"apart\": true, \"served\": false, \"files\": [$files]}" }
+fn at_mark(text: str, name: str) -> str { "f/${marked(text)}/$name" }
+
+test "files of versions from before go along for a month, whole or not at all" {
+    let day = 86_400i64
+    let before = "{\"format\": 1, \"sets\": [{\"until\": ${SOME_DAY - 5 * day}, \"files\": [${listed_file("app.wasm", "older", "")}, ${listed_file("app.wasm", "changed", "")}]}, {\"until\": ${SOME_DAY - 31 * day}, \"files\": [${listed_file("app.wasm", "oldest", "")}]}]}"
+    let s = Site { page: true, files: [
+        ("f/marks.json", marks_of("${listed_file("app.wasm", "app", "rest")}, ${listed_file("work.js", "work", "")}, ${listed_file("web_kit.wasm", "kit", "gone")}"))
+        (BEFORE.clone(), before)
+        (at_mark("app", "app.wasm"), "app"), (at_mark("app", "app.0.wasm"), "rest"), (at_mark("work", "work.js"), "work"), (at_mark("kit", "web_kit.wasm"), "kit")
+        (at_mark("older", "app.wasm"), "older"), (at_mark("changed", "app.wasm"), "something else"), (at_mark("oldest", "app.wasm"), "oldest")
+    ] }
+    let m = Manner { json: true, colored: false }
+    provide { std.sys.Host } { provide { std.sys.MemFs, Site.Up(s) } {
+        let old = old_files(m, "https://a.b/", SOME_DAY)?
+        assert [f.path.clone() for f in old.files] == [at_mark("app", "app.wasm"), at_mark("app", "app.0.wasm"), at_mark("work", "work.js"), at_mark("older", "app.wasm")]
+        assert old.sets.len() == 2 && old.sets[0].until == SOME_DAY
+        // The new version has the same work.js.
+        std.sys.Fs.make_dir_all("/to/f/${marked("work")}")?
+        old.put(m, "/to")?
+        assert std.sys.Fs.read_text("/to/${at_mark("app", "app.0.wasm")}")? == "rest" && !std.sys.Fs.exists("/to/${at_mark("work", "work.js")}")?
+        let next = std.json.decode<OldSets>(std.sys.Fs.read_text("/to/$BEFORE")?)?
+        assert next.sets.len() == 2 && next.sets[0].files.len() == 1 && next.sets[1].until == SOME_DAY - 5 * day
+    } }
+}
+
+test "a site without an app is a first time, and a list from outside names no path" {
+    let m = Manner { json: true, colored: false }
+    provide { std.sys.Host } {
+        for page in [true, false] { provide { Site.Up(Site { page, files: [] }) } { assert old_files(m, "https://a.b", SOME_DAY)?.files.is_empty() } }
+        provide { Site.Up(Site { page: false, files: [] }) } { assert (try old_files(m, "http://a.b", SOME_DAY)) is .Err }
+    }
+    assert OldFile { name: "../x", mark: "0123456789abcdef" }.paths().is_empty() && OldFile { name: "x.js", mark: "../../../../../x" }.paths().is_empty()
+    assert OldFile { name: "x.js", mark: "0123456789abcdef" }.paths().len() == 1
+}
+
+test "a star stands for the pages that no other entry names" {
+    let pages: Vec<str> = ["/", "/docs", "/docs/a", "/docs/b", "/docs/c", "/blog/x"]
+    assert expanded(["/", "/docs/b", "/docs/*"], pages)? == ["/", "/docs/b", "/docs/a,/docs/c"]
+    // One that is named later counts as well, and a star with nothing left goes.
+    assert expanded(["/docs,/docs/*", "/docs/a,/docs/b,/docs/c"], pages)? == ["/docs", "/docs/a,/docs/b,/docs/c"]
+    assert expanded(["/blog/*", "/*"], pages)? == ["/blog/x", "/,/docs,/docs/a,/docs/b,/docs/c"]
+    assert (try expanded(["/dosc/*"], pages)) is .Err(Failed { text, .. }) && text.contains("/dosc/*")
+}

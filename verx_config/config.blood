@@ -54,6 +54,8 @@ pub struct Web {
     pub files: Option<str>
     /// Addresses of the app by which its Wasm is divided. Some with commas between have one part together.
     pub split: Vec<str>
+    /// What the worker is called on Cloudflare, if not as the slug of the app.
+    pub worker: Option<str>
 }
 
 /// What the server of an app needs around it. It has no value of a secret, only the names.
@@ -363,15 +365,18 @@ fn is_variable(s: str) -> bool {
 
 /// Whoever writes a value for a secret here has given it away, so what is wrong is said without it.
 fn web_of(t: Table) -> Web fails { Wrong } {
-    t.only(["files", "split"], [Gone { key: "entry", why: "the folder of the package that runs in a browser is \"entry.web\"" }])?
+    t.only(["files", "split", "worker"], [Gone { key: "entry", why: "the folder of the package that runs in a browser is \"entry.web\"" }])?
     let split = t.texts("split")?
     let had: Vec<str> = []
     for one in split { for at in one.split(",") {
         if !at.starts_with("/") || at.contains(" ") || at.contains("?") || at.contains("#") { fail wrong("\"web.split\" names \"$at\", which is no address in the app, such as /docs/start") }
+        if at.contains("*") && !(at.ends_with("/*") && at.split("*").len() == 2) { fail wrong("in \"web.split\" a star stands only at the end, as in /docs/*, and not as in $at") }
         if had.contains(at) { fail wrong("\"web.split\" names $at twice") }
         had.push(at.clone())
     } }
-    Web { files: t.path("files")?, split }
+    let worker = t.maybe("worker")?
+    if worker is .Some(w) && (w.is_empty() || w.len() > 63 || w.starts_with("-") || w.ends_with("-") || !std.bytes.of_str(w).all({ b => b >= 48u8 && b <= 57u8 || b >= 97u8 && b <= 122u8 || b == 45u8 })) { fail wrong("\"web.worker\" has to be a name of small letters, digits and -, and not \"$w\"") }
+    Web { files: t.path("files")?, split, worker }
 }
 
 fn server_of(t: Table) -> Server fails { Wrong } {
