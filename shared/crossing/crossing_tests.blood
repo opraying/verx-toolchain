@@ -206,3 +206,13 @@ test "a short message does not become a hundred times as much memory" {
     for _ in 0..n { long.push(0) }
     assert !lists(long, 0) && !many(long, 0)
 }
+
+test "nothing takes no room, and a list of it cannot be longer than the message" {
+    let w = Writer {}
+    put((), mut w)
+    put(7u32, mut w)
+    let r = Reader.of(done(move w))
+    assert (try take<()>(mut r)) is .Ok(_) && (try take<u32>(mut r)).ok() == .Some(7u32)
+    let long = Reader.of([255, 255, 255, 255])
+    assert (try take_many<()>(mut long)) is .Err(_)
+}

@@ -1,5 +1,6 @@
-/// `updates`: which version is newer, what is said about one, by whom, and whether that is to be believed. Only values: no files, no network. `app_updates` fetches a version of an app and
-/// puts it in its place, `guest_updates` does so for a guest. See `docs/UPDATES.md`.
+/// The data types behind updates: versions, signed releases, and the checks before an update is accepted. It touches no
+/// files and no network. Use `app_updates` to update an app and `guest_updates` to update a guest. See
+/// `docs/UPDATES.md`.
 Package {
     name: "updates"
     version: "0.1.0"

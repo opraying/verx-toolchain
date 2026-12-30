@@ -1,4 +1,4 @@
-/// How `Wire` and `Crosses` are written. Both walk through a type the same way, once for writing, once for reading, and once for its description.
+/// The implementation of `@derive(crossing.Wire)` and `@derive(crossing.Crosses)`.
 namespace crossing
 
 priv struct Names { damaged: std.meta.Def, writer: std.meta.Def, reader: std.meta.Def, put: std.meta.Def, take: std.meta.Def,
@@ -420,6 +420,7 @@ priv fn Walk.guest_side(mut k: Walk, sig: std.meta.FnSig, beside: Option<u64>, f
     k.hold(w, y.writer_ty, first, asked)
 }
 
+/// Implements `@derive(crossing.Wire)`.
 @budget(max_steps: 20000000)
 pub fn derive_wire(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let k = Walk { s: s.clone(), b: std.meta.builder(s), n: names(s)?, doing: std.meta.def_info(s, s.target).name.clone() }
@@ -451,6 +452,7 @@ priv fn Walk.unlock(mut k: Walk) {
 priv fn Walk.own_puts(mut k: Walk, own: std.meta.Ty) -> std.meta.Expr fails { std.meta.Refused } { k.unlock(); k.puts(own, .Param(0), .Param(1))? }
 priv fn Walk.own_takes(mut k: Walk, own: std.meta.Ty) -> std.meta.Expr fails { std.meta.Refused } { k.takes(own, .Param(0))? }
 
+/// Implements `@derive(crossing.Crosses)`.
 @budget(max_steps: 60000000)
 pub fn derive_crosses(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)

@@ -1,8 +1,9 @@
-/// What the host keeps for a guest.
+/// Objects of the host that a guest refers to by number.
 namespace crossing
 
-/// The guest gets a number for each thing. A number of something that was closed never means something else later, and a made-up one means nothing. Give each guest a table of its
-/// own, in a layer around its runner: then all that it left open goes when the guest does.
+/// Stores objects and returns a number for each. A number is never used again after its object was removed, and an
+/// invalid number finds nothing. Give each guest its own table, in a layer around its runner: then everything it left
+/// open is freed when it ends.
 pub struct Table<T: std.Storable> {
     slots: Vec<Slot<T>> = []
     free: Vec<u64> = []
@@ -11,10 +12,12 @@ pub struct Table<T: std.Storable> {
 }
 priv struct Slot<T: std.Storable> { turn: u64, item: Option<T> }
 
+/// Creates a table for at most `most` objects.
 pub fn Table.new<T: std.Storable>(most: u64) -> Table<T> { Table { most } }
+/// Returns the number of objects.
 pub fn Table.len<T: std.Storable>(t: Table<T>) -> u64 { t.slots.len() - t.free.len() }
 
-/// None: there are too many already.
+/// Stores an object and returns its number, or `.None` if the table is full.
 pub fn Table.add<T: std.Storable>(mut t: Table<T>, move item: T) -> Option<u64> {
     if t.len() >= t.most { return .None }
     if t.free.is_empty() {
@@ -33,9 +36,10 @@ priv fn Table.place<T: std.Storable>(t: Table<T>, id: u64) -> Option<u64> {
     let i = id & 0xffff_ffff
     if i < t.slots.len() && t.slots[i].turn == id >> 32 && t.slots[i].item.is_some() { .Some(i) } else { .None }
 }
+/// Returns whether there is an object with this number.
 pub fn Table.has<T: std.Storable>(t: Table<T>, id: u64) -> bool { t.place(id).is_some() }
 
-/// Does something with a thing. None: it is not there.
+/// Calls `f` with an object. Returns `.None` if there is none with this number.
 pub fn Table.with<T: std.Storable, R: std.Storable>(mut t: Table<T>, id: u64, f: |mut T| -> R) -> Option<R> {
     let i = t.place(id) ?? return .None
     match move std.mem.replace(mut t.slots[i].item, .None) {
@@ -49,7 +53,7 @@ pub fn Table.with<T: std.Storable, R: std.Storable>(mut t: Table<T>, id: u64, f:
     }
 }
 
-/// Takes it out. None: it is not there, for example because it was closed before.
+/// Removes an object and returns it, or `.None` if there is none with this number.
 pub fn Table.remove<T: std.Storable>(mut t: Table<T>, id: u64) -> Option<T> {
     let i = t.place(id) ?? return .None
     t.free.push(i)

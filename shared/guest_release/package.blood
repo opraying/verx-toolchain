@@ -1,4 +1,5 @@
-/// `guest_release`: what is said about a version of a guest, signed by the maker of the app: `verx release` writes it, `guest_updates` reads it. Only values: no files, no network.
+/// The signed description of a guest version: `verx release` writes it, and `guest_updates` reads it. It has only data
+/// types, and accesses no files and no network.
 Package {
     name: "guest_release"
     version: "0.1.0"

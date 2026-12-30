@@ -1,4 +1,5 @@
-/// `crossing`: services whose two ends do not share a memory, an app in a guest and its host. `@derive(crossing.Crosses)` on a service writes both ends.
+/// Lets a guest, an app that runs as Wasm inside of another app, call services of its host. Add
+/// `@derive(crossing.Crosses)` to a service to generate both sides.
 Package {
     name: "crossing"
     version: "0.2.0"

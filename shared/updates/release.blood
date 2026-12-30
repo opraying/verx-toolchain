@@ -1,49 +1,50 @@
-/// What is said about a version of an app.
+/// A release of an app, and the checks before it is accepted.
 namespace updates
 
 /// Signed together with a release, so that one of a guest cannot stand for it.
 const APP: str = "app-update\0"
 
-/// Why a version is not taken, or cannot be. `words` says it to people.
+/// Why an update is not accepted or cannot be installed. `words` returns a text for the user.
 @derive(Eq, Show)
 pub enum Refused {
-    /// The signature is not of this app, or of a key that was replaced.
+    /// The signature is not from this app, or from a key that was replaced.
     Unsigned
-    /// It cannot be read, or is of another app.
+    /// The release cannot be parsed, or it belongs to another app.
     Unreadable
-    /// The file is not the one that was signed, or not all of it.
+    /// The file differs from the signed one, or is incomplete.
     Damaged
-    /// There was a newer one, or this one was tried before.
+    /// It is not newer, or it was tried before.
     Old
-    /// It does not run on this computer, or is not what the release says.
+    /// It does not run on this computer, or the content does not match the release.
     NotForUs(str)
-    /// The app cannot be replaced where it lies.
+    /// The app cannot be replaced in its current place.
     Stuck(Stuck)
-    /// The one that runs is on trial: first it has to show that it is well.
+    /// The running version has not been confirmed yet. It has to start successfully first.
     OnTrial
-    /// It could not be written.
+    /// Writing to disk failed.
     Disk(str)
-    /// It did not come, or not in time, or it was too much.
+    /// The download failed, took too long or was too large.
     Net(str)
 }
 
+/// Why an app cannot be replaced where it is installed.
 @derive(Eq, Copy, Show)
 pub enum Stuck {
-    /// The program is in no app, as when it was just built.
+    /// The program is not part of an app, for example a development build.
     NoApp
-    /// It runs from a disk image, or another place that nobody can write to.
+    /// It runs from a disk image or another read-only place.
     ReadOnly
-    /// The system runs what was downloaded from another place, until it is moved.
+    /// macOS runs a downloaded app from a temporary place until the user moves it.
     Moved
-    /// This user may not change the folder that the app is in, or the app itself.
+    /// The user may not change the app or its folder.
     NotYours
-    /// It was opened inside an archive, and lies in a folder that is soon gone.
+    /// It was opened inside an archive and lies in a temporary folder.
     Packed
-    /// It lies on another computer, where others may be running it.
+    /// It is on a network drive, where others may be running it.
     Shared
 }
 
-/// For the user, in English. An app in another language has its own words for each.
+/// Returns an English text for the user. Write your own texts for other languages.
 pub fn Refused.words(r: Refused) -> str {
     match r {
         .Unsigned | .Unreadable | .Damaged => "The update is not one that the maker of this app has signed, and was thrown away."
@@ -61,46 +62,48 @@ pub fn Refused.words(r: Refused) -> str {
     }
 }
 
-/// The app for one system and processor: a .tar.gz with nothing but the app in it.
+/// The download for one platform: a .tar.gz that contains only the app.
 @derive(Eq, Show)
 pub struct File {
-    /// Such as `macos-arm64`.
+    /// The platform, such as `macos-arm64`.
     pub platform: str
-    /// The oldest version of the system that it runs on.
+    /// The oldest system version it runs on.
     pub oldest: str
     pub url: str
     pub sha256: str
+    /// The size in bytes.
     pub size: u64
 }
 
-/// `number` only grows, and never stands for two versions.
+/// A released version. `number` grows with every release and is never used twice.
 @derive(Eq, Show)
 pub struct Release { pub number: u64, pub version: str, pub notes: str = "", pub files: Vec<File> }
 
-/// The app that asks.
+/// The installed app that looks for an update.
 @derive(Eq, Show)
 pub struct App {
     pub id: str
     pub version: str
     pub number: u64
-    /// The public key that signed when the app was built, the last one in `updates.keys` then.
+    /// The public signing key that was built into the app: the last one in `updates.keys` at that time.
     pub key: str
     pub platform: str
-    /// The version of the system that it runs on.
+    /// The version of the system it runs on.
     pub system: str
 }
 
-/// The text of a release, signed with the last of the keys.
+/// Returns the text of a release, signed with the last of `keys`. `seed` is the private key.
 pub fn publish(seed: [u8; 32], keys: [Handed], id: str, r: Release) -> str {
     let rows: Vec<str> = []
     for f in r.files { rows.push("{\"platform\":${quoted(f.platform)},\"oldest\":${quoted(f.oldest)},\"url\":${quoted(f.url)},\"sha256\":${quoted(f.sha256)},\"size\":${f.size}}") }
     seal(seed, keys, APP, "{\"format\":1,\"id\":${quoted(id)},\"number\":${r.number},\"version\":${quoted(r.version)},\"notes\":${quoted(r.notes)},\"files\":[${std.text.join(rows, ",")}]}")
 }
 
-/// A release that is of this app, and the keys that lead to it.
+/// A verified release, and the keys that lead to it.
 pub struct Read { pub release: Release, pub keys: Vec<str> }
 
-/// Nothing is said yet about whether it is newer, or for this computer.
+/// Verifies and parses a release. Fails if the signature or the app does not match. It does not check whether the
+/// release is newer or fits this computer: use `is_after` and `file_for`.
 pub fn read(id: str, key: str, text: str) -> Read fails { Refused } {
     let Opened { body, keys } = open(id, key, APP, text) catch { e => fail if e is .Unsigned { Refused.Unsigned } else { Refused.Unreadable } }
     Read { release: release_in(body) ?? fail Refused.Unreadable, keys }
@@ -121,41 +124,42 @@ fn release_in(b: std.json.Value) -> Option<Release> {
     .Some(Release { number: number_at(b, "number")?, version, notes: text_at(b, "notes")?, files })
 }
 
-/// The file for this computer.
+/// Returns the download for this computer. Fails if there is none.
 pub fn Release.file_for(r: Release, app: App) -> File fails { Refused } {
     let f = r.files.find({ f => f.platform == app.platform }) ?? fail Refused.NotForUs("there is none for ${app.platform}")
     if is_older_system(app.system, f.oldest) { fail Refused.NotForUs("it needs version ${f.oldest} of the system, and this is ${app.system}") }
     f.clone()
 }
 
-/// Whether this one comes after the app, in its number and in its version: who has a newer app from elsewhere keeps it.
+/// Returns whether the release is newer than the installed app, both by number and by version.
 pub fn Release.is_after(r: Release, app: App) -> bool {
     let (there, here) = (Version.of(r.version) ?? return false, Version.of(app.version) ?? return false)
     r.number > app.number && there.is_newer(here)
 }
 
-/// A file that comes in pieces, of which none is kept here: whether it is the one that was signed.
+/// Verifies a download piece by piece, without keeping it in memory.
 pub struct Sum { priv size: u64, priv sha256: str, priv got: u64 = 0, priv hash: std.crypto.Sha256 = std.crypto.Sha256.new() }
 
+/// Starts the verification of this file.
 pub fn File.sum(f: File) -> Sum { Sum { size: f.size, sha256: f.sha256.clone() } }
 
-/// From 0 to 1.
+/// Returns the progress, from 0 to 1.
 pub fn Sum.part(s: Sum) -> f64 { if s.size == 0 { 1.0 } else { s.got.to_f64() / s.size.to_f64() } }
 
-/// Fails at once when there is more than was announced.
+/// Adds a piece. Fails as soon as there is more data than announced.
 pub fn Sum.take(mut s: Sum, piece: [u8]) fails { Refused } {
     if piece.len > s.size - s.got { fail Refused.Damaged }
     s.hash.update(piece)
     s.got += piece.len
 }
 
-/// Once all of it is there.
+/// Ends the verification. Fails if the size or the checksum differs.
 pub fn Sum.finish(mut s: Sum) fails { Refused } {
     let hash = s.hash.finish()
     if s.got != s.size || std.enc.hex_str(hash) != s.sha256 { fail Refused.Damaged }
 }
 
-/// Whether this is the file that was signed, and all of it.
+/// Returns whether the file has this checksum and size.
 pub fn is_whole(file: [u8], sha256: str, size: u64) -> bool {
     let hash = [0u8; 32]
     std.crypto.sha256_into(file, mut hash)

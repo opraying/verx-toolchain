@@ -20,7 +20,7 @@ pub struct Update {
 /// The name of the file at the end of an address.
 fn last_of(url: str) -> str { let parts = url.split("/"); if parts.len() < 4 { "" } else { parts[parts.len() - 1].clone() } }
 
-/// Writes both files into `out` and answers with their paths, the text last: put it on the server last too. What it says is read again as an app would, so what no app takes is not given out.
+/// Writes the guest, a packed copy of it if that is smaller, and the text about them into `out`. Answers with their paths, the text last: put it on the server last too. What it says is read again as an app would, so what no app takes is not given out.
 pub fn give_out(u: Update, seed: [u8; 32], guest: str, out: str) -> Vec<str> needs { std.sys.Fs } fails { Troubles } {
     let name = last_of(u.url)
     if !u.url.starts_with("https://") || name.is_empty() || name.starts_with(".") || name.contains("?") || name.contains("#") || name.ends_with(".wasm") {
@@ -40,15 +40,21 @@ pub fn give_out(u: Update, seed: [u8; 32], guest: str, out: str) -> Vec<str> nee
     let hash = [0u8; 32]
     std.crypto.sha256_into(file, mut hash)
     let wasm = "${name.split(".")[0]}-${u.number}.wasm"
-    let r = guest_release.Release { number: u.number, version: u.version.clone(), app: u.least.clone(), notes: u.notes.clone(), url: "${u.url[0..u.url.len() - name.len()]}$wasm", sha256: std.enc.hex_str(hash), size: file.len() }
+    let folder_url = u.url[0..u.url.len() - name.len()].clone()
+    let packed = std.compress.zstd.compress(file.view_of())
+    let zstd: Option<guest_release.Packed> = if packed.len() < file.len() { .Some(guest_release.Packed { url: "$folder_url$wasm.zst", size: packed.len() }) } else { .None }
+    let r = guest_release.Release { number: u.number, version: u.version.clone(), app: u.least.clone(), notes: u.notes.clone(), url: "$folder_url$wasm", sha256: std.enc.hex_str(hash), size: file.len(), zstd }
     let text = guest_release.publish(seed, u.keys, u.id, r)
     let again = guest_release.read(u.id, "999999.0.0", u.known, text) catch { e => fail one("no app would take this: $e", "Does the file with the keys have \"guest.updates.key\" in it, and all keys after it?") }
     if again.release != r { fail one("the release is not read as it was written", "This is a mistake of verx") }
     folder(out)?
+    let paths = ["$out/$wasm"]
     put("$out/$wasm", file)?
+    if r.zstd is .Some(_) { put("$out/$wasm.zst", packed)?; paths.push("$out/$wasm.zst") }
     put(text_path, std.bytes.of_str(text))?
-    for path in ["$out/$wasm", text_path.clone()] { shown_to_all(path) ?? () }
-    ["$out/$wasm", text_path]
+    paths.push(text_path)
+    for path in paths { shown_to_all(path) ?? () }
+    paths
 }
 
 /// Web servers often run as someone else, and what is copied keeps its mode.

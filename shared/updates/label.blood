@@ -1,28 +1,34 @@
-/// What a folder says of the app in it, where the system has no way of its own to say it: one small file beside the program, which `verx` writes.
+/// The file `updates.json` in the folder of an app. It describes the app on systems that have no format of their own
+/// for this. `verx` writes it.
 namespace updates
 
-/// Its name, at the top of the folder.
+/// The name of the file, at the top of the folder.
 pub const LABEL: str = "updates.json"
 
+/// The content of `updates.json`.
 @derive(Eq, Show)
 pub struct Label {
     pub id: str
     pub version: str
     pub number: u64
-    /// The one platform that it is for, such as `windows-x64`, and the oldest system that it runs on.
+    /// The platform, such as `windows-x64`.
     pub platform: str
+    /// The oldest system version it runs on.
     pub oldest: str
-    /// The file in the folder that is started.
+    /// The file in the folder to start.
     pub program: str
-    /// The key that signs its updates, and where they are.
+    /// The public key that signs the updates.
     pub key: str
+    /// Where the updates are.
     pub url: str
 }
 
+/// Returns the label as JSON.
 pub fn Label.text(l: Label) -> str {
     "{\"format\":1,\"id\":${quoted(l.id)},\"version\":${quoted(l.version)},\"number\":${l.number},\"platform\":${quoted(l.platform)},\"oldest\":${quoted(l.oldest)},\"program\":${quoted(l.program)},\"key\":${quoted(l.key)},\"url\":${quoted(l.url)}}\n"
 }
 
+/// Parses a label. Returns `.None` if the text is not one.
 pub fn Label.of(text: str) -> Option<Label> {
     let v = std.json.Value.parse(text) catch { _ => return .None }
     if number_at(v, "format") != .Some(1) { return .None }

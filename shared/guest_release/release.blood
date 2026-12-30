@@ -24,15 +24,21 @@ pub enum Refused {
     Net(str)
 }
 
-/// `number` only grows, and never stands for two files. `app`: the oldest version of the app that can run it, or nothing.
+/// The same file packed with zstd, and how many bytes that has. What comes out of it is held against the sum of the file.
 @derive(Eq, Show)
-pub struct Release { pub number: u64, pub version: str, pub app: str = "", pub notes: str = "", pub url: str, pub sha256: str, pub size: u64 }
+pub struct Packed { pub url: str, pub size: u64 }
+
+/// `number` only grows, and never stands for two files. `app`: the oldest version of the app that can run it, or nothing.
+/// Apps made before 0.16.0 do not know `zstd` and take the file at `url`, so that one has to be there in any case.
+@derive(Eq, Show)
+pub struct Release { pub number: u64, pub version: str, pub app: str = "", pub notes: str = "", pub url: str, pub sha256: str, pub size: u64, pub zstd: Option<Packed> = .None }
 
 fn q(s: str) -> str { updates.quoted(s) }
 
 /// The text of a release, signed with the last of the keys.
 pub fn publish(seed: [u8; 32], keys: [updates.Handed], id: str, r: Release) -> str {
-    updates.seal(seed, keys, BODY, "{\"format\":1,\"id\":${q(id)},\"number\":${r.number},\"version\":${q(r.version)},\"app\":${q(r.app)},\"notes\":${q(r.notes)},\"url\":${q(r.url)},\"sha256\":${q(r.sha256)},\"size\":${r.size}}")
+    let packed = match r.zstd { .Some(p) => ",\"zstd\":{\"url\":${q(p.url)},\"size\":${p.size}}", .None => "" }
+    updates.seal(seed, keys, BODY, "{\"format\":1,\"id\":${q(id)},\"number\":${r.number},\"version\":${q(r.version)},\"app\":${q(r.app)},\"notes\":${q(r.notes)},\"url\":${q(r.url)},\"sha256\":${q(r.sha256)},\"size\":${r.size}$packed}")
 }
 
 /// A release that is of this app, and the keys that lead to it.
@@ -43,6 +49,7 @@ pub fn read(id: str, version: str, key: str, text: str) -> Read fails { Refused 
     let updates.Opened { body, keys } = updates.open(id, key, BODY, text) catch { e => fail if e is .Unsigned { Refused.Unsigned } else { Refused.Unreadable } }
     let r = release_in(body) ?? fail Refused.Unreadable
     if r.sha256.len() != 64 || !r.url.starts_with("https://") { fail Refused.Unreadable }
+    if r.zstd is .Some(p) && !p.url.starts_with("https://") { fail Refused.Unreadable }
     if !r.app.is_empty() {
         let (least, here) = (updates.Version.of(r.app) ?? fail Refused.Unreadable, updates.Version.of(version) ?? fail Refused.Unreadable)
         if least.is_newer(here) { fail Refused.Later(r.app.clone()) }
@@ -51,5 +58,6 @@ pub fn read(id: str, version: str, key: str, text: str) -> Read fails { Refused 
 }
 
 fn release_in(b: std.json.Value) -> Option<Release> {
-    .Some(Release { number: updates.number_at(b, "number")?, version: updates.text_at(b, "version")?, app: updates.text_at(b, "app")?, notes: updates.text_at(b, "notes")?, url: updates.text_at(b, "url")?, sha256: updates.text_at(b, "sha256")?, size: updates.number_at(b, "size")? })
+    let zstd: Option<Packed> = match b.get_view("zstd") { .Some(z) => .Some(Packed { url: updates.text_at(z, "url")?, size: updates.number_at(z, "size")? }), .None => .None }
+    .Some(Release { number: updates.number_at(b, "number")?, version: updates.text_at(b, "version")?, app: updates.text_at(b, "app")?, notes: updates.text_at(b, "notes")?, url: updates.text_at(b, "url")?, sha256: updates.text_at(b, "sha256")?, size: updates.number_at(b, "size")?, zstd })
 }

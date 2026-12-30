@@ -1,24 +1,25 @@
-/// A text that the maker of an app has signed, and the keys that hand over to each other.
+/// A signed text, with support for replacing the signing key.
 ///
-/// It is one JSON object: `body`, itself JSON and signed letter by letter; `signature`; and `keys`, all keys the app ever had, from the first on, each signed by the one before it.
-/// So an app that knows only an old key learns the present one from any text, also when it missed those between. A guest and an app have the same keys and each a `context` of its own,
-/// which is signed with the body: what is said about the one is worth nothing for the other.
+/// The text is a JSON object with three members: `body`, which is signed byte by byte; `signature`; and `keys`, all
+/// keys the app ever had, each signed by the one before it. An app that knows only an old key can therefore verify
+/// every later text. The signature also covers a `context`, so a text for a guest is not accepted for an app.
 namespace updates
 
 /// Signed together with a key that follows. It is that of the guests, who had it first: the keys that are out stay good.
 const KEY: str = "guest-update-key\0"
-/// A longer text is not read.
+/// Longer texts are refused, in bytes.
 pub const MOST_TEXT: u64 = 262_144
 
-/// Why a text is not believed.
+/// Why a text is not accepted.
 @derive(Eq, Copy, Show)
 pub enum Unsound {
-    /// The signature is not of this app, or of a key that was replaced.
+    /// The signature is not from this app, or from a key that was replaced.
     Unsigned
+    /// The text cannot be parsed.
     Unreadable
 }
 
-/// A key, and what the one before it says to that; nothing for the first.
+/// A public key with the signature of the key before it. The first key has none.
 @derive(Eq, Show)
 pub struct Handed { pub key: str, pub signature: str = "" }
 
@@ -32,13 +33,14 @@ fn is_signed(key: str, context: str, text: str, signature: str) -> bool {
     n == 32 && is_signature(k, after(context, text), s)
 }
 
-/// For whoever publishes: the first key of an app.
+/// Returns the first key of an app, for the publisher.
 pub fn first_key(seed: [u8; 32]) -> Handed { let k = public_key(seed); Handed { key: std.enc.hex_32(k) } }
-/// The key that comes after that of `seed`, announced by it. The id is signed too: apps with one key do not hand over for each other.
+/// Returns the next key, signed by the key of `seed`. The signature covers `id`, so it is valid for this app only.
 pub fn hand_over(seed: [u8; 32], id: str, next: [u8; 32]) -> Handed { let key = std.enc.hex_32(next); Handed { key: key.clone(), signature: signed_by(seed, KEY, "$id\0$key") } }
 
-/// All keys as a text, one in a line with what the one before says to it. There is no secret in it: it belongs beside the sources of the app.
+/// Returns all keys as text, one per line. It contains no secret: keep it with the sources of the app.
 pub fn text_of(keys: [Handed]) -> str { let rows: Vec<str> = []; for k in keys { rows.push("${k.key} ${k.signature}".trim().clone()) }; "${std.text.join(rows, "\n")}\n" }
+/// Parses the text of `text_of`. Returns `.None` if it is invalid.
 pub fn keys_of(text: str) -> Option<Vec<Handed>> {
     let out: Vec<Handed> = []
     for line in text.split("\n") {
@@ -50,7 +52,7 @@ pub fn keys_of(text: str) -> Option<Vec<Handed>> {
     .Some(out)
 }
 
-/// The keys from that of the app to the one that signs now. What stands before that of the app proves nothing and is left out.
+/// Returns the valid chain of keys, from the one built into the app to the current one.
 pub fn reached(id: str, key: str, keys: [Handed]) -> Vec<str> {
     let out: Vec<str> = []
     for k in keys {
@@ -61,11 +63,14 @@ pub fn reached(id: str, key: str, keys: [Handed]) -> Vec<str> {
     out
 }
 
+/// Returns the text as a JSON string.
 pub fn quoted(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }
+/// Returns a text member of a JSON object.
 pub fn text_at(v: std.json.Value, key: str) -> Option<str> { match v.get_view(key) { .Some(.Str { value }) => .Some(value.clone()), _ => .None } }
+/// Returns a number member of a JSON object.
 pub fn number_at(v: std.json.Value, key: str) -> Option<u64> { match v.get_view(key) { .Some(n) => n.as_u64(), .None => .None } }
 
-/// The text, signed with the last of the keys.
+/// Signs `body` with the last of `keys`, and returns the complete text.
 pub fn seal(seed: [u8; 32], keys: [Handed], context: str, body: str) -> str {
     let rows: Vec<str> = []
     for k in keys { rows.push("{\"key\":${quoted(k.key)},\"signature\":${quoted(k.signature)}}") }
@@ -81,10 +86,11 @@ fn handed_in(v: std.json.Value) -> Option<Vec<Handed>> {
     .Some(out)
 }
 
-/// What was signed, and the keys that lead to it, from that of the app on.
+/// A verified body, and the keys that lead to it.
 pub struct Opened { pub body: std.json.Value, pub keys: Vec<str> }
 
-/// `key` is the one that was compiled into the app. The body is of this app and in the first format, or it is not given out.
+/// Verifies a text and returns its body. `key` is the one built into the app. Fails if the signature, the app or the
+/// context does not match.
 pub fn open(id: str, key: str, context: str, text: str) -> Opened fails { Unsound } {
     if text.len() > MOST_TEXT { fail Unsound.Unreadable }
     let v = std.json.Value.parse(text) catch { _ => fail Unsound.Unreadable }

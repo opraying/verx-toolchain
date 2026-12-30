@@ -1,44 +1,50 @@
-/// What an app knows, handed over to a newer version of itself while it runs: field by field, by name and type, so that a form that is half filled in stays when the code around it changes.
+/// Keeps the state of an app when its code is replaced while it runs (hot reload). Fields are matched by name and type,
+/// so a half-filled form survives a change of the code.
 ///
 /// ```blood
 /// @derive(crossing.Keeps)
 /// pub struct Model {
-///     pub form: Form                                       // looked into, if it has `Keeps` too; else it is kept whole, or not at all
-///     @crossing.Keeps(anew: true) pub lists: Book          // begins as `start()` says
+///     pub form: Form                                       // field by field if it has `Keeps` too, otherwise as a whole
+///     @crossing.Keeps(anew: true) pub lists: Book          // starts with the value from `start()`
 /// }
 /// ```
 ///
-/// Every field that is kept has to be `bind.Pack`. What is new in the newer version stays as that made it, and what does not fit is left out and named.
+/// Every field that is kept has to be `bind.Pack`. New fields have the value of the new version. Fields that do not fit
+/// are dropped and reported.
 namespace crossing
 
-/// `name`: the way to the field, `form.age`. `kind`: its type in full, as a sum.
+/// A saved field. `name` is its path, such as `form.age`, and `kind` a hash of its type.
 pub struct Part { pub name: str, pub kind: u64, pub bytes: Vec<u8> }
 
-/// What is taken back, and what became of it.
+/// The result of restoring a state.
 pub struct Fitting {
     parts: Vec<Part>
-    /// Why a part could not be taken, in words.
+    /// Why fields could not be restored.
     pub lost: Vec<str> = []
-    /// Something was taken as far as it goes: it is good, but not exactly what it was.
+    /// A value was restored only in part. It is valid but not identical.
     pub nearly: bool = false
 }
+/// Starts to restore from saved fields.
 pub fn Fitting.of(move parts: Vec<Part>) -> Fitting { Fitting { parts } }
-/// Nothing was lost, and nothing is only nearly the same.
+/// Returns whether everything was restored exactly.
 pub fn Fitting.is_whole(f: Fitting) -> bool { f.lost.is_empty() && !f.nearly }
 
+/// Options of `@crossing.Keeps` on a field.
 pub struct KeepsAttrs {
-    /// It is not kept: what can be had again, or is of no use to a newer version.
+    /// Do not keep the field, because it can be loaded again or is not useful to a new version.
     pub anew: bool = false
 }
+/// A state that can be kept. Derive it.
 @deriver(derive_keeps, attrs: KeepsAttrs, uses: [keep_part, take_part, keep_inside, take_inside])
 pub trait Keeps {
     fn keep(v: Self, at: str, mut to: Vec<Part>)
-    /// `v` is as the newer version begins.
+    /// `v` is the initial state of the new version.
     fn take_back(mut v: Self, at: str, mut from: Fitting)
 }
 
+/// Saves a state.
 pub fn kept<T: Keeps>(v: T) -> Vec<Part> { let out: Vec<Part> = []; Keeps.keep(v, "", mut out); out }
-/// Puts what fits into `v`. The rest of `parts` is lost, and the answer says so.
+/// Restores a state into `v`. The result says what was lost.
 pub fn taken<T: Keeps>(mut v: T, move parts: Vec<Part>) -> Fitting {
     let f = Fitting.of(move parts)
     Keeps.take_back(mut v, "", mut f)
@@ -49,7 +55,7 @@ pub fn taken<T: Keeps>(mut v: T, move parts: Vec<Part>) -> Fitting {
 fn inside(at: str, name: str) -> str { if at.is_empty() { name.clone() } else { "$at.$name" } }
 
 pub fn Fitting.rest(mut f: Fitting) -> Vec<Part> { std.mem.take(mut f.parts) }
-/// The part of this name, which is then no longer among them. For a `Keeps` that is written by hand.
+/// Takes the field with this name out of the saved ones. For your own implementation of `Keeps`.
 pub fn Fitting.part(mut f: Fitting, name: str) -> Option<Part> {
     for i in 0..f.parts.len() { if f.parts[i].name == name { return (try f.parts.remove(i)).ok() } }
     .None
@@ -65,7 +71,7 @@ pub fn Fitting.part(mut f: Fitting, name: str) -> Option<Part> {
     if p.kind != kind { from.lost.push("$name has another type now"); return }
     match unpacked<T>(p.bytes.view_of()) { .Some(x) => v = move x, .None => from.lost.push("$name cannot be read") }
 }
-/// The same for a `Keeps` that is written by hand: nothing if it is not there or cannot be read, and nobody is told.
+/// Like `part`, and decodes the value. Returns `.None` if it is missing or cannot be read, without reporting it.
 pub fn Fitting.value<T: bind.Pack>(mut f: Fitting, name: str) -> Option<T> from {} { let p = f.part(name)?; unpacked<T>(p.bytes.view_of()) }
 fn unpacked<T: bind.Pack>(bytes: [u8]) -> Option<T> from {} {
     let r = (try bind.reader(bytes)).ok()?
@@ -76,6 +82,7 @@ fn unpacked<T: bind.Pack>(bytes: [u8]) -> Option<T> from {} {
 pub fn keep_inside<T: Keeps>(v: T, at: str, name: str, mut to: Vec<Part>) { Keeps.keep(v, inside(at, name), mut to) }
 pub fn take_inside<T: Keeps>(mut v: T, at: str, name: str, mut from: Fitting) { Keeps.take_back(mut v, inside(at, name), mut from) }
 
+/// Implements `@derive(crossing.Keeps)`.
 @budget(max_steps: 20000000)
 pub fn derive_keeps(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)

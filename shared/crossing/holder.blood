@@ -1,18 +1,25 @@
-/// Who has something of which there is only one, such as the microphone, among several who do not know of each other: guests, and the app itself, which is number 0.
+/// Tracks who uses something that only one can use at a time, such as the microphone. Users are guests, by number, and
+/// the app itself with the number 0.
 namespace crossing
 
 priv struct Hold { who: Option<u64> = .None, sent_away: Vec<u64> = [] }
 
+/// The current user of a shared resource.
 pub struct Holder { hold: std.sync.Shared<std.sync.Mutex<Hold>> }
+/// Creates one without a user.
 pub fn Holder.new() -> Holder { Holder { hold: std.sync.Shared.new_mutex<Hold>(Hold {}) } }
+/// Frees it.
 pub fn Holder.release(move h: Holder) { let Holder { hold } = move h; std.sync.Shared.release_mutex(move hold) }
 
+/// Returns whether `who` is the current user.
 pub fn Holder.is_with(h: Holder, who: u64) -> bool { std.sync.Shared.with_mutex<Hold, bool>(h.hold, |mut s: Hold| { s.who == .Some(who) }) }
+/// Returns whether nobody uses it.
 pub fn Holder.is_free(h: Holder) -> bool { std.sync.Shared.with_mutex<Hold, bool>(h.hold, |mut s: Hold| { s.who is .None }) }
-/// From now on it is with `who`, whoever had it.
+/// Makes `who` the current user, even if there is another one.
 pub fn Holder.give(h: Holder, who: u64) { std.sync.Shared.with_mutex<Hold, ()>(h.hold, |mut s: Hold| { s.who = .Some(who); s.sent_away.retain({ w => w != who }) }) }
-/// `who` has it no more, and forgets that it was sent away. Whether it had it.
+/// Ends the use by `who`. Returns whether it was the current user.
 pub fn Holder.leave(h: Holder, who: u64) -> bool { std.sync.Shared.with_mutex<Hold, bool>(h.hold, |mut s: Hold| { let had = s.who == .Some(who); if had { s.who = .None }; s.sent_away.retain({ w => w != who }); had }) }
-/// `who` wanted it, and somebody else has it.
+/// Records that `who` was refused because somebody else uses it.
 pub fn Holder.send_away(h: Holder, who: u64) { std.sync.Shared.with_mutex<Hold, ()>(h.hold, |mut s: Hold| { if !s.sent_away.contains(who) { s.sent_away.push(who) } }) }
+/// Returns whether `who` was refused.
 pub fn Holder.was_sent_away(h: Holder, who: u64) -> bool { std.sync.Shared.with_mutex<Hold, bool>(h.hold, |mut s: Hold| { s.sent_away.contains(who) }) }
