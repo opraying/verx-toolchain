@@ -49,6 +49,8 @@ fn look(p: Project) -> Findings needs { std.sys.Fs } {
     if c.entry.worker is .Some(_) { f.warn("entry", "\"entry.worker\" is not used yet", "verx cannot build for it so far") }
     if c.entry.ssg is .Some(_) && c.entry.web is .None { f.error("entry", "\"entry.ssg\" writes the pages of an app for browsers, and there is no \"entry.web\"", "") }
     if c.app.icon is .Some(icon) { if there(beside(p.folder, icon)) { f.ok("icon", icon) } else { f.error("icon", "\"app.icon\" is $icon, but there is no such file", "") } }
+    if c.web.files is .Some(a) && !there(beside(p.folder, a)) { f.error("web", "\"web.files\" is $a, but there is no such folder", "") }
+    if c.entry.web is .None && (c.web.files is .Some(_) || !c.web.split.is_empty()) { f.warn("web", "there is a \"web\", but no \"entry.web\"", "it says how the app is made for browsers") }
     for a in c.app.assets { if !there(beside(p.folder, a)) { f.error("assets", "\"app.assets\" names $a, but there is no such file", "") } }
     for a in c.server.assets { if !there(beside(p.folder, a)) { f.error("assets", "\"server.assets\" names $a, but there is no such file", "") } }
     for a in c.server.private { if !there(beside(p.folder, "$a/package.blood")) { f.error("server", "\"server.private\" names $a, but there is no package in that folder", "") } }

@@ -61,3 +61,46 @@ sleep 2
 # The button is drawn by the app itself, so it is there only when the app ran.
 grep -q ">More<" page.html || { echo "try_web.sh: the app did not draw its page" >&2; cat chrome.log page.html >&2; exit 1; }
 echo "try_web.sh: the app drew its page in Chrome"
+
+# The same with pages that are written beforehand, and divided by them.
+[ -n "${WRANGLER:-}" ] || exit 0
+mkdir -p cmd/pages site
+echo 'User-agent: *' >site/robots.txt
+cat >cmd/pages/package.blood <<'END'
+/// Writes the page of the app as HTML.
+Package {
+    name: "hello_pages"
+    version: "0.1.0"
+    entry: "hello_pages.main"
+    caps: [.Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "hello" }
+        Dep { name: "ui" }
+        Dep { name: "ui_host" }
+        Dep { name: "ui_html" }
+        Dep { name: "ui_site" }
+    ]
+}
+END
+cat >cmd/pages/main.blood <<'END'
+namespace hello_pages
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let out = std.os.args()[0].clone()
+        let files = ui_html.Files.read((try std.sys.Fs.read_text("$out/f/marks.json")).ok() ?? "") ?? ui_html.Files {}
+        for (url, name) in [("/", "index.html"), ("/about", "about.html")] {
+            let made = ui_site.write<hello.Model, hello.Msg, (), ()>(hello.start(), url, ui_site.Visitor {}, "/", { _act => .None }, .None, "", ui_html.Languages {}, files.clone())
+            let .Some(page) = move made else { return 1 }
+            std.sys.Fs.write("$out/$name", std.bytes.of_str(page.html)) catch { _ => return 1 }
+        }
+        0
+    }
+}
+END
+sed 's|"web": "cmd/web"|"web": "cmd/web", "ssg": "cmd/pages"|; s|  "windows": {|  "web": { "files": "site", "split": ["/", "/about"] },\n  "windows": {|' verx.jsonc >changed && cat changed >verx.jsonc
+sed 's|"cmd/web"\]|"cmd/web", "cmd/pages"]|' workspace.blood >changed && cat changed >workspace.blood
+"$verx" check && "$verx" pack -t web
+grep -q '>More<' "$out/about.html" || bad "the page that was written beforehand has nothing in it"
+[ -s "$out/robots.txt" ] && ls "$out"/f/*/app.0.wasm >/dev/null || bad "a file is missing: $(find "$out" -type f)"
+echo "try_web.sh: pages are written beforehand, and the app is divided by them"

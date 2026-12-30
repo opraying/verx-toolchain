@@ -32,7 +32,13 @@ fn front_page(title: str, marks: [(str, str)]) -> str {
 }
 
 /// For whoever writes the pages, and for blood_app.js, which is the same for every app. `apart`: the files lie in f/MARK. `served`: a server writes the pages.
-fn marks_list(marks: [(str, str)]) -> str { "{\"apart\": true, \"served\": false, \"files\": [${std.text.join(["{\"name\": ${quoted(n)}, \"mark\": ${quoted(k)}, \"parts\": []}" for (n, k) in marks], ", ")}]}\n" }
+/// `parts`: of a file that is divided, which pages have which part, as JSON.
+fn marks_list(marks: [(str, str)], parts: [(str, str)] = []) -> str {
+    let of = [("[]", n.clone()) for (n, _) in marks]
+    for i in 0..of.len() { for (n, said) in parts { if n == of[i].1 { of[i].0 = said.clone() } } }
+    let files = ["{\"name\": ${quoted(marks[i].0)}, \"mark\": ${quoted(marks[i].1)}, \"parts\": ${of[i].0}}" for i in 0..of.len()]
+    "{\"apart\": true, \"served\": false, \"files\": [${std.text.join(files, ", ")}]}\n"
+}
 
 /// What Cloudflare is told about the folder: what may be kept, and that every address is the app's.
 /// `lost`: there is a page for what is not there. Else any address is one of the app, which says it itself.
@@ -77,6 +83,61 @@ fn script(name: str, file_: str, host: str, own: str, work: str) -> Vec<u8> need
     }
 }
 
+struct Divided { files: Vec<(str, Vec<u8>)>, parts: Vec<(str, Vec<(str, Vec<u8>)>)>, said: Vec<(str, str)> }
+
+/// The two Wasm files by the pages of the app: what most pages run stays, and each page has the rest that it runs in a part of its own. Which functions run where, Chrome tells,
+/// in which hosts/web of the framework opens every one of the addresses.
+fn divide(m: Manner, p: Project, host: str, work: str, files: Vec<(str, Vec<u8>)>) -> Divided needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk } fails { Failed } {
+    let program = "${host[0..host.len() - "/hosts/web".len()]}/scripts/web/split.mjs"
+    if !there(program) { fail Failed { text: "\"web.split\" needs $program, which this framework does not have" } }
+    let need = "\"web.split\" needs it to see what each page runs"
+    let node = verx_toolchain.find_js("node") catch { t => fail Failed { text: "${t.what}; $need", hint: t.fix } }
+    let chrome = verx_toolchain.find_chrome() catch { t => fail Failed { text: "${t.what}; $need", hint: t.fix } }
+    let at = "$work/split"
+    let tree = bundles.Tree.new()
+    try {
+        if p.config.web.files is .Some(own) { tree.collect("", beside(whole(p.folder)?, own))? }
+        for (name, b) in files { tree.bytes(name, b.clone())? }
+        tree.text("index.html", front_page(p.config.app.name, []))?
+        if p.config.app.resources is .None { tree.text("assets/$LIST_NAME", "{\"format\":1,\"files\":[]}\n")? }
+    } catch {
+        bundles.Wrong { text } => fail Failed { text }
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
+    }
+    p.add_pictures(mut tree)?
+    try {
+        if there(at) { std.sys.Fs.remove_tree(at)? }
+        tree.write_to(at)?
+        m.step("web: dividing it by ${p.config.web.split.len()} pages or groups of them")
+        let c = std.sys.command(node)
+        c.args = [program, at.clone(), "$work/chrome", "-"]
+        for one in p.config.web.split { c.args.push(one.clone()) }
+        let env = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != "CHROME"]
+        env.push("CHROME=$chrome")
+        c.env = .Some(move env)
+        let told = verx_toolchain.run(c)?
+        for l in told.split("\n") { if !l.trim().is_empty() { m.step("web: ${l.trim()}") } }
+        let parts = std.json.Value.parse(std.sys.Fs.read_text("$at/parts.json")?)?
+        let out = Divided { files: [], parts: [], said: [] }
+        for (name, b) in files {
+            let .Some(of) = parts.get_view(name) else { out.files.push((name.clone(), b.clone())); continue }
+            out.files.push((name.clone(), std.sys.Fs.read("$at/$name")?))
+            out.said.push((name.clone(), "${of.to_owned()}"))
+            let each: Vec<(str, Vec<u8>)> = []
+            let stem = name[0..name.len() - ".wasm".len()]
+            while there("$at/$stem.${each.len()}.wasm") { let n = "$stem.${each.len()}.wasm"; let b = std.sys.Fs.read("$at/$n")?; each.push((n, b)) }
+            out.parts.push((name.clone(), each))
+        }
+        std.sys.Fs.remove_tree(at)?
+        out
+    } catch {
+        std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
+        bundles.Wrong { text } => fail Failed { text }
+        verx_toolchain.Trouble { what, fix } => fail Failed { text: what, hint: fix }
+        _ => fail Failed { text: "$at/parts.json is not as split.mjs writes it" }
+    }
+}
+
 fn pages_in(folder: str, mut out: Vec<str>) needs { std.sys.Fs } {
     for e in std.sys.Fs.list(folder) catch { _ => return } {
         if e.kind is .Dir { pages_in("$folder/${e.name}", mut out) } else if e.name.ends_with(".html") { out.push("$folder/${e.name}") }
@@ -89,24 +150,26 @@ fn write_pages(m: Manner, p: Project, home: str, start: str, to: str) needs { st
     let package = package_in(at)
     if package.is_empty() { fail Failed { text: "\"entry.ssg\" is $start, but there is no package in that folder" } }
     m.step("web: writing the pages with $package")
+    // Where ui_site has the answers that several pages share. An empty folder is no file that somebody gives out.
+    std.sys.Fs.make_dir_all("$to/said") catch { e => fail unwritten(e) }
     let c = std.sys.command(verx_toolchain.find_blood() catch { t => fail trouble(t) })
-    c.args = ["run", package.clone(), "--", whole(to)?]
+    c.args = ["run", at.clone(), "--", whole(to)?]
     c.cwd = home.clone()
     let _ = verx_toolchain.run(c) catch { t => fail trouble(t) }
     let all: Vec<str> = []
     pages_in(to, mut all)
     for path in all {
-        // Else it would name files that are not there, and stay as it was written.
+        // It runs all the same, with the files at the top of the folder. But those a browser has to ask for each time.
         let text = std.sys.Fs.read_text(path) catch { _ => fail Failed { text: "$path is no text" } }
-        if text.contains("ui_web.js") && !text.contains("/f/") { fail Failed { text: "${path[to.len() + 1..path.len()]} does not name the files of the app", hint: "give ui_site.write its files: ui_html.Files.read of f/marks.json in the folder" } }
+        if text.contains("ui_web.js") && !text.contains("/f/") { m.step("web: ${path[to.len() + 1..path.len()]} names files that no browser keeps; give ui_site.write its files, as f/marks.json says them") }
     }
     // index.html was there before.
     if all.len() < 2 { fail Failed { text: "$package has written no page into the folder that it was given" } }
     m.step("web: ${all.len()} pages")
 }
 
-/// `host`: who gives the folder out, if it wants something said in files of its own. `written`: with the pages that are written beforehand.
-fn pack_web(m: Manner, p: Project, format: Option<str>, host: Option<str>, out: str, written: bool = true) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk } fails { Failed } {
+/// `host`: who gives the folder out, if it wants something said in files of its own. `finished`: with the pages that are written beforehand, and divided. While somebody works on it that takes too long.
+fn pack_web(m: Manner, p: Project, format: Option<str>, host: Option<str>, out: str, finished: bool = true) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk } fails { Failed } {
     if format is .Some(f) && f != "folder" { fail Failed { text: "verx cannot make \"$f\" for web", hint: "it makes folder", usage: true } }
     let cloudflare = match host { .None => false, .Some(h) => if h == "cloudflare" { true } else { fail Failed { text: "verx has nothing to say to \"$h\"", hint: "--for takes cloudflare; for any other host leave it out", usage: true } } }
     let start = p.config.entry.web.clone() ?? fail Failed { text: "the app has no entry for web", hint: "name the folder of the package that runs in a browser in \"entry.web\"", usage: true }
@@ -119,30 +182,40 @@ fn pack_web(m: Manner, p: Project, format: Option<str>, host: Option<str>, out: 
     suits(home)?
     let ours = web_host(home)?
     let work = "$folder/.verx/web"
+    let divides = finished && !p.config.web.split.is_empty()
     m.step("web: making app.wasm of $package")
-    let made = try { verx_guest.make_web(home, [package, "web_kit"], guest_tools()?, "$work/wasm")? } catch {
+    let made = try { verx_guest.make_web(home, [package, "web_kit"], guest_tools()?, "$work/wasm", !divides)? } catch {
         verx_guest.Troubles { all } => fail troubles(all)
         Failed { text, hint, usage } => fail Failed { text, hint, usage }
     }
     let files: Vec<(str, Vec<u8>)> = []
     for i in 0..2 { files.push((["app.wasm", "web_kit.wasm"][i].clone(), made[i].clone())) }
-    let marks: Vec<(str, str)> = [(n.clone(), mark_of(b.view_of())) for (n, b) in files]
     let tree = bundles.Tree.new()
+    let (marks, parts, said): (Vec<(str, str)>, Vec<(str, Vec<(str, Vec<u8>)>)>, Vec<(str, str)>) = ([], [], [])
     try {
+        if p.config.web.files is .Some(own) { tree.collect("", beside(folder, own))? }
         for (name, file_) in SCRIPTS {
             let b = script(name, file_, ours, "$at/own.ts", work)?
             if name == "embed" { tree.bytes(file_, b)?; continue }
-            marks.push((file_.clone(), mark_of(b.view_of())))
             files.push((file_.clone(), b))
         }
+        if divides {
+            let d = divide(m, p, ours, work, files)?
+            files = d.files.clone()
+            parts = d.parts.clone()
+            said = d.said.clone()
+        }
+        // Only now they are as they stay.
+        for (n, b) in files { marks.push((n.clone(), mark_of(b.view_of()))) }
         for i in 0..files.len() {
             let (name, b) = (files[i].0.clone(), files[i].1.clone())
             m.step("web: $name, ${b.len()} bytes")
             // Once more without its mark, for pages of others that blood_app.js puts the app into.
             tree.bytes(name, b.clone())?
             tree.bytes("f/${marks[i].1}/$name", b)?
+            for (of, each) in parts { if of == name { for (n, part) in each { tree.bytes(n, part.clone())?; tree.bytes("f/${marks[i].1}/$n", part.clone())? } } }
         }
-        tree.text("f/marks.json", marks_list(marks.view_of()))?
+        tree.text("f/marks.json", marks_list(marks.view_of(), said.view_of()))?
         tree.text("index.html", front_page(p.config.app.name, marks.view_of()))?
         if p.config.app.resources is .None { tree.text("assets/$LIST_NAME", "{\"format\":1,\"files\":[]}\n")? }
     } catch {
@@ -165,10 +238,11 @@ fn pack_web(m: Manner, p: Project, format: Option<str>, host: Option<str>, out: 
         Failed { text, hint, usage } => fail Failed { text, hint, usage }
     }
     tree.write_to(next) catch { w => fail wrong(w) }
-    if written && p.config.entry.ssg is .Some(pages) { write_pages(m, p, home, pages, next)? }
+    if finished && p.config.entry.ssg is .Some(pages) { write_pages(m, p, home, pages, next)? }
     try {
         if cloudflare {
             for (name, text) in for_cloudflare(p.config.app.slug, there("$next/404.html")) {
+                if name != "_headers" && there("$next/$name") { fail Failed { text: "the files of the app have a $name, and verx writes one too", hint: "leave out one of them: --for cloudflare, or the file" } }
                 // What the app says there itself comes after, and can take back what ours say.
                 let own = if name == "_headers" && there("$next/$name") { "\n${std.sys.Fs.read_text("$next/$name")?}" } else { "" }
                 std.sys.Fs.write("$next/$name", std.bytes.of_str("$text$own"))?
@@ -180,6 +254,7 @@ fn pack_web(m: Manner, p: Project, format: Option<str>, host: Option<str>, out: 
         std.sys.Fs.rename(next, to)?
     } catch {
         std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
         std.Malformed { .. } => fail Failed { text: "_headers of the pages is no text" }
     }
     to

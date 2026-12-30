@@ -1,11 +1,12 @@
 /// The Wasm of an app for a browser. It has an engine of its own, so nothing of the interpreter is in it, and what counts is how much goes over the line.
 namespace verx_guest
 
-/// For a browser: without names for people, and with one for each global. Where Wasm cannot wait, hosts/web/ui keeps the globals and puts them back, and finds them as rest.g0, rest.g1…
-fn for_browser(d: [u8]) -> Vec<u8> fails { Damaged } {
+/// For a browser: without names for people, and with one for each global if `named`. Where Wasm cannot wait, hosts/web/ui keeps the globals and puts them back, and finds them as rest.g0, rest.g1…
+/// What divides it by the pages of the app gives them these names itself.
+fn for_browser(d: [u8], named: bool = true) -> Vec<u8> fails { Damaged } {
     let all = sections(d)?
     let globals = 0u64
-    for s in all { if s.kind == 6u8 { let at = s.body; globals = number(d, mut at)? } }
+    if named { for s in all { if s.kind == 6u8 { let at = s.body; globals = number(d, mut at)? } } }
     let out: Vec<u8> = []
     out.push_bytes(d[0..HEAD])
     let given = false
@@ -35,7 +36,7 @@ fn for_browser(d: [u8]) -> Vec<u8> fails { Damaged } {
 }
 
 /// Compiles each of these packages, all in one workspace. Answers the files in the same order.
-pub fn make_web(workspace: str, packages: [str], tools: Tools, work: str) -> Vec<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Troubles } {
+pub fn make_web(workspace: str, packages: [str], tools: Tools, work: str, named: bool = true) -> Vec<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Troubles } {
     let known = Known.load(workspace, tools.blood, [p.clone() for p in packages]) catch { t => fail Troubles { all: [t] } }
     let plan = Plan { guest: verx_config.Guest { modules: [], check: .None, needs: [], releases: .None, updates: .None }, name: "web", workspace: workspace.clone(), out: work.clone(), app: workspace.clone() }
     folder(work)?
@@ -48,7 +49,7 @@ pub fn make_web(workspace: str, packages: [str], tools: Tools, work: str) -> Vec
         let done = run(plan, tools, ["build", package.clone(), "--cdylib", "--target", "wasm32-unknown-unknown", "--symbols", "--opt=z", "-o", symbols.clone()], linker_for(tools, hosts, "$work/$package")?)?
         if !is_well(done) { fail refused(known, package, done.stdout) }
         let whole = std.sys.Fs.read(symbols) catch { e => fail disk(symbols, e) }
-        out.push(for_browser(whole.view_of()) catch { _ => fail one("what Blood made of $package is no Wasm that is understood here", "Is ${tools.wasm_ld} the linker that this Blood wants?") })
+        out.push(for_browser(whole.view_of(), named) catch { _ => fail one("what Blood made of $package is no Wasm that is understood here", "Is ${tools.wasm_ld} the linker that this Blood wants?") })
     }
     out
 }

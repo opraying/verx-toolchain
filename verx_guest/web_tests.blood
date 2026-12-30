@@ -14,5 +14,7 @@ test "for a browser names go and each global gets one" {
     let at = all[2].body
     assert number(out.view_of(), mut at)? == 3
     assert std.text.from_utf8_lossy(out.view_of()).contains("rest.g1")
+    let plain = for_browser(made.view_of(), false)?
+    assert plain.len() == made.len() - 7 && plain[..] == made[0..made.len() - 7]
     assert (try for_browser(made[0..13])) is .Err
 }

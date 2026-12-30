@@ -36,6 +36,7 @@ For Linux verx uses zig, which has the C library of every Linux in it. What an a
 
 | When | What | How |
 | --- | --- | --- |
+| 2026-12-30 | web divided and with its pages as HTML, on macOS | the website of verx with `web.split`, `web.files` and `entry.ssg`: 681 pages in 7 minutes. In `wrangler dev` on this Mac Chrome opened all 679 of its map, and each began with the parts that it needs; an address without a page is 404. Not put online, and not tried on Linux and Windows, where Chrome and node are looked for in other places |
 | 2026-12-30 | `verx dev -t web` on macOS | what `verx new` makes, in Chrome: a changed word was on the page after 9 and 15 s, a mistake left the page from before, Ctrl-C ended it. It does not keep what the app had in it |
 | 2026-12-30 | verx 0.14.1 as everybody gets it | `released.yml` on GitHub's macos-15, ubuntu-24.04, ubuntu-24.04-arm and windows-2025, as for 0.14.0, with the framework's tag v0.14.1; the screenshots of all four were right |
 | 2026-12-30 | web on Cloudflare | what `verx new` makes, with `--for cloudflare` of 0.14.1 and `wrangler deploy`: opened in Chrome at the front page and at a deep address, and clicked; files in `f/` are kept, `f/marks.json` is not, and a file that is not there is 404. With 0.14.0 the folder `.wrangler`, which names the account, went online too |

@@ -177,6 +177,23 @@ pub fn find_js(name: str) -> str needs { Machine } fails { Trouble } {
     fail Trouble { what: "$name is neither on PATH nor in ~/.$name/bin", fix: "Install it, or name the program with $variable." }
 }
 
+/// Chrome, or what is made of the same: CHROME names it, or it is where its installer puts it.
+pub fn find_chrome() -> str needs { Machine } fails { Trouble } {
+    let host = Machine.host()
+    if Machine.variable("CHROME") is .Some(path) {
+        if is_file(path) { return path }
+        fail Trouble { what: "CHROME is $path, and there is no such file", fix: "Correct CHROME or unset it." }
+    }
+    let all: Vec<str> = []
+    match host.system {
+        .MacOs => { for top in ["", home() ?? ""] { for n in ["Google Chrome", "Chromium"] { all.push("$top/Applications/$n.app/Contents/MacOS/$n") } } }
+        .Windows => { for v in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] { if Machine.variable(v) is .Some(top) { all.push(host.join(top, "Google/Chrome/Application/chrome.exe")) } } }
+        .Linux => { for dir in on_path() { for n in ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"] { all.push(host.join(dir, n)) } } }
+    }
+    for path in all { if is_file(path) { return path.clone() } }
+    fail Trouble { what: "Chrome is not here", fix: "Install it, or name the program with CHROME." }
+}
+
 fn home() -> Option<str> needs { Machine } { Machine.variable(if Machine.host().system is .Windows { "USERPROFILE" } else { "HOME" }) }
 
 /// The folder in which verx keeps what it installs.

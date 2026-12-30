@@ -172,6 +172,22 @@
         }
       }
     },
+    "web": {
+      "type": "object",
+      "description": "The app in a browser, whose package is entry.web.",
+      "additionalProperties": false,
+      "properties": {
+        "files": {
+          "type": "string",
+          "description": "A folder whose files are given out beside the app as they are, such as robots.txt. Programs that write pages find them too."
+        },
+        "split": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^/" },
+          "description": "Addresses of the app by which its Wasm is divided, so that each page loads first what it needs. Name one of each kind that somebody opens directly, or several with commas between that share a part. Packing then needs node and Chrome."
+        }
+      }
+    },
     "capabilities": {
       "type": "object",
       "description": "Cross-platform OS permissions and capability usage reasons.",

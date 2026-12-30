@@ -53,3 +53,8 @@ fn wrangler_of(lost: bool) -> str { for (name, text) in for_cloudflare("my-app",
 test "an address without a file is the app's own, unless a page was written for what is not there" {
     assert wrangler_of(false).contains("\"single-page-application\"") && wrangler_of(true).contains("\"404-page\"") && std.json.Value.parse(wrangler_of(true))?.is_object()
 }
+
+test "the list of the files says which pages have which part of one that is divided" {
+    let list = marks_list([("app.wasm", "a1"), ("work.js", "d4")], [("app.wasm", "[{\"pages\":[\"/a\"],\"mark\":\"p0\"}]")])
+    assert std.json.Value.parse(list)?.is_object() && list.contains("\"mark\": \"a1\", \"parts\": [{\"pages\":[\"/a\"],\"mark\":\"p0\"}]}") && list.contains("\"mark\": \"d4\", \"parts\": []}")
+}

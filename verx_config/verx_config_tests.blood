@@ -205,3 +205,12 @@ test "the place of a text, for what is found wrong later" {
     let text = "{\n  \"a\": \"x.Y\", // \"guest\": \"x.Y\"\n  \"guest\": {\n    \"services\": [\"x.Y\"] }\n}"
     assert place_of(text, "guest", "x.Y") == .Some("line 4, column 18") && place_of(text, "guest", "x.Z") is .None
 }
+
+fn on_web(what: str) -> str { "{ \"schema_version\": 1, \"app\": { \"name\": \"Notes\", \"id\": \"org.example.notes\" }, \"web\": $what }" }
+
+test "the pages by which an app for browsers is divided are addresses, each named once" {
+    let w = read(on_web("{ \"files\": \"site\", \"split\": [\"/\", \"/docs/a,/docs/b\"] }"))?.web
+    assert w.files == .Some("site") && w.split.len() == 2 && w.split[1] == "/docs/a,/docs/b"
+    assert says(on_web("{ \"split\": [\"docs\"] }"), ["web.split", "no address"]) && says(on_web("{ \"split\": [\"/a\", \"/b,/a\"] }"), ["twice"])
+    assert says(on_web("{ \"split\": [\"/a,\"] }"), ["no address"]) && says(on_web("{ \"entry\": \"cmd/web\" }"), ["entry.web"])
+}

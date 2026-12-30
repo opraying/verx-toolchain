@@ -48,6 +48,14 @@ pub struct Entry {
     pub server: Option<str>
 }
 
+/// The app in a browser.
+pub struct Web {
+    /// A folder whose files are given out beside the app, as they are.
+    pub files: Option<str>
+    /// Addresses of the app by which its Wasm is divided. Some with commas between have one part together.
+    pub split: Vec<str>
+}
+
 /// What the server of an app needs around it. It has no value of a secret, only the names.
 pub struct Server {
     /// Variables for running it here, where the environment does not have them.
@@ -186,6 +194,7 @@ pub struct Config {
     pub linux: Linux
     pub windows: Windows
     pub server: Server
+    pub web: Web
     pub variants: Vec<Variant>
 }
 
@@ -199,7 +208,7 @@ const NO_JS: str = "there are no targets for JavaScript any more; the part of th
 /// Reads the text of `verx.jsonc`.
 pub fn read(text: str) -> Config fails { Wrong } {
     let t = Table.of(parse(text)?, "")?
-    t.only(["$$schema", "schema_version", "app", "entry", "capabilities", "guest", "apple", "android", "linux", "windows", "server", "variant"], [Gone { key: "js", why: NO_JS }, Gone { key: "web", why: "for browsers there is only \"entry.web\", the folder of the package that runs there" }])?
+    t.only(["$$schema", "schema_version", "app", "entry", "capabilities", "guest", "apple", "android", "linux", "windows", "server", "web", "variant"], [Gone { key: "js", why: NO_JS }])?
     if !t.has("schema_version") { fail wrong("\"schema_version\" is missing; it is 1") }
     let schema = t.whole("schema_version", 1)?
     if schema != 1 { fail wrong("\"schema_version\" is $schema, but this verx only knows 1") }
@@ -214,6 +223,7 @@ pub fn read(text: str) -> Config fails { Wrong } {
     Config {
         capabilities: capabilities_of(t.table("capabilities")?)?
         apple: apple_of(t.table("apple")?)?
+        web: web_of(t.table("web")?)?
         linux: linux_of(t.table("linux")?, app.id)?
         windows: windows_of(t.table("windows")?)?
         variants: variants_of(t.table("variant")?)?
@@ -352,6 +362,18 @@ fn is_variable(s: str) -> bool {
 }
 
 /// Whoever writes a value for a secret here has given it away, so what is wrong is said without it.
+fn web_of(t: Table) -> Web fails { Wrong } {
+    t.only(["files", "split"], [Gone { key: "entry", why: "the folder of the package that runs in a browser is \"entry.web\"" }])?
+    let split = t.texts("split")?
+    let had: Vec<str> = []
+    for one in split { for at in one.split(",") {
+        if !at.starts_with("/") || at.contains(" ") || at.contains("?") || at.contains("#") { fail wrong("\"web.split\" names \"$at\", which is no address in the app, such as /docs/start") }
+        if had.contains(at) { fail wrong("\"web.split\" names $at twice") }
+        had.push(at.clone())
+    } }
+    Web { files: t.path("files")?, split }
+}
+
 fn server_of(t: Table) -> Server fails { Wrong } {
     t.only(["env", "secrets", "formats", "assets", "private", "hosts"])?
     if t.find("secrets") is .Some(.Object { .. }) { fail wrong("\"server.secrets\" is a list of names, [\"NOTES_KEY\"]: a value does not belong in this file, only in the environment") }
