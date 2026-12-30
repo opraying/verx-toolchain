@@ -16,6 +16,7 @@ cd hello
 verx run                # opens it
 verx dev                # opens it, and again after every change
 verx pack               # makes what you give to others
+verx pack -t web        # the same app for browsers, a folder to put online
 ```
 
 `verx doctor` says what a system still needs before you can build for it, and `verx --help` lists the rest.
