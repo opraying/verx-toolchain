@@ -1,0 +1,107 @@
+namespace verx
+
+// Small files, with no more than their heads.
+
+fn a_box(name: [u8], body: Vec<u8>) -> Vec<u8> { joined([high(body.len() + 8, 4), name.to_vec(), body.clone()]) }
+
+fn zeros(n: u64) -> Vec<u8> { [0u8 for _ in 0..n] }
+
+fn mvhd(scale: u64, length: u64, long: bool = false) -> Vec<u8> {
+    a_box(b"mvhd", if long { joined([[1, 0, 0, 0], zeros(16), high(scale, 4), high(length, 8), zeros(80)]) } else { joined([zeros(12), high(scale, 4), high(length, 4), zeros(80)]) })
+}
+
+/// `turned`: as a phone writes it that was held upright.
+fn track(kind: [u8], packed: [u8], w: u64 = 0, h: u64 = 0, turned: bool = false, long: bool = false) -> Vec<u8> {
+    let matrix = if turned { joined([high(0, 4), high(65536, 4), zeros(28)]) } else { joined([high(65536, 4), zeros(32)]) }
+    let head = a_box(b"tkhd", joined([[if long { 1 } else { 0 }, 0, 0, 7], zeros(if long { 48 } else { 36 }), matrix, high(w * 65536, 4), high(h * 65536, 4)]))
+    let how = a_box(b"stsd", joined([high(0, 4), high(1, 4), a_box(packed, zeros(20))]))
+    a_box(b"trak", joined([head, a_box(b"mdia", joined([a_box(b"hdlr", joined([zeros(8), kind.to_vec(), zeros(13)])), a_box(b"minf", a_box(b"stbl", how))]))]))
+}
+
+const FTYP: [u8; 16] = [0, 0, 0, 16, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0]
+
+fn mp4(inside: Vec<Vec<u8>>, late: bool = false) -> Vec<u8> {
+    let (moov, data) = (a_box(b"moov", joined(inside)), a_box(b"mdat", zeros(40)))
+    if late { joined([FTYP.to_vec(), data, moov]) } else { joined([FTYP.to_vec(), moov, data]) }
+}
+
+fn film(w: u64 = 1280, h: u64 = 720) -> Vec<u8> { mp4([mvhd(1000, 12400), track(b"vide", b"avc1", w, h), track(b"soun", b"mp4a")]) }
+
+fn song() -> Vec<u8> { mp4([mvhd(44100, 35280), track(b"soun", b"mp4a")]) }
+
+fn wav(millis: u64, how: u64 = 1) -> Vec<u8> {
+    let data = zeros(millis * 8)
+    joined([b"RIFF".to_vec(), low(data.len() + 36, 4), b"WAVEfmt ".to_vec(), low(16, 4), low(how, 2), low(1, 2), low(8000, 4), low(8000, 4), low(1, 2), low(8, 2), b"data".to_vec(), low(data.len(), 4), data])
+}
+
+/// 128 kbit and 44100 points: 417 bytes each.
+fn mp3(pieces: u64, before: Vec<u8> = []) -> Vec<u8> {
+    let all: Vec<Vec<u8>> = [before.clone()]
+    for _ in 0..pieces { all.push(joined([[255, 251, 144, 0], zeros(413)])) }
+    joined(all)
+}
+
+/// What is read from such a file, or what is said against it.
+fn medium_said(name: str, b: Vec<u8>) -> str {
+    provide { std.sys.MemFs } {
+        try {
+            lay_file("/m/$name", b)
+            let m = medium_of("/m", "art", name, name.split(".")[1], false)?
+            "${m.width} × ${m.height}, ${in_seconds(m.millis)}${std.text.join(["; ${r.0}" for r in m.remarks], "")}"
+        } catch { Failed { text, .. } => text, std.sys.IoError { path, .. } => path }
+    }
+}
+
+test "how large a film is, and how long films and sounds are" {
+    assert medium_said("a.mp4", film()) == "1280 × 720, 12.4"
+    assert medium_said("a.mp4", mp4([mvhd(600, 1200, true), track(b"vide", b"avc1", 1920, 1080, true, true)])) == "1080 × 1920, 2.0"
+    assert medium_said("a.m4a", song()) == "0 × 0, 0.8" && medium_said("a.wav", wav(1250)) == "0 × 0, 1.25"
+    // 100 pieces of 1152 points, whatever stands before them.
+    for before in [zeros(0), joined([b"ID3".to_vec(), [4, 0, 0, 0, 0, 1, 72], zeros(200)])] { assert medium_said("a.mp3", mp3(100, before)).starts_with("0 × 0, 2.6") }
+    // One whose pieces differ says how many there are.
+    let table = joined([[255, 251, 144, 0], zeros(32), b"Xing".to_vec(), high(1, 4), high(1000, 4), zeros(369)])
+    assert medium_said("a.mp3", mp3(3, table)) == "0 × 0, 26.122"
+    assert in_seconds(5) == "0.005" && in_seconds(61000) == "61.0"
+}
+
+test "what not every system plays, or not at once, is said and taken" {
+    assert medium_said("a.mp4", mp4([mvhd(1, 2), track(b"vide", b"hvc1", 4, 2)])).contains("; art/a.mp4 has pictures of the kind \"hvc1\"")
+    assert medium_said("a.mp4", mp4([mvhd(1, 2), track(b"vide", b"avc1", 4, 2)], true)).contains("says at its end")
+    assert medium_said("a.m4a", mp4([mvhd(1, 2), track(b"soun", b"alac")])).contains("sound of the kind \"alac\"")
+    assert medium_said("a.wav", wav(140000)).contains("is a WAV of 1 MiB") && !medium_said("a.wav", wav(100)).contains(";")
+}
+
+test "a film or sound that is none, or says too little, is refused" {
+    assert medium_said("a.mp4", song()).contains("has no pictures") && medium_said("a.m4a", film()).contains("has pictures")
+    assert medium_said("a.mp4", film(0, 5)).contains("0 × 5") && medium_said("a.mp4", mp4([mvhd(1000, 0), track(b"vide", b"avc1", 4, 2)])).contains("how long")
+    for (name, b) in [("a.mp4", png(4, 4)), ("a.m4a", []), ("a.mp3", zeros(3000)), ("a.wav", film()), ("a.wav", wav(10, 85))] { assert medium_said(name, b).contains("or it is damaged") }
+    assert says_all(against([("a.mov", film())]), ["art/a.mov", ".mov is not taken", "MP4"])
+    assert says_all(against([("a.png", png(4, 4)), ("A.mp4", film())]), ["art/a.png", "art/A.mp4"])
+}
+
+test "a film or sound that is cut off or changed anywhere is refused or read, and nothing worse" {
+    let dice = std.rand.seeded(20261231)
+    for (name, whole) in [("a.mp4", film()), ("a.m4a", song()), ("a.wav", wav(9)), ("a.mp3", mp3(3))] {
+        for n in 0..whole.len() { if n % 3 == 0 { let _ = medium_said(name, whole[0..n].to_vec()) } }
+        for _ in 0..600 {
+            let other = whole.clone()
+            for _ in 0..1 + dice.below(4) { other[dice.below(other.len())] = dice.below(256).to_u8() }
+            let _ = medium_said(name, other)
+        }
+    }
+}
+
+test "films and sounds are in the code, the list and the app" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let p = drawn_app([("logo.png", png(24, 24)), ("clips/intro.mp4", film()), ("ding.m4a", song())])?
+        let done = p.renew(QUIET, true)?
+        let code = std.sys.Fs.read_text("/w/apps/demo/art/assets.blood")?
+        assert code.contains("pub const clips_intro: ui_host.FilmAsset = ui_host.FilmAsset { name: \"clips/intro.mp4\", width: 1280.0, height: 720.0, seconds: 12.4 }\n")
+        assert code.contains("pub const ding: ui_host.SoundAsset = ui_host.SoundAsset { name: \"ding.m4a\", seconds: 0.8 }\n")
+        let sum = std.enc.hex_str(std.crypto.sha256(song()))
+        assert done.list.contains("{\"name\":\"ding.m4a\",\"kind\":\"sound\",\"seconds\":0.8,\"path\":\"ding.m4a\",\"size\":${song().len()},\"sha256\":\"$sum\"}")
+        let tree = files_of(p, .None)?
+        assert [i.path.clone() for i in tree.items()] == ["assets/logo.png", "assets/clips/intro.mp4", "assets/ding.m4a", "assets/assets.json"]
+        assert (p.resources(false)? ?? { assert false; return }).with_media() == "1 pictures, 1 film, 1 sound"
+    }
+}

@@ -1,4 +1,4 @@
-/// The pictures and fonts of an app: the folder that `app.resources` names. It gets a package with their names and sizes, for the code, and the
+/// The pictures, fonts, films and sounds of an app: the folder that `app.resources` names. It gets a package with their names and sizes, for the code, and the
 /// app gets the files and a list of them, for `ui_host.Assets`.
 namespace verx
 
@@ -122,7 +122,7 @@ fn look_into(shown: str, ending: str, b: [u8]) -> (PictureKind, u64, u64) fails 
     (kind, width, height)
 }
 
-fn no_picture(shown: str) -> Failed { Failed { text: "$shown is no picture that verx knows: PNG, JPEG, WebP or GIF, and no font: TTF or OTF", hint: "move other files out of \"app.resources\", and name them in \"app.assets\", which are copied as they are" } }
+fn no_picture(shown: str) -> Failed { Failed { text: "$shown is no picture that verx knows: PNG, JPEG, WebP or GIF, and no font: TTF or OTF, no film: MP4, and no sound: M4A, MP3 or WAV", hint: "move other files out of \"app.resources\", and name them in \"app.assets\", which are copied as they are" } }
 
 // Names.
 
@@ -165,7 +165,7 @@ struct PictureFile { path: str, stem: str, ending: str, scale: u64, kind: Pictur
 struct Picture { name: str, constant: str, width: u64, height: u64, files: Vec<PictureFile> }
 
 /// What is in the folder: `folder` is where it is, `shown` how verx.jsonc names it, `sources` what the package has to be.
-struct Resources { folder: str, shown: str, package: str, pictures: Vec<Picture>, families: Vec<Family>, sources: Vec<(str, str)> }
+struct Resources { folder: str, shown: str, package: str, pictures: Vec<Picture>, families: Vec<Family>, media: Vec<Medium>, sources: Vec<(str, str)> }
 
 /// The files below `at`, as paths from `top`. What nobody sees and what is of Blood is left out.
 fn files_below(top: str, shown: str, at: str, mut out: Vec<str>) needs { std.sys.Fs } fails { Failed } {
@@ -183,7 +183,7 @@ fn files_below(top: str, shown: str, at: str, mut out: Vec<str>) needs { std.sys
 }
 
 /// What a file in the folder is.
-enum Taken { Picture(PictureFile), Font(FontFile) }
+enum Taken { Picture(PictureFile), Font(FontFile), Medium(Medium) }
 
 fn read_picture(top: str, shown: str, path: str, hashed: bool) -> Taken needs { std.sys.Fs } fails { Failed } {
     let name = file_name(path)
@@ -192,7 +192,9 @@ fn read_picture(top: str, shown: str, path: str, hashed: bool) -> Taken needs { 
     let low = std.text.ascii_lower_str(ending)
     let said = "$shown/$path"
     if low == "svg" || low == "svgz" || low == "pdf" { fail Failed { text: "$said: SVG and PDF are not taken yet", hint: "give it as PNG or WebP, with @2x and @3x beside it" } }
+    if is_other_medium(low) { fail Failed { text: "$said: a .$low is not taken, because not every system plays it", hint: "write a film as MP4 with H.264 and AAC, and a sound as M4A, MP3 or WAV" } }
     let bytes = try {
+        if is_medium(low) { return .Medium(medium_of(top, shown, path, low, hashed)?) }
         if std.sys.Fs.stat("$top/$path")?.len > LARGEST_PICTURE {
             if kind_named(low) is .None && !is_font(low) { fail no_picture(said) }
             fail Failed { text: "$said is larger than 64 MiB", hint: "make it smaller" }
@@ -229,16 +231,17 @@ fn picture_of(shown: str, move files: Vec<PictureFile>) -> Picture fails { Faile
 
 fn two_of(shown: str, a: str, b: str, constant: str) -> Failed { Failed { text: "$shown/$a and $shown/$b would both be \"$constant\" in the code", hint: "rename one of them" } }
 
-/// All pictures and fonts below a folder, by their names.
-fn pictures_in(top: str, shown: str, hashed: bool) -> (Vec<Picture>, Vec<Family>) needs { std.sys.Fs } fails { Failed } {
+/// All that is below a folder, by the names.
+fn pictures_in(top: str, shown: str, hashed: bool) -> (Vec<Picture>, Vec<Family>, Vec<Medium>) needs { std.sys.Fs } fails { Failed } {
     let paths: Vec<str> = []
     files_below(top, shown, "", mut paths)?
     let files: Vec<PictureFile> = []
     let fonts: Vec<FontFile> = []
+    let media: Vec<Medium> = []
     // Refuses names that some system cannot have.
     let tree = bundles.Tree.new()
     for path in paths {
-        match read_picture(top, shown, path, hashed)? { .Picture(p) => files.push(p.clone()), .Font(f) => fonts.push(f.clone()) }
+        match read_picture(top, shown, path, hashed)? { .Picture(p) => files.push(p.clone()), .Font(f) => fonts.push(f.clone()), .Medium(m) => media.push(m.clone()) }
         try { tree.file("$PICTURES/$path", "$top/$path")? } catch { w => fail wrong(w) }
     }
     files.sort_by(|a, b| if a.stem != b.stem { a.stem.cmp(b.stem) } else if a.scale != b.scale { a.scale.cmp(b.scale) } else { a.path.cmp(b.path) })
@@ -256,8 +259,16 @@ fn pictures_in(top: str, shown: str, hashed: bool) -> (Vec<Picture>, Vec<Family>
     }
     out.sort_by(|a, b| a.name.cmp(b.name))
     let families = families_of(shown, move fonts)?
-    for f in families { if had.lookup_str(f.constant) is .Some(other) { fail two_of(shown, other, f.files[0].path, f.constant) } }
-    (move out, move families)
+    for f in families {
+        if had.lookup_str(f.constant) is .Some(other) { fail two_of(shown, other, f.files[0].path, f.constant) }
+        had.insert(f.constant.clone(), f.files[0].path.clone())
+    }
+    media.sort_by(|a, b| a.name.cmp(b.name))
+    for m in media {
+        if had.lookup_str(m.constant) is .Some(other) { fail two_of(shown, other, m.name, m.constant) }
+        had.insert(m.constant.clone(), m.name.clone())
+    }
+    (move out, move families, move media)
 }
 
 // What is written.
@@ -265,10 +276,11 @@ fn pictures_in(top: str, shown: str, hashed: bool) -> (Vec<Picture>, Vec<Family>
 /// A text in the source of Blood, where $$ begins what is put in.
 fn in_source(s: str) -> str { quoted(s).replace("$$", "$$$$") }
 
-fn picture_sources(package: str, shown: str, pictures: [Picture], families: [Family]) -> Vec<(str, str)> {
+fn picture_sources(package: str, shown: str, pictures: [Picture], families: [Family], media: [Medium]) -> Vec<(str, str)> {
     let first = "${BY_VERX}from the pictures in $shown, see \"app.resources\" in verx.jsonc. Never by hand: verx build writes it anew."
     let rows = ["pub const ${p.constant}: ui_host.Asset = ui_host.Asset { name: ${in_source(p.name)}, width: ${p.width}.0, height: ${p.height}.0 }\n" for p in pictures]
     for f in families { rows.push("pub const ${f.constant}: ui_host.Typeface = ui_host.Typeface { family: ${in_source(f.name)} }\n") }
+    for m in media { rows.push(m.in_code()) }
     [
         ("package.blood", "$first
 Package {
@@ -289,6 +301,7 @@ fn Resources.list(r: Resources) -> str {
         rows.push("{\"name\":${quoted(p.name)},\"kind\":\"image\",\"width\":${p.width},\"height\":${p.height},\"scales\":[${std.text.join(scales, ",")}]}")
     }
     for f in r.families { rows.push(f.in_list()) }
+    for m in r.media { rows.push(m.in_list()) }
     "{\"format\":1,\"files\":[${std.text.join(rows, ",")}]}\n"
 }
 
@@ -332,12 +345,20 @@ fn Project.resources(p: Project, hashed: bool) -> Option<Resources> needs { std.
     let text = std.sys.Fs.read_text(list) catch { _ => fail Failed { text: "$list cannot be read as text" } }
     let members = members_in(text) ?? fail Failed { text: "verx does not find the members in $list", hint: "it has to say members: [\"…\"], and among them \"$at\"" }
     if !covers(members, at) { fail Failed { text: "the folder of the pictures, $at, is no member of $list", hint: "add \"$at\" to its members: it is the package $package" } }
-    let (pictures, families) = pictures_in(folder, shown, hashed)?
-    let sources = picture_sources(package, shown, pictures, families)
-    .Some(Resources { folder, shown, package, pictures: move pictures, families: move families, sources: move sources })
+    let (pictures, families, media) = pictures_in(folder, shown, hashed)?
+    let sources = picture_sources(package, shown, pictures, families, media)
+    .Some(Resources { folder, shown, package, pictures: move pictures, families: move families, media: move media, sources: move sources })
 }
 
 fn Resources.counted(r: Resources) -> str { "${r.pictures.len()} pictures${if r.families.is_empty() { "" } else { " and the fonts ${std.text.join([f.name.clone() for f in r.families], ", ")}" }}" }
+
+fn some(n: u64, what: str) -> str { "$n $what${if n == 1 { "" } else { "s" }}" }
+
+fn Resources.with_media(r: Resources) -> str {
+    let films = [m.name.clone() for m in r.media if m.kind == .Film].len()
+    let sounds = r.media.len() - films
+    "${r.counted()}${if films > 0 { ", ${some(films, "film")}" } else { "" }}${if sounds > 0 { ", ${some(sounds, "sound")}" } else { "" }}"
+}
 
 /// The files of the package that are not as they have to be. One that verx did not write is refused.
 fn Resources.old(r: Resources) -> Vec<(str, str)> needs { std.sys.Fs } fails { Failed } {
@@ -346,7 +367,7 @@ fn Resources.old(r: Resources) -> Vec<(str, str)> needs { std.sys.Fs } fails { F
         let path = "${r.folder}/$name"
         if !there(path) { out.push((path, text.clone())); continue }
         let now = std.sys.Fs.read_text(path) catch { std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind }), std.Malformed { .. } => "" }
-        if !now.starts_with(BY_VERX) { fail Failed { text: "${r.shown}/$name is there, and verx did not write it", hint: "the folder in \"app.resources\" is for pictures and fonts only: take another one" } }
+        if !now.starts_with(BY_VERX) { fail Failed { text: "${r.shown}/$name is there, and verx did not write it", hint: "the folder in \"app.resources\" is for pictures, fonts, films and sounds only: take another one" } }
         // Git writes other ends of lines on Windows.
         if now.replace("\r\n", "\n") != text { out.push((path, text.clone())) }
     }
@@ -364,7 +385,7 @@ fn Project.renew(p: Project, m: Manner, hashed: bool = false) -> Renewed needs {
         try { std.sys.Fs.write_atomic(path, text)? } catch { e => fail unwritten(e) }
         out.written.push(path.clone())
     }
-    if !out.written.is_empty() { m.step("${r.shown}: ${r.package} is written anew, with ${r.counted()}; commit it") }
+    if !out.written.is_empty() { m.step("${r.shown}: ${r.package} is written anew, with ${r.with_media()}; commit it") }
     out
 }
 
@@ -376,7 +397,11 @@ fn Findings.pictures(mut f: Findings, p: Project) needs { std.sys.Fs } {
     try {
         if p.resources(false)? is .Some(r) {
             let old = r.old()?
-            if old.is_empty() { f.ok("resources", "${r.shown}: ${r.counted()}, in the code ${r.package}") }
+            if old.is_empty() { f.ok("resources", "${r.shown}: ${r.with_media()}, in the code ${r.package}") }
+            for m in r.media {
+                for (text, hint) in m.remarks { f.warn("resources", text, hint) }
+                if p.config.entry.web is .Some(_) && m.size > LARGEST_AT_CLOUDFLARE { f.warn("resources", "${r.shown}/${m.name} has ${in_mib(m.size)}, and Cloudflare takes files of 25 MiB at most", "for that host make it smaller, or give the app its address on a server") }
+            }
             for (path, _) in old { f.error("resources", "${r.shown}/${file_name(path)} is not up to date with the pictures", "verx build writes it anew; commit it") }
         }
     } catch { e => f.error("resources", e.text, e.hint) }
@@ -388,6 +413,7 @@ fn Project.add_pictures(p: Project, mut to: bundles.Tree, under: str = "assets/"
         try {
             for one in r.pictures { for f in one.files { to.file("$under${f.path}", "${r.folder}/${f.path}")? } }
             for one in r.families { for f in one.files { to.file("$under${f.path}", "${r.folder}/${f.path}")? } }
+            for m in r.media { to.file("$under${m.name}", "${r.folder}/${m.name}")? }
             to.text("${under}$LIST_NAME", r.list())?
         } catch { w => fail wrong(w) }
     }
