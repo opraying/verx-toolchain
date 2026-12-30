@@ -1,4 +1,4 @@
-# Whether the release that everybody gets works: on fresh machines, with the installer that is in it and nothing else. That verx.app gives out the same is a job of its own.
+# Whether the release that everybody gets works: on fresh machines, with the line that verx.app tells people to use and nothing else. Whether it gives out both installers is a job of its own.
 name: released
 on:
   workflow_dispatch:
@@ -33,14 +33,14 @@ jobs:
       - if: runner.os != 'Windows'
         run: |
           set -o pipefail
-          curl -fsSL https://github.com/opraying/verx-toolchain/releases/latest/download/install.sh | VERX_YES=1 sh
+          curl -fsSL https://verx.app/install.sh | VERX_YES=1 sh
           echo "$HOME/.verx/bin" >>"$GITHUB_PATH"
           echo "$HOME/.blood/bin" >>"$GITHUB_PATH"
       - if: runner.os == 'Windows'
         shell: pwsh
         env: { VERX_YES: "1" }
         run: |
-          irm https://github.com/opraying/verx-toolchain/releases/latest/download/install.ps1 | iex
+          irm https://verx.app/install.ps1 | iex
           "$env:LOCALAPPDATA\Programs\verx", "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
       # What verx doctor asks for on a Linux.
       - if: runner.os == 'Linux'

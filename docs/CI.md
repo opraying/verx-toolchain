@@ -5,7 +5,7 @@ One workflow in the repository of your app builds it for all systems at once, ea
 | Targets | Machine |
 | --- | --- |
 | macos-arm64, macos-x64, ios-arm64, ios-sim-arm64 | macos-26, or ubuntu-24.04 if `apple-sdks` is given |
-| linux-x64, android-arm64 | ubuntu-24.04 |
+| linux-x64, android-arm64, web | ubuntu-24.04 |
 | linux-arm64 | ubuntu-24.04-arm |
 | windows-x64, windows-arm64 | windows-2025 |
 

@@ -54,7 +54,7 @@ jobs:
               if test("^(macos|ios)") then (if $sdks == "" then "macos-26" else "ubuntu-24.04" end)
               elif test("^windows") then "windows-2025"
               elif . == "linux-arm64" then "ubuntu-24.04-arm"
-              elif test("^(linux|android|server)") then "ubuntu-24.04"
+              elif test("^(linux|android|server|web$)") then "ubuntu-24.04"
               else error("no machine is known for the target " + .) end)}]
             | if length == 0 then error("targets is empty") else . end')"
           echo "jobs=$jobs" >>"$GITHUB_OUTPUT"
@@ -134,6 +134,8 @@ jobs:
           # An artifact keeps neither links nor what may be run, and an .app has both.
           cd "$RUNNER_TEMP/packed"
           find . -name '*.app' -type d -prune | while IFS= read -r app; do tar -czf "$app-$TARGET.tar.gz" -C "$(dirname "$app")" "$(basename "$app")" && rm -rf "$app"; done
+          # And what belongs to a page is one thing.
+          if [ "$TARGET" = web ]; then for d in web/*/; do d="$(basename "$d")"; tar -czf "$d-web.tar.gz" -C "web/$d" . && rm -rf "web/$d"; done; fi
           find . -type f | xargs -I{} ls -l "{}"
       - uses: actions/upload-artifact@v7
         with:

@@ -87,7 +87,7 @@ jobs:
       - uses: ./setup
         with:
           from: ${{ github.workspace }}/dist
-          targets: ${{ matrix.targets }}
+          targets: ${{ matrix.targets }},web
       - run: verx doctor || true
       - run: verx pack -t "${{ matrix.targets }}" -o "$RUNNER_TEMP/packed" && find "$RUNNER_TEMP/packed" -type f | head -20
         working-directory: trial/ci

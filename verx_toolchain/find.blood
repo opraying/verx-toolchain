@@ -115,7 +115,9 @@ pub fn major_version(said: str) -> Option<u64> {
 fn at_least(path: str, name: str, least: u64) needs { Machine } fails { Trouble } {
     let said = Machine.says([path.clone(), "--version"]) ?? (fail Trouble { what: "$path does not run", fix: "Install LLVM again, or name another $name with VERX_${std.text.upper(name.replace("-", "_").replace(".", "_"))}." })
     let has = major_version(said) ?? 0
-    if has < least { fail Trouble { what: "$path is version $has, and $least or newer is needed", fix: "Install a newer LLVM; VERX_LLVM_BIN names the folder with it." } }
+    // What a Linux calls clang may be the old one again.
+    let how = if Machine.host().system is .Linux { "" } else { ": ${llvm_from()}" }
+    if has < least { fail Trouble { what: "$path is version $has, and $least or newer is needed", fix: "Install a newer LLVM$how. VERX_LLVM_BIN names the folder with it." } }
 }
 
 /// The clang that reads what Blood writes for another system.

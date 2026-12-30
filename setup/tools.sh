@@ -36,4 +36,23 @@ if [ "$WINAPPSDK" = true ] && wants windows; then
   accepted "the Windows App SDK"
   verx sdk install winappsdk --arch "$(archs windows)" --accept-license
 fi
+# What Blood writes for browsers on a Mac and on Windows wants a newer linker than these machines have. Linux has it above.
+if wants web && [ "$SYSTEM" = macOS ]; then
+  brew install --quiet lld
+  echo "BLOOD_WASM_LD=$(brew --prefix lld)/bin/wasm-ld" >>"$GITHUB_ENV"
+  "$(brew --prefix lld)/bin/wasm-ld" --version
+fi
+if wants web && [ "$SYSTEM" = Windows ]; then
+  lld=23.1.7
+  name="clang+llvm-$lld-x86_64-pc-windows-msvc.tar.zst"
+  at="$(cygpath -u "$RUNNER_TEMP")/verx-lld"
+  mkdir -p "$at"
+  curl -fsSL --retry 3 -o "$at/llvm.tar.zst" "https://github.com/llvm/llvm-project/releases/download/llvmorg-$lld/${name/+/%2B}"
+  echo "525654af41500b4ead89a02f1657d23fc1351ffb3950a936155fd19bf77c5322  $at/llvm.tar.zst" | sha256sum -c -
+  # Only the linker: the clang of the machine stays the one that is used.
+  /c/Windows/System32/tar.exe -xf "$(cygpath -w "$at/llvm.tar.zst")" -C "$(cygpath -w "$at")" --strip-components 2 '*/bin/wasm-ld.exe' '*/bin/lld.exe'
+  rm "$at/llvm.tar.zst"
+  "$at/wasm-ld.exe" --version
+  echo "BLOOD_WASM_LD=$(cygpath -m "$at/wasm-ld.exe")" >>"$GITHUB_ENV"
+fi
 verx --version
