@@ -19,6 +19,12 @@ test "a page asks for the newest, a missing file of the app is one, and any othe
         }
         let wasm = shown(folder, "/f/ab/app.wasm", "3")
         assert wasm.status == 200 && wasm.content_type == "application/wasm" && wasm.body.as_bytes() == [1u8, 2u8]
+        // A film is asked for in parts.
+        std.sys.Fs.make_dir_all("/w/a/web/notes/assets")?
+        std.sys.Fs.write("/w/a/web/notes/assets/a.mp4", [1u8, 2u8, 3u8, 4u8])?
+        let part = shown(folder, "/assets/a.mp4", "3", "bytes=1-2")
+        assert part.status == 206 && part.content_type == "video/mp4" && part.body.as_bytes() == [2u8, 3u8]
+        assert shown(folder, "/assets/a.mp4", "3", "bytes=9-").status == 416 && shown(folder, "/assets/a.mp4", "3").body.as_bytes().len() == 4
         assert shown(folder, "/f/cd/app.wasm", "3").status == 404 && shown(folder, "/../secret", "3").status == 404
     }
 }
