@@ -33,6 +33,8 @@ fn Project.extensions(p: Project, t: verx_toolchain.Target) -> Vec<Project> {
         one.config.apple.macos.entitlements = bundles.merged(flags(["com.apple.security.app-sandbox"]), e.entitlements)
         one.config.apple.macos.info_plist = e.info_plist.clone()
         one.config.apple.macos.info_plist_merge = .None
+        // That of the app is for its id alone.
+        one.config.apple.macos.provisionprofile = .None
         out.push(one)
     }
     out

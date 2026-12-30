@@ -54,7 +54,7 @@ fn look(p: Project) -> Findings needs { std.sys.Fs } {
     for a in c.app.assets { if !there(beside(p.folder, a)) { f.error("assets", "\"app.assets\" names $a, but there is no such file", "") } }
     for a in c.server.assets { if !there(beside(p.folder, a)) { f.error("assets", "\"server.assets\" names $a, but there is no such file", "") } }
     for a in c.server.private { if !there(beside(p.folder, "$a/package.blood")) { f.error("server", "\"server.private\" names $a, but there is no package in that folder", "") } }
-    for (key, path) in [("apple.macos.info_plist_merge", or(c.apple.macos.info_plist_merge, "")), ("apple.ios.info_plist_merge", or(c.apple.ios.info_plist_merge, "")), ("apple.ios.mobileprovision", or(c.apple.ios.mobileprovision, ""))] {
+    for (key, path) in [("apple.macos.info_plist_merge", or(c.apple.macos.info_plist_merge, "")), ("apple.macos.provisionprofile", or(c.apple.macos.provisionprofile, "")), ("apple.ios.info_plist_merge", or(c.apple.ios.info_plist_merge, "")), ("apple.ios.mobileprovision", or(c.apple.ios.mobileprovision, ""))] {
         if !path.is_empty() && !there(beside(p.folder, path)) { f.error("apple", "\"$key\" is $path, but there is no such file", "") }
     }
     look_at_extensions(mut f, p)

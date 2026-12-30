@@ -113,6 +113,8 @@ pub struct Macos {
     pub entitlements: std.json.Value
     pub info_plist: std.json.Value
     pub info_plist_merge: Option<str>
+    /// The provisioning profile, which only some entitlements need.
+    pub provisionprofile: Option<str>
 }
 
 pub struct Ios {
@@ -506,7 +508,7 @@ fn no_nulls(v: std.json.Value, at: str) fails { Wrong } {
 fn apple_of(t: Table) -> Apple fails { Wrong } {
     t.only(["team_id", "signing", "prebuilt_assets_car", "privacy", "groups", "extensions", "macos", "ios"])?
     let m = t.table("macos")?
-    m.only(["min_os", "category", "formats", "hardened_runtime", "notarize", "entitlements", "info_plist", "info_plist_merge"])?
+    m.only(["min_os", "category", "formats", "hardened_runtime", "notarize", "entitlements", "info_plist", "info_plist_merge", "provisionprofile"])?
     let i = t.table("ios")?
     i.only(["min_os", "formats", "devices", "orientations", "multiple_scenes", "entitlements", "info_plist", "info_plist_merge", "mobileprovision"], [Gone { key: "scene_delegate", why: "the app says so itself" }])?
     Apple {
@@ -525,6 +527,7 @@ fn apple_of(t: Table) -> Apple fails { Wrong } {
             entitlements: m.any("entitlements")?
             info_plist: m.any("info_plist")?
             info_plist_merge: m.path("info_plist_merge")?
+            provisionprofile: m.path("provisionprofile")?
         }
         ios: Ios {
             min_os: i.system("min_os", IOS)?

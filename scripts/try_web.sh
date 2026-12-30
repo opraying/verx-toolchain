@@ -63,7 +63,6 @@ grep -q ">More<" page.html || { echo "try_web.sh: the app did not draw its page"
 echo "try_web.sh: the app drew its page in Chrome"
 
 # The same with pages that are written beforehand, and divided by them.
-[ -n "${WRANGLER:-}" ] || exit 0
 mkdir -p cmd/pages site
 echo 'User-agent: *' >site/robots.txt
 cat >cmd/pages/package.blood <<'END'

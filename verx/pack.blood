@@ -115,9 +115,10 @@ fn apple_app(p: Project, b: Built, guests: Option<verx_guest.Made>, move profile
         let files = files_of(p, guests)?
         files.bytes("PrivacyInfo.xcprivacy", move privacy)?
         let inside = p.extension is .Some(_)
-        let app = bundles.AppleApp { ending: if inside { ".appex" } else { ".app" }, name: if inside { c.app.slug.clone() } else { c.app.name.clone() }, slug: c.app.slug.clone(), program: .File { path: b.program.clone() }, info: said, icon: move icon, files: move files, frameworks: bundles.Tree.new() }
         let more: Option<bundles.Source> = match move profile { .Some(data) => .Some(.Bytes { data }), .None => .None }
-        if phone { (move app).phone(bundles.PhoneParts { profile: move more })? } else { (move app).mac()? }
+        let (for_phone, for_mac): (Option<bundles.Source>, Option<bundles.Source>) = if phone { (move more, .None) } else { (.None, move more) }
+        let app = bundles.AppleApp { ending: if inside { ".appex" } else { ".app" }, name: if inside { c.app.slug.clone() } else { c.app.name.clone() }, slug: c.app.slug.clone(), program: .File { path: b.program.clone() }, info: said, icon: move icon, files: move files, frameworks: bundles.Tree.new(), mac_profile: move for_mac }
+        if phone { (move app).phone(bundles.PhoneParts { profile: move for_phone })? } else { (move app).mac()? }
     } catch {
         bundles.Wrong { text } => fail Failed { text }
         Failed { text, hint, usage } => fail Failed { text, hint, usage }
@@ -131,6 +132,9 @@ fn pack_apple(m: Manner, p: Project, b: Built, inside: Vec<(Project, Built)>, gu
     let made: Vec<str> = []
     try {
         let Signer { identity, rights, profile, by_codesign } = signer_of(p, b.target, p.papers(), seconds_now())?
+        if verx_config.allowed(c.capabilities.allow, []).push && !has_push(rights) {
+            m.step("${b.target.name()}: signed without the right to push, which only an app with a certificate and a provisioning profile can have${if b.target is .IosSimArm64 { "; xcrun simctl push reaches a simulator all the same" } else { "" }}")
+        }
         let who = match identity { .Some(i) => " as ${i.name()}", .None => "" }
         let stamps = wants_stamp(identity)
         let parts = bundles.Tree.new()

@@ -39,9 +39,10 @@ fn signer_of(p: Project, t: verx_toolchain.Target, given: Papers, now: i64) -> S
     let own = with_groups(if phone { c.apple.ios.entitlements } else { c.apple.macos.entitlements }, c.apple.groups)
     // A simulator takes no other signature.
     if t is .IosSimArm64 { return Signer { rights: rights_of(p, own, false)? } }
-    let profile = if !phone { "" } else if given.profile.is_empty() { match c.apple.ios.mobileprovision { .Some(name) => beside(p.folder, name), .None => "" } } else { given.profile.clone() }
+    let push = verx_config.allowed(c.capabilities.allow, []).push
+    let profile = if !phone { match c.apple.macos.provisionprofile { .Some(name) => beside(p.folder, name), .None => "" } } else if given.profile.is_empty() { match c.apple.ios.mobileprovision { .Some(name) => beside(p.folder, name), .None => "" } } else { given.profile.clone() }
     let asked = c.apple.signing.clone()
-    if asked == "adhoc" && given.name_nobody() && profile.is_empty() { return Signer { rights: rights_of(p, own, false)? } }
+    if asked == "adhoc" && given.name_nobody() && (profile.is_empty() || !phone) { return Signer { rights: rights_of(p, own, false)? } }
 
     // Files come before the keychain, as they did when there was no other way.
     if !given.keychain.is_empty() && given.certificate.is_empty() && given.key.is_empty() && given.p12.is_empty() { return codesign_signer(p, t, given, profile, own, now)? }
@@ -49,17 +50,44 @@ fn signer_of(p: Project, t: verx_toolchain.Target, given: Papers, now: i64) -> S
     if asked != "adhoc" && asked != "auto" && !who.name().starts_with(asked) { fail Failed { text: "\"apple.signing\" is \"$asked\", and the certificate is \"${who.name()}\"" } }
     let team = who.team() ?? ""
     if !c.apple.team_id.is_empty() && c.apple.team_id != team { fail Failed { text: "\"apple.team_id\" is ${c.apple.team_id}, and the certificate is ${if team.is_empty() { "of no team" } else { "of the team $team" }}" } }
-    if !phone { return Signer { identity: .Some(who), rights: rights_of(p, own, false)? } }
+    if !phone && profile.is_empty() {
+        if push { fail no_push_profile(t) }
+        return Signer { identity: .Some(who), rights: rights_of(p, own, false)? }
+    }
 
     if profile.is_empty() { fail no_profile(p, t) }
-    let bytes = read_named(profile, given.names_profile(p))?
+    let bytes = read_named(profile, if phone { given.names_profile(p) } else { "\"apple.macos.provisionprofile\"" })?
     let wanted = if own is .Object { .. } { listed_value(own)? } else { plist.dict([]) }
-    let xml = try { signing.device_rights(plist.read_profile(bytes)?, who, c.app.id, wanted, now)? } catch {
+    let xml = try {
+        let read = plist.read_profile(bytes)?
+        if push { with_push(mut wanted, read, phone)? }
+        signing.device_rights(read, who, c.app.id, wanted, now, !phone)?
+    } catch {
+        Failed { text, hint, usage } => fail Failed { text, hint, usage }
         plist.BadPlist { why } => fail Failed { text: "the provisioning profile: $why" }
         signing.SignError { why, .. } => fail Failed { text: why }
     }
     Signer { identity: .Some(who), rights: [signing.Rights { path: "", xml }], profile: .Some(bytes) }
 }
+
+/// The right to messages from Apple's server. In the word for the Mac Apple put its own name.
+const PUSH_PHONE: str = "aps-environment"
+const PUSH_MAC: str = "com.apple.developer.aps-environment"
+
+/// Whether an app reaches the server for trying or the one for everybody is in the profile: development for one from Xcode's list of devices, production for one that is given out.
+fn with_push(mut wanted: plist.Value, profile: plist.Profile, phone: bool) fails { Failed } {
+    let key: str = if phone { PUSH_PHONE } else { PUSH_MAC }
+    let value = profile.entitlements.text_at(key) ?? fail Failed { text: "\"capabilities.allow\" has \"push\", and the provisioning profile \"${profile.name}\" does not allow it", hint: "at developer.apple.com turn on Push Notifications for the app id ${profile.app_id}, make the profile again and download it. An app that only shows notices of its own needs no \"push\"" }
+    // Who wrote a value into verx.jsonc means it.
+    if wanted.at(key) is .None { plist.merge(mut wanted, plist.dict([(key, .Text(value))])) }
+}
+
+fn has_push(rights: Vec<signing.Rights>) -> bool {
+    for r in rights { if r.path.is_empty() { if (try plist.read(r.xml)).ok() is .Some(v) { return v.at(PUSH_PHONE) is .Some(_) || v.at(PUSH_MAC) is .Some(_) } } }
+    false
+}
+
+fn no_push_profile(t: verx_toolchain.Target) -> Failed { Failed { text: "${t.name()}: \"capabilities.allow\" has \"push\", and macOS starts such an app only with a provisioning profile", hint: "make one for the app id at developer.apple.com, with Push Notifications turned on, and name it in \"apple.macos.provisionprofile\"" } }
 
 fn no_profile(p: Project, t: verx_toolchain.Target) -> Failed { Failed { text: "${t.name()}: there is no provisioning profile${if p.extension is .Some(e) { " for the extension \"${e.key}\"" } else { "" }}, and no iPhone takes the app without one", hint: "name it in \"${p.profile_key()}\" or ${p.profile_variable()}" } }
 
@@ -68,16 +96,22 @@ fn Papers.names_profile(given: Papers, p: Project) -> str { if given.profile.is_
 /// For an identity in the keychain. `auto` is the certificate that the profile names first.
 fn codesign_signer(p: Project, t: verx_toolchain.Target, given: Papers, profile: str, own: std.json.Value, now: i64) -> Signer needs { std.sys.Fs } fails { Failed } {
     let auto = given.keychain == "auto"
+    let phone = t.family() is .Ios
+    let push = verx_config.allowed(p.config.capabilities.allow, []).push
     if !(t.family() is .Ios) {
         if auto { fail Failed { text: "${t.name()}: VERX_APPLE_SIGN_IDENTITY is \"auto\", which takes the certificate from a provisioning profile, and an app for the Mac has none", hint: "name the identity, such as \"Developer ID Application\"" } }
-        return Signer { rights: rights_of(p, own, false)?, by_codesign: given.keychain.clone() }
+        if profile.is_empty() {
+            if push { fail no_push_profile(t) }
+            return Signer { rights: rights_of(p, own, false)?, by_codesign: given.keychain.clone() }
+        }
     }
     if profile.is_empty() { fail no_profile(p, t) }
-    let bytes = read_named(profile, given.names_profile(p))?
+    let bytes = read_named(profile, if phone { given.names_profile(p) } else { "\"apple.macos.provisionprofile\"" })?
     let wanted = if own is .Object { .. } { listed_value(own)? } else { plist.dict([]) }
     try {
         let read = plist.read_profile(bytes)?
-        let xml = signing.profile_rights(read, p.config.app.id, wanted, now)?
+        if push { with_push(mut wanted, read, phone)? }
+        let xml = signing.profile_rights(read, p.config.app.id, wanted, now, !phone)?
         if auto && read.certificates.is_empty() { fail Failed { text: "the provisioning profile \"${read.name}\" names no certificate" } }
         Signer { rights: [signing.Rights { path: "", xml }], profile: .Some(bytes), by_codesign: if auto { std.enc.hex_str(std.crypto.sha1(read.certificates[0])) } else { given.keychain.clone() } }
     } catch {
