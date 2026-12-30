@@ -15,6 +15,7 @@ verx new hello          # a repository with a new app and the framework in it
 cd hello
 verx run                # opens it
 verx dev                # opens it, and again after every change
+verx dev -t web         # the same in a browser
 verx pack               # makes what you give to others
 verx pack -t web        # the same app for browsers, a folder to put online
 ```

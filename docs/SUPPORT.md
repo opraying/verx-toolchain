@@ -36,6 +36,8 @@ For Linux verx uses zig, which has the C library of every Linux in it. What an a
 
 | When | What | How |
 | --- | --- | --- |
+| 2026-12-30 | `verx dev -t web` on macOS | what `verx new` makes, in Chrome: a changed word was on the page after 9 and 15 s, a mistake left the page from before, Ctrl-C ended it. It does not keep what the app had in it |
+| 2026-12-30 | verx 0.14.1 as everybody gets it | `released.yml` on GitHub's macos-15, ubuntu-24.04, ubuntu-24.04-arm and windows-2025, as for 0.14.0, with the framework's tag v0.14.1; the screenshots of all four were right |
 | 2026-12-30 | web on Cloudflare | what `verx new` makes, with `--for cloudflare` of 0.14.1 and `wrangler deploy`: opened in Chrome at the front page and at a deep address, and clicked; files in `f/` are kept, `f/marks.json` is not, and a file that is not there is 404. With 0.14.0 the folder `.wrangler`, which names the account, went online too |
 | 2026-12-30 | verx 0.14.0 as everybody gets it | `released.yml` on GitHub's macos-15, ubuntu-24.04, ubuntu-24.04-arm and windows-2025, none with Blood before: the line that verx.app names, `verx new` with the framework's tag v0.14.0, `verx pack`, `verx run`; the open window was right on the screenshots of all four |
 | 2026-12-30 | web on macOS, 0.14.0 | the program of the release on this Mac, with `--release` too: opened in Chrome and clicked, the numbers were right and the console was empty. Not put online |

@@ -5,7 +5,7 @@ namespace verx
 struct DevArgs {
     place: Place
     common: Common
-    @cli.Command(short: "t", value_name: "TARGET", help: "One system (default: this one), or server for the server of the app")
+    @cli.Command(short: "t", value_name: "TARGET", help: "One system (default: this one), web for browsers, or server for the server of the app")
     target: Option<str>
     @cli.Command(short: "d", value_name: "ID", help: "Which simulator, iPhone or iPad, by its id or name (default: one that is on)")
     device: Option<str>
@@ -15,6 +15,8 @@ struct DevArgs {
     once: bool
     @cli.Command(help: "Only make it, and open nothing")
     no_run: bool
+    @cli.Command(value_name: "PORT", help: "With -t web: where browsers find it (default: 8700, or another if that is taken)")
+    port: Option<u16>
     @cli.Command(positional: true, value_name: "WORD", help: "Words for the app, after --")
     words: Vec<str>
 }
@@ -86,9 +88,11 @@ fn Held.follow(mut held: Held, near: Near, changed: [str], mut fresh: Vec<Fresh>
     }
 }
 
-fn dev(m: Manner, o: DevArgs) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
+fn dev(m: Manner, o: DevArgs) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
     let asked = asked_of(o.target)?
+    if asked.web && asked.apps.is_empty() && asked.servers.is_empty() && asked.hosts.is_empty() { return dev_web(m, o)? }
     asked.no_web()?
+    if o.port is .Some(_) { fail Failed { text: "--port is for -t web", usage: true } }
     let server = !asked.servers.is_empty() || !asked.hosts.is_empty()
     let to_phone = asked.apps.len() == 1 && asked.apps[0] is .IosArm64 && verx_toolchain.Machine.host().system is .MacOs
     let t = if server { server_here(asked)? } else if to_phone { verx_toolchain.Target.IosArm64 } else { opens_here(asked.apps)? }

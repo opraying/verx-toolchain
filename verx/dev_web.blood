@@ -1,0 +1,123 @@
+/// `verx dev -t web`: gives the folder that `verx pack -t web` makes to browsers of this machine, and makes it anew after a change.
+namespace verx
+
+const DEV_PORT: u16 = 8700
+
+/// What a page asks for, twice a second, to see whether it is still the newest.
+const NEWEST: str = "/.verx/now"
+
+/// In the page only while one works on it. It has the number of its own making: what was made while it loaded is seen too. A server that is gone is waited for.
+fn renewing(page: str, now: str) -> str {
+    let script = "<script>setInterval(async () => { try { const now = await (await fetch('$NEWEST', { cache: 'no-store' })).text(); if (/^[0-9]+$/.test(now) && now !== '$now') location.reload() } catch {} }, 500)</script>\n"
+    page.replace("</html>", "$script</html>")
+}
+
+/// By the end of the name. A browser takes a script and Wasm only as what they are.
+fn kind_of_file(name: str) -> str {
+    let parts = name.split(".")
+    match parts[parts.len() - 1] {
+        "html" => "text/html; charset=utf-8"
+        "js" => "text/javascript"
+        "json" => "application/json"
+        "wasm" => "application/wasm"
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "webp" => "image/webp"
+        "gif" => "image/gif"
+        "svg" => "image/svg+xml"
+        _ => "application/octet-stream"
+    }
+}
+
+/// The file for an address, below the folder and never beside it. Nothing for a name that is hidden or leads up.
+fn file_for(path: str) -> Option<str> {
+    let bytes = std.enc.percent_decode_bytes(path) catch { _ => return .None }
+    let plain = std.text.from_utf8(bytes) catch { _ => return .None }
+    if !plain.starts_with("/") || plain.contains("\\") || plain.contains(":") { return .None }
+    let name = plain[1..plain.len()].clone()
+    if name.is_empty() { return .Some("index.html") }
+    for part in name.split("/") { if part.is_empty() || part.starts_with(".") { return .None } }
+    .Some(name)
+}
+
+/// The folder in `at` says in `now` which of its two is the newest, and its number: "3 a".
+layer Showing(at: str, slug: str): http.App needs { std.sys.Fs } {
+    fn routes(mut _b: http.RouterBuilder) {}
+    fn handle(mut req: http.Request) -> http.Response {
+        let words = (std.sys.Fs.read_text("$at/now") catch { _ => return http.Response.status(503) }).trim().split(" ")
+        if words.len() != 2 { return http.Response.status(503) }
+        let path = std.text.from_utf8_lossy(req.path())
+        let made = if path == NEWEST { http.Response.bytes(200, std.bytes.of_str(words[0])).with_content_type("text/plain") } else { shown("$at/${words[1]}/$WEB/$slug", path, words[0]) }
+        made.with_header("Cache-Control", "no-store")
+    }
+}
+
+/// Any address that is no file is a page of the app. In f/ it is a mistake.
+fn shown(folder: str, path: str, now: str) -> http.Response needs { std.sys.Fs } {
+    let name = file_for(path) ?? return http.Response.status(404)
+    let whole = "$folder/$name"
+    let is_file = (std.sys.Fs.stat(whole) catch { _ => return front(folder, name, now) }).kind is .File
+    if !is_file || name == "index.html" { return front(folder, name, now) }
+    http.Response.bytes(200, std.sys.Fs.read(whole) catch { _ => return http.Response.status(404) }).with_content_type(kind_of_file(name))
+}
+
+fn front(folder: str, name: str, now: str) -> http.Response needs { std.sys.Fs } {
+    if name.starts_with("f/") { return http.Response.status(404) }
+    let page = std.sys.Fs.read_text("$folder/index.html") catch { _ => return http.Response.status(404) }
+    http.Response.bytes(200, std.bytes.of_str(renewing(page, now))).with_content_type(kind_of_file("index.html"))
+}
+
+/// The browser that people have chosen.
+fn open_page(url: str) needs { std.sys.Process } fails { Failed } {
+    let line: Vec<str> = match std.os.target() { .MacOs => ["open", url.clone()], .Windows => ["rundll32", "url.dll,FileProtocolHandler", url.clone()], _ => ["xdg-open", url.clone()] }
+    let _ = told_by(line)?
+}
+
+fn dev_web(m: Manner, o: DevArgs) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, verx_toolchain.Machine, bundles.Disk } fails { Failed } {
+    if o.once { fail Failed { text: "--once is not for web", hint: "verx pack -t web makes the folder once", usage: true } }
+    let p = Project.open(o.place)?
+    let folder = whole(p.folder)?
+    let start = p.config.entry.web.clone() ?? fail Failed { text: "the app has no entry for web", hint: "name the folder of the package that runs in a browser in \"entry.web\"", usage: true }
+    let (home, _) = workspace_of(whole(beside(folder, start))?)?
+    let at = "$folder/.verx/dev-web"
+    let port = match o.port { .Some(n) => n, .None => DEV_PORT }
+    // Before the first making, which is long.
+    let listener = match (try http.listen(port)) {
+        .Ok(l) => move l
+        .Err(_) => {
+            if o.port is .Some(_) { fail Failed { text: "port $port is taken", hint: "--port takes another, and 0 any that is free", usage: true } }
+            http.listen(0) catch { e => fail unwritten(e) }
+        }
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+    let url = "http://localhost:${std.sys.Net.local_port(listener) catch { e => fail unwritten(e) }}/"
+    let w = watch.Watch.open(watch.Config { ignore: [".git", ".scratch", ".verx", "dist", "blood-src", "tmp"], coalesce_ms: 50, gitignore: false }) catch { e => fail unwritten(e) }
+    defer watch.Watch.close(move w)
+    if w.attach(home) is .None { fail Failed { text: "$home cannot be watched" } }
+    try { if there(at) { std.sys.Fs.remove_tree(at)? }; std.sys.Fs.make_dir_all(at)? } catch { e => fail unwritten(e) }
+    let slug = p.config.app.slug.clone()
+    scope {
+        let serving = fork { provide { Showing(at, slug) } { try { http.serve_on(listener, http.ServeOptions {}, { _ => .Continue })? } catch { _ => {} } } }
+        defer std.tasks.Task.cancel(move serving)
+        let number: u64 = 0
+        let nobody: Option<std.sys.IoChild> = .None
+        defer stop(move nobody, false)
+        let closed = true
+        loop {
+            let began = now_ms()
+            // A mistake is told, and the page from before stays.
+            try {
+                p = Project.open(o.place)?
+                if p.config.app.slug != slug { fail Failed { text: "\"app.slug\" is another now", hint: "start verx dev again" } }
+                let which = if number % 2 == 0 { "a" } else { "b" }
+                let _ = pack_web(m, p, .None, .None, "$at/$which")?
+                number += 1
+                std.sys.Fs.write_atomic("$at/now", std.bytes.of_str("$number $which")) catch { e => fail unwritten(e) }
+                m.step(if number == 1 { "$url is ready after ${now_ms() - began} ms" } else { "$url has the change after ${now_ms() - began} ms" })
+                if number == 1 && !o.no_run { try { open_page(url)? } catch { _ => m.step("open $url in a browser") } }
+            } catch { f => { let _ = m.fail(f) } }
+            let (changed, _) = changes(mut w, m, home, mut nobody, mut closed)?
+            m.step("changed: ${if changed.is_empty() { "many files" } else { file_name(changed[0]) }}${if changed.len() > 1 { " and ${changed.len() - 1} more" } else { "" }}")
+        }
+    }
+}
