@@ -32,7 +32,7 @@ if [ -n "${WRANGLER:-}" ]; then
   # Such files are there after wrangler was used once, or because people keep them so. Each has a word in it that must not come out.
   mkdir -p "$out/.wrangler/cache"
   for f in .wrangler/cache/wrangler-account.json .env .dev.vars; do echo '{"account":"not-for-others"}' >"$out/$f"; done
-  (cd "$out" && exec npx --yes "wrangler@$WRANGLER" dev --port 8948 --ip 127.0.0.1) >wrangler.log 2>&1 </dev/null &
+  (cd "$out" && WRANGLER_SEND_METRICS=false exec npx --yes "wrangler@$WRANGLER" dev --port 8948 --ip 127.0.0.1) >wrangler.log 2>&1 </dev/null &
   server=$!
   at=http://127.0.0.1:8948
   for _ in $(seq 1 120); do if curl -s -o /dev/null $at/; then break; fi; sleep 1; done

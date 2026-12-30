@@ -36,6 +36,7 @@ For Linux verx uses zig, which has the C library of every Linux in it. What an a
 
 | When | What | How |
 | --- | --- | --- |
+| 2026-12-30 | the website of verx, with `--after https://verx.app` | 682 pages in 10 minutes on a busy Mac, and 28 files of the version that was online. In `wrangler dev` Chrome opened all 680 of its map, and the tests of the framework for that site passed; they count the 404 of three addresses that are not there as words on the console. Not put online |
 | 2026-12-30 | `--after` and `web.worker` on macOS | what `verx new` makes, packed three times after a site on this Mac: the Wasm of the version from before was in the next two, a site that does not answer ends it before the work, and one without an app is a first time. Not tried in CI or with a deployment |
 | 2026-12-30 | web divided and with its pages as HTML, on macOS | the website of verx with `web.split`, `web.files` and `entry.ssg`: 681 pages in 7 minutes. In `wrangler dev` on this Mac Chrome opened all 679 of its map, and each began with the parts that it needs; an address without a page is 404. Not put online, and not tried on Linux and Windows, where Chrome and node are looked for in other places |
 | 2026-12-30 | `verx dev -t web` on macOS | what `verx new` makes, in Chrome: a changed word was on the page after 9 and 15 s, a mistake left the page from before, Ctrl-C ended it. It does not keep what the app had in it |
