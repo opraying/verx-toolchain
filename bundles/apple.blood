@@ -189,18 +189,21 @@ pub struct AppleApp {
     pub frameworks: Tree
     /// What the name of the folder ends with: `.appex` is a program inside another app, for its `PlugIns`.
     pub ending: str = ".app"
+    /// The provisioning profile of an app for the Mac; that for a phone is in `PhoneParts`.
+    pub mac_profile: Option<Source> = .None
 }
 
 /// An app for macOS, with `NAME.app` at the top, or an extension.
 pub fn AppleApp.mac(move a: AppleApp) -> Tree fails { Wrong } {
     one_name("the name of the app", a.name)?
     one_name("the name of the program", a.slug)?
-    let AppleApp { name, slug, program, info, icon, files, frameworks, ending } = move a
+    let AppleApp { name, slug, program, info, icon, files, frameworks, ending, mac_profile } = move a
     let t = Tree.new()
     t.add("Contents/MacOS/$slug", move program, PROGRAM)?
     if icon is .Some(i) { t.bytes("Contents/Resources/$slug.icns", i.icns()?)? }
     t.take(move files, "Contents/Resources")?
     t.take(move frameworks, "Contents/Frameworks")?
+    if move mac_profile is .Some(p) { t.add("Contents/embedded.provisionprofile", move p, PLAIN)? }
     t.bytes("Contents/Info.plist", move info)?
     if ending == ".app" { t.text("Contents/PkgInfo", "APPL????")? }
     (move t).within("$name$ending")?
@@ -213,7 +216,7 @@ pub struct PhoneParts { pub profile: Option<Source> = .None, pub assets_car: Opt
 pub fn AppleApp.phone(move a: AppleApp, move more: PhoneParts) -> Tree fails { Wrong } {
     one_name("the name of the app", a.name)?
     one_name("the name of the program", a.slug)?
-    let AppleApp { name, slug, program, info, icon, files, frameworks, ending } = move a
+    let AppleApp { name, slug, program, info, icon, files, frameworks, ending, .. } = move a
     let PhoneParts { profile, assets_car } = move more
     let t = Tree.new()
     t.add(slug, move program, PROGRAM)?

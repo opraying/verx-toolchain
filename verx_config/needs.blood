@@ -11,6 +11,8 @@ pub struct Allowed {
     pub apple_info: Vec<Pair> = []
     pub apple_entitlements: Vec<str> = []
     pub nfc: bool = false
+    /// Messages from a server while the app is not open. Its entitlement has a value that only the provisioning profile knows, and without a profile macOS does not start an app that has it.
+    pub push: bool = false
     pub android_permissions: Vec<str> = []
     /// What a device may lack: the app is offered to it all the same.
     pub android_features: Vec<str> = []
@@ -48,6 +50,7 @@ fn words() -> Vec<Word> {
         Word { name: "location", apple: ["com.apple.security.personal-information.location"], info: ["NSLocationWhenInUseUsageDescription"], says: "This app uses your location.", android: ["ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION"], feature: "location.gps", windows: ["device:location"] }
         Word { name: "nfc", info: ["NFCReaderUsageDescription"], says: "This app uses NFC to scan tags.", android: ["NFC"], feature: "nfc", windows: ["device:proximity"] }
         Word { name: "notifications", android: ["POST_NOTIFICATIONS"] }
+        Word { name: "push" }
         Word { name: "secrets" }
         Word { name: "clipboard", info: ["NSPasteboardUsageDescription"] }
         Word { name: "speech", info: ["NSSpeechRecognitionUsageDescription"], android: ["RECORD_AUDIO"] }
@@ -72,6 +75,7 @@ pub fn allowed(allow: Vec<str>, reasons: Vec<Pair>) -> Allowed {
         for s in w.windows { add(mut out.windows, s) }
         if !w.feature.is_empty() { add(mut out.android_features, "android.hardware.${w.feature}") }
         if w.name == "nfc" { out.nfc = true }
+        if w.name == "push" { out.push = true }
         if w.info.is_empty() { continue }
         let said = reason(reasons, w.name)
         if said is .None && !w.says.is_empty() { out.without_reason.push(w.name.clone()) }

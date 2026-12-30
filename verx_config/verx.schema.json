@@ -216,6 +216,7 @@
               "location",
               "nfc",
               "notifications",
+              "push",
               "secrets",
               "clipboard",
               "speech",
@@ -246,6 +247,7 @@
               "location",
               "nfc",
               "notifications",
+              "push",
               "secrets",
               "clipboard",
               "speech",
@@ -407,6 +409,10 @@
               "type": "string",
               "default": "",
               "description": "Relative path to an extra XML Info.plist file to merge."
+            },
+            "provisionprofile": {
+              "type": "string",
+              "description": "Relative path to a .provisionprofile. An app for the Mac needs one only for some entitlements, such as that of push."
             }
           }
         },
