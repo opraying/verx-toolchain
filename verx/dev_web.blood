@@ -110,7 +110,7 @@ fn dev_web(m: Manner, o: DevArgs) -> u8 needs { std.os.Libc, std.sys.Clock, std.
                 p = Project.open(o.place)?
                 if p.config.app.slug != slug { fail Failed { text: "\"app.slug\" is another now", hint: "start verx dev again" } }
                 let which = if number % 2 == 0 { "a" } else { "b" }
-                let _ = pack_web(m, p, .None, .None, "$at/$which")?
+                let _ = pack_web(m, p, .None, .None, "$at/$which", false)?
                 number += 1
                 std.sys.Fs.write_atomic("$at/now", std.bytes.of_str("$number $which")) catch { e => fail unwritten(e) }
                 m.step(if number == 1 { "$url is ready after ${now_ms() - began} ms" } else { "$url has the change after ${now_ms() - began} ms" })

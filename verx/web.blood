@@ -35,11 +35,12 @@ fn front_page(title: str, marks: [(str, str)]) -> str {
 fn marks_list(marks: [(str, str)]) -> str { "{\"apart\": true, \"served\": false, \"files\": [${std.text.join(["{\"name\": ${quoted(n)}, \"mark\": ${quoted(k)}, \"parts\": []}" for (n, k) in marks], ", ")}]}\n" }
 
 /// What Cloudflare is told about the folder: what may be kept, and that every address is the app's.
-fn for_cloudflare(slug: str) -> [(str, str); 4] {
+/// `lost`: there is a page for what is not there. Else any address is one of the app, which says it itself.
+fn for_cloudflare(slug: str, lost: bool) -> [(str, str); 4] {
     [
         // The list of the marks changes and its address does not. Cloudflare would put both rules into one line, so the first is taken back.
         ("_headers", "/f/*\n  Cache-Control: public, max-age=31536000, immutable\n/f/marks.json\n  ! Cache-Control\n  Cache-Control: no-cache\n")
-        ("wrangler.jsonc", "{\n  \"name\": ${quoted(slug)},\n  \"compatibility_date\": \"2026-12-01\",\n  \"main\": \"for_files.js\",\n  \"assets\": { \"directory\": \".\", \"binding\": \"ASSETS\", \"not_found_handling\": \"single-page-application\", \"run_worker_first\": [\"/f/*\"] }\n}\n")
+        ("wrangler.jsonc", "{\n  \"name\": ${quoted(slug)},\n  \"compatibility_date\": \"2026-12-01\",\n  \"main\": \"for_files.js\",\n  \"assets\": { \"directory\": \".\", \"binding\": \"ASSETS\", \"not_found_handling\": ${quoted(if lost { "404-page" } else { "single-page-application" })}, \"run_worker_first\": [\"/f/*\"] }\n}\n")
         // Any address without a file gets the page. In f/ a browser would keep that for a year, in place of a file that comes a moment later.
         ("for_files.js", "// A file of the app that is not there: say so, instead of giving out the page.\nexport default {\n  async fetch(request, env) {\n    const answer = await env.ASSETS.fetch(request)\n    if (!(answer.headers.get(\"content-type\") ?? \"\").startsWith(\"text/html\")) return answer\n    return new Response(\"not found\\n\", { status: 404, headers: { \"cache-control\": \"no-store\" } })\n  },\n}\n")
         // It is in the folder that it is about. wrangler writes there too, into .wrangler: the account with the address of its owner, which must not go online.
@@ -76,8 +77,36 @@ fn script(name: str, file_: str, host: str, own: str, work: str) -> Vec<u8> need
     }
 }
 
-/// `host`: who gives the folder out, if it wants something said in files of its own.
-fn pack_web(m: Manner, p: Project, format: Option<str>, host: Option<str>, out: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk } fails { Failed } {
+fn pages_in(folder: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(folder) catch { _ => return } {
+        if e.kind is .Dir { pages_in("$folder/${e.name}", mut out) } else if e.name.ends_with(".html") { out.push("$folder/${e.name}") }
+    }
+}
+
+/// The pages that the app has written beforehand: a program for this machine gets the folder as its only word, and finds in f/marks.json what each page has to name.
+fn write_pages(m: Manner, p: Project, home: str, start: str, to: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine } fails { Failed } {
+    let at = beside(whole(p.folder)?, start)
+    let package = package_in(at)
+    if package.is_empty() { fail Failed { text: "\"entry.ssg\" is $start, but there is no package in that folder" } }
+    m.step("web: writing the pages with $package")
+    let c = std.sys.command(verx_toolchain.find_blood() catch { t => fail trouble(t) })
+    c.args = ["run", package.clone(), "--", whole(to)?]
+    c.cwd = home.clone()
+    let _ = verx_toolchain.run(c) catch { t => fail trouble(t) }
+    let all: Vec<str> = []
+    pages_in(to, mut all)
+    for path in all {
+        // Else it would name files that are not there, and stay as it was written.
+        let text = std.sys.Fs.read_text(path) catch { _ => fail Failed { text: "$path is no text" } }
+        if text.contains("ui_web.js") && !text.contains("/f/") { fail Failed { text: "${path[to.len() + 1..path.len()]} does not name the files of the app", hint: "give ui_site.write its files: ui_html.Files.read of f/marks.json in the folder" } }
+    }
+    // index.html was there before.
+    if all.len() < 2 { fail Failed { text: "$package has written no page into the folder that it was given" } }
+    m.step("web: ${all.len()} pages")
+}
+
+/// `host`: who gives the folder out, if it wants something said in files of its own. `written`: with the pages that are written beforehand.
+fn pack_web(m: Manner, p: Project, format: Option<str>, host: Option<str>, out: str, written: bool = true) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, bundles.Disk } fails { Failed } {
     if format is .Some(f) && f != "folder" { fail Failed { text: "verx cannot make \"$f\" for web", hint: "it makes folder", usage: true } }
     let cloudflare = match host { .None => false, .Some(h) => if h == "cloudflare" { true } else { fail Failed { text: "verx has nothing to say to \"$h\"", hint: "--for takes cloudflare; for any other host leave it out", usage: true } } }
     let start = p.config.entry.web.clone() ?? fail Failed { text: "the app has no entry for web", hint: "name the folder of the package that runs in a browser in \"entry.web\"", usage: true }
@@ -116,24 +145,42 @@ fn pack_web(m: Manner, p: Project, format: Option<str>, host: Option<str>, out: 
         tree.text("f/marks.json", marks_list(marks.view_of()))?
         tree.text("index.html", front_page(p.config.app.name, marks.view_of()))?
         if p.config.app.resources is .None { tree.text("assets/$LIST_NAME", "{\"format\":1,\"files\":[]}\n")? }
-        if cloudflare { for (name, text) in for_cloudflare(p.config.app.slug) { tree.text(name, text)? } }
     } catch {
         bundles.Wrong { text } => fail Failed { text }
         Failed { text, hint, usage } => fail Failed { text, hint, usage }
     }
     p.add_pictures(mut tree)?
     let to = "$out/$WEB/${p.config.app.slug}"
+    // The folder from before stays until all of the new one is there.
+    let next = "$out/$WEB/.${p.config.app.slug}.next"
     try {
         if there(to) {
             // Never a folder of somebody else.
             if !there("$to/f/marks.json") { fail Failed { text: "$to is there, and verx did not write it", hint: "take another folder with -o" } }
-            std.sys.Fs.remove_tree(to)?
         }
+        if there(next) { std.sys.Fs.remove_tree(next)? }
         std.sys.Fs.make_dir_all("$out/$WEB")?
     } catch {
         std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
         Failed { text, hint, usage } => fail Failed { text, hint, usage }
     }
-    tree.write_to(to) catch { w => fail wrong(w) }
+    tree.write_to(next) catch { w => fail wrong(w) }
+    if written && p.config.entry.ssg is .Some(pages) { write_pages(m, p, home, pages, next)? }
+    try {
+        if cloudflare {
+            for (name, text) in for_cloudflare(p.config.app.slug, there("$next/404.html")) {
+                // What the app says there itself comes after, and can take back what ours say.
+                let own = if name == "_headers" && there("$next/$name") { "\n${std.sys.Fs.read_text("$next/$name")?}" } else { "" }
+                std.sys.Fs.write("$next/$name", std.bytes.of_str("$text$own"))?
+            }
+        }
+        if there(to) {
+            std.sys.Fs.remove_tree(to)?
+        }
+        std.sys.Fs.rename(next, to)?
+    } catch {
+        std.sys.IoError { path, kind } => fail unwritten(std.sys.IoError { path, kind })
+        std.Malformed { .. } => fail Failed { text: "_headers of the pages is no text" }
+    }
     to
 }

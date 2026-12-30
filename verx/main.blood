@@ -51,7 +51,7 @@ enum Verx {
     Inspect(InspectArgs)
     @cli.Command(help: "Sign an app again, ad hoc or with the certificate that VERX_APPLE_CERT_PEM names")
     Sign(SignArgs)
-    @cli.Command(help: "Make a key that signs updates, announced by the one there is")
+    @cli.Command(help: "Make a key that signs updates, announced by the one there is. The announcement is for this app.id alone: a variant with another needs a file of keys of its own")
     Key(KeyArgs)
     @cli.Command(help: "Make the guest, or with --app the app, and sign it as an update for apps that are out")
     Release(ReleaseArgs)

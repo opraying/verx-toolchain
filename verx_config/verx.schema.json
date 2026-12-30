@@ -160,7 +160,7 @@
         },
         "ssg": {
           "type": "string",
-          "description": "For later: the folder of the package that runs when pages are made while building."
+          "description": "The folder of a program that writes pages of the app as HTML: verx pack -t web runs it with the folder of the files as its only word."
         },
         "worker": {
           "type": "string",

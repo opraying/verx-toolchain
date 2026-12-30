@@ -56,3 +56,12 @@ test "the key that signs comes from where the user says, never from a repository
         assert std.os.windows() || hint_of(.Some("/keys/open"), .None).contains("others on this machine")
     } }
 }
+
+fn both_renew(guest: str) -> verx_config.Config fails { verx_config.Wrong } {
+    verx_config.read("{ \"schema_version\": 1, \"app\": { \"name\": \"Notes\", \"id\": \"org.example.notes\", \"updates\": { \"key\": \"k\", \"url\": \"https://a.b/notes.release\" } }, \"entry\": { \"model\": \"guest\", \"default\": \"cmd\" }, \"guest\": { \"modules\": { \"n.wasm\": \"n\" }, \"updates\": { \"key\": \"k\", \"url\": \"$guest\" } } }")?
+}
+
+test "the updates of an app and of its guest have an address each" {
+    are_apart(both_renew("https://a.b/guest.release")?)?
+    assert (try are_apart(both_renew("https://a.b/notes.release")?)) is .Err(Failed { hint, .. }) && hint.contains("address of its own")
+}

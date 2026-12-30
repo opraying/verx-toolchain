@@ -13,7 +13,7 @@ fn text_name(url: str) -> str fails { Failed } {
 
 /// What was given out before stays the older one, in its number and in its version: no app would take it otherwise.
 fn comes_after(before: str, app: updates.App) fails { Failed } {
-    let was = updates.read(app.id, app.key, before) catch { e => fail no_release("the text that is there already is no release of this app: $e", "Is this the right folder?") }
+    let was = updates.read(app.id, app.key, before) catch { e => fail no_release("the text that is there already is no release of this app: $e", "Is this the right folder? The text of the guest's updates may have the same name: -o takes another folder") }
     if app.number <= was.release.number { fail no_release("number ${app.number} is not higher than ${was.release.number}, which was given out already", "To take a version back, give out the old one under a higher number and version") }
     if (updates.Version.of(app.version) ?? return) .is_newer(updates.Version.of(was.release.version) ?? return) {} else { fail no_release("version ${app.version} is not newer than ${was.release.version}, which was given out already", "\"app.version\" is in verx.jsonc") }
 }

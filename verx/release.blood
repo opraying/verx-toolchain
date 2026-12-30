@@ -103,10 +103,18 @@ fn new_key(m: Manner, o: KeyArgs) -> u8 needs { std.os.Libc, std.sys.Env, std.sy
     0u8
 }
 
+/// Both kinds of updates have a text about the newest one. At one address the later would take the place of the other, which no app would then read.
+fn are_apart(c: verx_config.Config) fails { Failed } {
+    let app = c.app.updates ?? return
+    let guest = (c.guest ?? return).updates ?? return
+    if app.url == guest.url { fail Failed { text: "\"app.updates.url\" and \"guest.updates.url\" are the same: ${app.url}", hint: "each needs an address of its own, such as …/notes-app.release and …/notes.release", usage: true } }
+}
+
 fn troubled(what: str, all: Vec<verx_guest.Trouble>) -> Failed { Failed { text: "$what: ${std.text.join([t.what.clone() for t in all], "; ")}", hint: std.text.join([t.fix.clone() for t in all if !t.fix.is_empty()], "\n       ") } }
 
 fn release(m: Manner, o: ReleaseArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, verx_toolchain.Machine, std.sys.Clock, bundles.Disk, signing.Stamps, Shelf } fails { Failed } {
     let p = Project.open(o.place)?
+    are_apart(p.config)?
     if o.app { return release_app(m, move p, o)? }
     if o.target is .Some(_) { fail Failed { text: "a guest is the same for every system", hint: "-t goes with --app", usage: true } }
     let g = p.config.guest ?? fail Failed { text: "this app has no guest", hint: "--app gives out the app itself", usage: true }

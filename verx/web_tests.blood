@@ -12,11 +12,11 @@ test "the page for a browser names each file by what is in it" {
 }
 
 test "what Cloudflare reads is JSON, whatever the app is called" {
-    for (name, text) in for_cloudflare("my-app") { if name == "wrangler.jsonc" { assert std.json.Value.parse(text)?.is_object() && text.contains("\"name\": \"my-app\"") } }
+    for (name, text) in for_cloudflare("my-app", false) { if name == "wrangler.jsonc" { assert std.json.Value.parse(text)?.is_object() && text.contains("\"name\": \"my-app\"") } }
 }
 
 test "nothing that is written for wrangler, or by it, goes online" {
-    let made = for_cloudflare("my-app")
+    let made = for_cloudflare("my-app", false)
     let ignored: Vec<str> = []
     for (name, text) in made { if name == ".assetsignore" { for l in text.split("\n") { ignored.push(l.clone()) } } }
     // .wrangler has the account with the address of its owner.
@@ -46,4 +46,10 @@ test "web is asked for like a system, and only packed" {
         assert (try { a.no_web()?; "" } catch { Failed { hint, .. } => hint }).contains("verx pack -t web")
         assert !asked_of(.None)?.web
     }
+}
+
+fn wrangler_of(lost: bool) -> str { for (name, text) in for_cloudflare("my-app", lost) { if name == "wrangler.jsonc" { return text.clone() } }; "" }
+
+test "an address without a file is the app's own, unless a page was written for what is not there" {
+    assert wrangler_of(false).contains("\"single-page-application\"") && wrangler_of(true).contains("\"404-page\"") && std.json.Value.parse(wrangler_of(true))?.is_object()
 }

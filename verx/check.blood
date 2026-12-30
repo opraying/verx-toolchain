@@ -41,13 +41,13 @@ fn look(p: Project) -> Findings needs { std.sys.Fs } {
     f.ok("app", "${c.app.name} ${c.app.version} (${c.app.build}), ${c.app.id}")
     let starts = entries(c.entry)
     if c.entry.web is .Some(w) { starts.push(("web", w.clone())) }
+    if c.entry.ssg is .Some(w) { starts.push(("ssg", w.clone())) }
     if starts.is_empty() && c.server.hosts is .None && c.entry.web is .None { f.error("entry", "no system has an entry", "say in \"entry\" which folder starts the app, such as \"macos\": \"cmd/macos\"") }
     for (key, path) in starts {
         if there(beside(p.folder, "$path/package.blood")) { f.ok("entry", "$key: $path") } else { f.error("entry", "\"entry.$key\" is $path, but there is no package in that folder", "it needs a package.blood") }
     }
-    for (key, path) in [("ssg", or(c.entry.ssg, "")), ("worker", or(c.entry.worker, ""))] {
-        if !path.is_empty() { f.warn("entry", "\"entry.$key\" is not used yet", "verx cannot build for it so far") }
-    }
+    if c.entry.worker is .Some(_) { f.warn("entry", "\"entry.worker\" is not used yet", "verx cannot build for it so far") }
+    if c.entry.ssg is .Some(_) && c.entry.web is .None { f.error("entry", "\"entry.ssg\" writes the pages of an app for browsers, and there is no \"entry.web\"", "") }
     if c.app.icon is .Some(icon) { if there(beside(p.folder, icon)) { f.ok("icon", icon) } else { f.error("icon", "\"app.icon\" is $icon, but there is no such file", "") } }
     for a in c.app.assets { if !there(beside(p.folder, a)) { f.error("assets", "\"app.assets\" names $a, but there is no such file", "") } }
     for a in c.server.assets { if !there(beside(p.folder, a)) { f.error("assets", "\"server.assets\" names $a, but there is no such file", "") } }
