@@ -15,6 +15,16 @@ test "what Cloudflare reads is JSON, whatever the app is called" {
     for (name, text) in for_cloudflare("my-app") { if name == "wrangler.jsonc" { assert std.json.Value.parse(text)?.is_object() && text.contains("\"name\": \"my-app\"") } }
 }
 
+test "nothing that is written for wrangler, or by it, goes online" {
+    let made = for_cloudflare("my-app")
+    let ignored: Vec<str> = []
+    for (name, text) in made { if name == ".assetsignore" { for l in text.split("\n") { ignored.push(l.clone()) } } }
+    // .wrangler has the account with the address of its owner.
+    assert ignored.contains(".*")
+    // _headers is read by Cloudflare and not given out.
+    for (name, _) in made { assert name.starts_with(".") || name == "_headers" || ignored.contains(name) }
+}
+
 test "a framework from before the finished scripts is refused, and not made into a page that stays empty" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/w/framework/hosts/web/kit")?

@@ -36,6 +36,7 @@ For Linux verx uses zig, which has the C library of every Linux in it. What an a
 
 | When | What | How |
 | --- | --- | --- |
+| 2026-12-30 | web on Cloudflare | what `verx new` makes, with `--for cloudflare` of 0.14.1 and `wrangler deploy`: opened in Chrome at the front page and at a deep address, and clicked; files in `f/` are kept, `f/marks.json` is not, and a file that is not there is 404. With 0.14.0 the folder `.wrangler`, which names the account, went online too |
 | 2026-12-30 | verx 0.14.0 as everybody gets it | `released.yml` on GitHub's macos-15, ubuntu-24.04, ubuntu-24.04-arm and windows-2025, none with Blood before: the line that verx.app names, `verx new` with the framework's tag v0.14.0, `verx pack`, `verx run`; the open window was right on the screenshots of all four |
 | 2026-12-30 | web on macOS, 0.14.0 | the program of the release on this Mac, with `--release` too: opened in Chrome and clicked, the numbers were right and the console was empty. Not put online |
 | 2026-12-30 | web on Linux and Windows | what `verx new` makes, with `verx pack -t web --for cloudflare` on GitHub's ubuntu-24.04, ubuntu-24.04-arm and windows-2025. On the two for x64 it was then opened in Chrome without a window, and the app drew its page; nobody clicked. Windows has the linker of LLVM 23.1.7 from `setup` |
