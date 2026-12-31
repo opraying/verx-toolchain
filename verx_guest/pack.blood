@@ -1,13 +1,14 @@
 /// What is done to a guest after the compiler, for our interpreter.
 ///
 /// Blood's runtime has functions whose meaning is fixed and which run very often. A build with symbols says which they are: their numbers go into a section of our own,
-/// `blood.native` (pairs of the number of a function and its place in `natives.tsv` of `guest_vm`, then where the allocator keeps its list), and the names are taken out again. The functions
+/// `blood.native` (pairs of the number of a function and its place in `natives.tsv` of `guest_vm`, then where the allocator keeps its list and, if that function
+/// is among them, where what is still to be dropped waits), and the names are taken out again. The functions
 /// stay in the file, so any other engine runs it as before, and ours too, if it does not know the number.
 namespace verx_guest
 
 /// An instruction, as far as it is told apart here.
 @derive(Eq)
-enum Step { Local(u64, u8), Plain(u8), With(u8, i64), Memory(u8, u64, u64), Jumps(Vec<u64>), Vector(Vec<u64>), Lanes(u64, str) }
+enum Step { Local(u64, u8), Plain(u8), With(u8, i64), Memory(u8, u64, u64), Indirect(u64, u64), Jumps(Vec<u64>), Vector(Vec<u64>), Lanes(u64, str) }
 
 /// The function as a list of instructions; none if it has one that is not expected here.
 fn steps(d: [u8]) -> Option<Vec<Step>> fails { Damaged } {
@@ -18,6 +19,7 @@ fn steps(d: [u8]) -> Option<Vec<Step>> fails { Damaged } {
         let op = byte(d, mut at)?
         if op >= 0x02u8 && op <= 0x04u8 { out.push(.With(op, byte(d, mut at)?.to_i64())) }
         else if op == 0x0cu8 || op == 0x0du8 || op == 0x10u8 || op >= 0x20u8 && op <= 0x24u8 || op == 0x3fu8 || op == 0x40u8 { out.push(.With(op, number(d, mut at)?.to_i64())) }
+        else if op == 0x11u8 { let t = number(d, mut at)?; out.push(.Indirect(t, number(d, mut at)?)) }
         else if op >= 0x28u8 && op <= 0x3eu8 { let align = number(d, mut at)?; out.push(.Memory(op, align, number(d, mut at)?)) }
         else if op == 0x41u8 || op == 0x42u8 { out.push(.With(op, signed(d, mut at)?)) }
         else if op == 0x0eu8 { let to: Vec<u64> = []; for _ in 0..number(d, mut at)? + 1 { to.push(number(d, mut at)?) }; out.push(.Jumps(to)) }
@@ -48,7 +50,7 @@ fn steps(d: [u8]) -> Option<Vec<Step>> fails { Damaged } {
 /// Written as Python wrote it, for the prints above were made of that.
 fn Step.written(s: Step) -> str {
     match s {
-        .Local(n, t) => "('local', $n, $t)", .Plain(op) => "($op,)", .With(op, n) => "($op, $n)", .Memory(op, align, offset) => "($op, $align, $offset)"
+        .Local(n, t) => "('local', $n, $t)", .Plain(op) => "($op,)", .With(op, n) => "($op, $n)", .Memory(op, align, offset) => "($op, $align, $offset)", .Indirect(t, table) => "(17, $t, $table)"
         .Jumps(to) => "(14, ${std.text.join(to.map({ n => "$n" }), ", ")})", .Vector(all) => "(253, ${std.text.join(all.map({ n => "$n" }), ", ")})", .Lanes(n, hex) => "(253, $n, '$hex')"
     }
 }
@@ -68,7 +70,7 @@ fn print_of(d: [u8], p: Parts, table: Natives, called: Map<u64, str>, f: u64, pa
         if s is .With(0x20u8, n) && n.to_u64() < params && !read.contains(n.to_u64()) { read.push(n.to_u64()) }
     }
     // An argument that nobody reads is not passed properly either.
-    if read.len() != params { return "" }
+    if !helpers.is_empty() && read.len() != params { return "" }
     let words: Vec<str> = []
     if helpers.is_empty() {
         for s in listed {
@@ -96,30 +98,52 @@ fn print_of(d: [u8], p: Parts, table: Natives, called: Map<u64, str>, f: u64, pa
 /// Static data begins here; what is below are small numbers.
 const DATA: u64 = 1024
 
-/// Where the list of free blocks lies for an allocator's function, and a print of all else in it. Addresses of data and numbers of functions differ from guest to guest; everything that
-/// decides what the function does is in the print.
+/// What lies at which distance from where the allocator keeps its list, and the same for the list of what is still to be dropped.
+const HEAP_PARTS: [(u64, str); 5] = [(0, "start"), (4, "bump"), (8, "top_free"), (12, "bins"), (232, "map")]
+const DROP_PARTS: [(u64, str); 5] = [(0, "buf"), (8, "len"), (16, "cap"), (24, "inline"), (2072, "draining")]
+
+/// Where the function reads and writes data at a fixed address.
+fn fixed(listed: [Step]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in listed { if s is .Memory(_, _, offset) && offset >= DATA { out.push(offset) } }
+    out
+}
+
+/// A print of a function whose data lies at `base`. Addresses of data and numbers of functions differ from guest to guest; everything that decides what the function does is in the print.
+/// `known`: the names of functions that it has to call, by number.
+fn placed(listed: [Step], base: u64, parts: [(u64, str)], known: Map<u64, str>) -> str {
+    // Written as Python wrote it, for the prints above were made of that.
+    let words = [match s {
+        .With(0x10u8, n) => "(16, '${match known.lookup(n.to_u64()) { .Some(name) => name.clone(), .None => "function" }}')"
+        .With(0x41u8, n) if n >= 1024 && n < 536_870_912 => "(65, '${part(parts, base, n.to_u64(), "data")}')"
+        .Memory(op, align, offset) if offset >= DATA => "($op, $align, '${part(parts, base, offset, "elsewhere")}')"
+        _ => s.written()
+    } for s in listed]
+    let hash: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(std.bytes.of_str("[${std.text.join(words, ", ")}]").view_of(), mut hash)
+    std.enc.hex_str(hash)[0..32].clone()
+}
+
+fn part(parts: [(u64, str)], base: u64, at: u64, other: str) -> str { for (far, name) in parts { if at == base + far { return name.clone() } }; other.clone() }
+
+/// Where the list of free blocks lies for an allocator's function, and its print.
 fn heap_of(d: [u8]) -> Option<(u64, str)> fails { Damaged } {
     let listed = steps(d)? ?? return .None
     let top: u64 = 0
-    for s in listed { if s is .Memory(_, _, offset) && offset >= DATA && offset > top { top = offset } }
+    for at in fixed(listed.view_of()) { if at > top { top = at } }
     if top == 0 { return .None }
     // The last of its parts, the map of the bins, is the only one of 64 bits.
-    if top < 232 { return .None }
-    let base = top - 232
-    // Written as Python wrote it, for the prints above were made of that.
-    let words = [match s {
-        .With(op, n) => if op == 0x10u8 { "(16, 'function')" } else if op == 0x41u8 && n >= 1024 && n < 536_870_912 { "(65, '${part(base, n.to_u64(), "data")}')" } else { "($op, $n)" }
-        .Memory(op, align, offset) => if offset >= DATA { "($op, $align, '${part(base, offset, "elsewhere")}')" } else { "($op, $align, $offset)" }
-        _ => s.written()
-    } for s in listed]
-    let text = "[${std.text.join(words, ", ")}]"
-    let hash: [u8; 32] = [0u8; 32]
-    std.crypto.sha256_into(std.bytes.of_str(text).view_of(), mut hash)
-    .Some((base, std.enc.hex_str(hash)[0..32].clone()))
+    .Some((top - 232, placed(listed.view_of(), top - 232, HEAP_PARTS, Map.new())))
 }
 
-fn part(base: u64, at: u64, other: str) -> str {
-    if at == base { "start" } else if at == base + 4 { "bump" } else if at == base + 8 { "top_free" } else if at == base + 12 { "bins" } else if at == base + 232 { "map" } else { other.clone() }
+/// The same for the list of what is still to be dropped, whose first part is what comes first.
+fn drop_of(d: [u8]) -> Option<(u64, str)> fails { Damaged } {
+    let listed = steps(d)? ?? return .None
+    let all = fixed(listed.view_of())
+    if all.is_empty() { return .None }
+    let base = all[0]
+    for at in all { if at < base { base = at } }
+    .Some((base, placed(listed.view_of(), base, DROP_PARTS, Map.new())))
 }
 
 fn named(p: Parts, short: Map<str, u64>, name: str) -> Option<u64> { match p.names.lookup(name) { .Some(f) => .Some(f), .None => short.lookup(name) } }
@@ -149,6 +173,7 @@ pub fn pack(d: [u8], p: Parts, table: Natives) -> Packed fails { Damaged, Troubl
     }
     let notes: Vec<str> = []
     let bases: Vec<u64> = []
+    let allocators: Map<u64, str> = Map.new()
     let parts: u64 = 0
     for n in table.all {
         if n.sure != Sure.Heap { continue }
@@ -158,7 +183,7 @@ pub fn pack(d: [u8], p: Parts, table: Natives) -> Packed fails { Damaged, Troubl
         if f < p.hosts || f - p.hosts >= p.codes.len() { fail Damaged {} }
         let (from, end) = p.codes[f - p.hosts]
         match heap_of(d[from..end])? {
-            .Some((base, print)) if n.prints.contains(print) => bases.push(base)
+            .Some((base, print)) if n.prints.contains(print) => { bases.push(base); allocators.insert(f, name.clone()) }
             .Some((_, print)) => notes.push("$name is not the one that gen/guest_vm/heap.c was written after: $print")
             .None => notes.push("$name is not the one that gen/guest_vm/heap.c was written after")
         }
@@ -167,10 +192,21 @@ pub fn pack(d: [u8], p: Parts, table: Natives) -> Packed fails { Damaged, Troubl
     let whole = !bases.is_empty() && bases.len() == parts && bases.all({ b => b == bases[0] })
     let content: Vec<u8> = []
     let found: Vec<str> = []
+    let drops: u64 = 0
     for n in table.all {
         let f = named(p, short, n.name) ?? continue
-        if !whole && n.sure == Sure.Heap { continue }
+        // What stands around the allocator works on its list, or on none.
+        if !whole && (n.sure == Sure.Heap || n.sure == Sure.Wraps) { continue }
         if f >= p.of.len() { fail Damaged {} }
+        if n.sure == Sure.Wraps || n.sure == Sure.Drops {
+            // A function of the host has no code to look at.
+            if f < p.hosts { continue }
+            if f - p.hosts >= p.codes.len() { fail Damaged {} }
+            let (from, end) = p.codes[f - p.hosts]
+            let (base, print): (u64, str) = if n.sure == Sure.Drops { drop_of(d[from..end])? ?? (0, "") } else { match steps(d[from..end])? { .Some(listed) => (0, placed(listed.view_of(), bases[0], HEAP_PARTS, allocators)), .None => (0, "") } }
+            if !n.prints.contains(print) { notes.push("${n.name} is not the one that gen/guest_vm/heap.c was written after: $print"); continue }
+            if n.sure == Sure.Drops { drops = base }
+        }
         let t = p.types[p.of[f]].clone()
         if n.sure == Sure.Reads {
             let print = if t.params == n.params && t.results == n.results { print_of(d, p, table, called, f, n.params.len())? } else { "another type" }
@@ -185,6 +221,7 @@ pub fn pack(d: [u8], p: Parts, table: Natives) -> Packed fails { Damaged, Troubl
     put_number(found.len(), mut ours)
     ours.push_bytes(content.view_of())
     put_number(if whole { bases[0] } else { 0 }, mut ours)
+    if drops != 0 { put_number(drops, mut ours) }
     let out = d[0..HEAD].to_vec()
     for s in p.all { if s.kind != 0u8 { out.push_bytes(d[s.from..s.end]) } }
     put_section("blood.native", ours.view_of(), mut out)

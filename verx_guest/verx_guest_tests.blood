@@ -108,7 +108,7 @@ fn untold(text: str) -> str { try { let _ = Natives.read(text)?; "" } catch { t 
 
 test "the table of an interpreter that this verx does not know is refused, and a new function in one that it knows is not" {
     assert untold(DRAWN) == "" && untold(NO_TABLE) == "" && untold(DRAWN.replace("\n", "\r\n")) == ""
-    assert untold(DRAWN.replace("format\t1", "format\t2")).contains("Install the verx that goes with this version")
+    assert untold(DRAWN.replace("format\t1", "format\t2")) == "" && untold(DRAWN.replace("format\t1", "format\t3")).contains("Install the verx that goes with this version")
     for bad in ["", "# only words\n", "native\t1\tmemcmp\ttype\t\t\t\n", "format\t1\nnative\tx\tmemcmp\ttype\t\t\t\n", "format\t1\nnative\t1\tmemcmp\tsome\t\t\t\n", "format\t1\nnative\t1\tmemcmp\ttype\ti31\t\t\n", "format\t1\nother\n"] { assert untold(bad).contains("natives.tsv of guest_vm") }
     // The number is that of the table, wherever the row stands.
     let whole = drawn([("late", [0x41u8, 1])])
@@ -137,6 +137,39 @@ test "a guest is packed without names, and says what the interpreter knows" {
     let parts = Parts.read(odd.view_of())?
     let said = try { let _ = pack(odd.view_of(), parts, drawn_table()?)?; "" } catch { Trouble { what, .. } => what.clone(), Damaged {} => "damaged" }
     assert said.contains("__multi3 has another type")
+}
+
+/// The prints are those that `scripts/guest_pack.py` of the framework gives for the functions below: the two have to write the same.
+const AROUND: str = "format\t2\nnative\t3\t__blood_wasm_alloc\theap\ti32 i32 i32\ti32\tab757c2edcff0b2c7abc2bb896b380c7\nnative\t4\t__blood_wasm_free\theap\ti32 i32 i32\ti32\t3bb83c30d9cb84f4e403454e902281e7\nnative\t8\tmalloc\twraps\ti32 i32 i32\ti32\tfe4acb5567af942846f8078bc5c5680c\nnative\t13\t__blood_schedule_drop\tdrops\ti32 i32 i32\ti32\ta59d3071bfc7865fcafee3d01a5ccc3a\n"
+/// Of an allocator with its list at 2000, and of drops at 5000.
+const ALLOC: [u8; 14] = [40u8, 2, 208, 15, 40, 2, 212, 15, 41, 3, 184, 17, 16, 7]
+const FREE: [u8; 8] = [40u8, 2, 216, 15, 41, 3, 184, 17]
+const MALLOC: [u8; 7] = [65u8, 220, 15, 16, 1, 16, 5]
+const DROP: [u8; 18] = [40u8, 2, 136, 39, 41, 3, 144, 39, 65, 160, 39, 17, 2, 0, 45, 0, 160, 55]
+
+/// Which functions are found, and what the section says.
+fn around(functions: Vec<(str, Vec<u8>)>, table: str) -> (Vec<str>, Vec<u8>) fails { Trouble, Damaged } {
+    let whole = drawn(functions)
+    let got = pack(whole.view_of(), Parts.read(whole.view_of())?, Natives.read(table)?)?
+    let all = sections(got.bytes.view_of())?
+    let ours = all[all.len() - 1]
+    (got.native.clone(), got.bytes.view_of()[ours.body + texted(ours.name).len()..ours.end].to_vec())
+}
+
+test "what stands around the allocator, and what waits to be dropped" {
+    let (alloc, free, malloc, drop) = (ALLOC.to_vec(), FREE.to_vec(), MALLOC.to_vec(), DROP.to_vec())
+    let (native, said) = around([("__blood_wasm_alloc", alloc.clone()), ("__blood_wasm_free", free.clone()), ("malloc", malloc.clone()), ("__blood_schedule_drop", drop.clone())], AROUND)?
+    assert native == ["__blood_wasm_alloc", "__blood_wasm_free", "malloc", "__blood_schedule_drop"]
+    // 2000 and 5000 at the end.
+    assert said == [4u8, 1, 3, 2, 4, 3, 8, 4, 13, 208, 15, 136, 39]
+    // Without the whole allocator nothing that works on its list, and the drops all the same.
+    let (alone, less) = around([("__blood_wasm_alloc", alloc.clone()), ("malloc", malloc.clone()), ("__blood_schedule_drop", drop.clone())], AROUND)?
+    assert alone == ["__blood_schedule_drop"] && less == [1u8, 3, 13, 0, 136, 39]
+    // One that calls something else than the allocator, or keeps its drops otherwise, stays the guest's, and then no address is said.
+    let (others, end) = around([("other", alloc.clone()), ("__blood_wasm_alloc", alloc.clone()), ("__blood_wasm_free", free.clone()), ("malloc", malloc), ("__blood_schedule_drop", free)], AROUND)?
+    assert others == ["__blood_wasm_alloc", "__blood_wasm_free"] && end == [2u8, 2, 3, 3, 4, 208, 15]
+    // The first format has none of the two.
+    assert untold(AROUND) == "" && untold(AROUND.replace("format\t2", "format\t1")).contains("cannot be read")
 }
 
 test "a file that is cut off is refused at every length" {

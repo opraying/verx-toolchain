@@ -3,22 +3,22 @@ namespace verx_guest
 
 /// What has to be sure of a function besides its name and its type.
 @derive(Eq)
-enum Sure { Type, Heap, Reads }
+enum Sure { Type, Heap, Reads, Wraps, Drops }
 
 struct Native { place: u64, name: str, sure: Sure, params: Vec<u8>, results: Vec<u8>, prints: Vec<str> }
 
 /// `helpers`: what those with `Reads` call.
 pub struct Natives { priv all: Vec<Native> = [], priv helpers: Vec<str> = [] }
 
-/// The interpreter whose table this verx can read.
-const FORMAT: str = "1"
+/// The interpreters whose tables this verx can read. From the second on, functions may also stand around the allocator (`wraps`) or keep what is still to be dropped (`drops`).
+const FORMATS: [str; 2] = ["1", "2"]
 const TABLE: str = "natives.tsv"
 /// The table of a workspace without an interpreter: its guests run elsewhere, as in a browser.
 const NO_TABLE: str = "format\t1\n"
 
 pub fn Natives.read(text: str) -> Natives fails { Trouble } {
     let out = Natives {}
-    let known = false
+    let known = ""
     let n: u64 = 0
     for l in text.split("\n") {
         n += 1
@@ -26,20 +26,21 @@ pub fn Natives.read(text: str) -> Natives fails { Trouble } {
         if line.is_empty() || line.starts_with("#") { continue }
         let w = line.split("\t")
         if w[0] == "format" && w.len() == 2 {
-            if w[1] != FORMAT { fail trouble("$TABLE of guest_vm is of format ${w[1]}, and this verx reads $FORMAT", "Install the verx that goes with this version of the framework") }
-            known = true
+            if !FORMATS.any({ f => f == w[1] }) { fail trouble("$TABLE of guest_vm is of format ${w[1]}, and this verx reads ${std.text.join(FORMATS.to_vec(), " and ")}", "Install the verx that goes with this version of the framework") }
+            known = w[1].clone()
         }
-        else if !known { fail trouble("$TABLE of guest_vm does not begin with its format", "Is all of the framework there?") }
+        else if known.is_empty() { fail trouble("$TABLE of guest_vm does not begin with its format", "Is all of the framework there?") }
         else if w[0] == "helper" && w.len() == 2 { out.helpers.push(w[1].clone()) }
         else if w[0] == "native" && w.len() == 7 {
             let bad = trouble("line $n of $TABLE of guest_vm cannot be read: $line", "Is all of the framework there?")
             let place = std.num.parse_u64(w[1]) catch { _ => fail bad }
-            let sure = if w[3] == "type" { Sure.Type } else if w[3] == "heap" { Sure.Heap } else if w[3] == "reads" { Sure.Reads } else { fail bad }
+            let sure = if w[3] == "type" { Sure.Type } else if w[3] == "heap" { Sure.Heap } else if w[3] == "reads" { Sure.Reads }
+                else if known != "1" && w[3] == "wraps" { Sure.Wraps } else if known != "1" && w[3] == "drops" { Sure.Drops } else { fail bad }
             out.all.push(Native { place, name: w[2].clone(), sure, params: types_in(w[4]) ?? (fail bad), results: types_in(w[5]) ?? (fail bad), prints: words_in(w[6]) })
         }
         else { fail trouble("line $n of $TABLE of guest_vm cannot be read: $line", "Is all of the framework there?") }
     }
-    if !known { fail trouble("$TABLE of guest_vm is empty", "Is all of the framework there?") }
+    if known.is_empty() { fail trouble("$TABLE of guest_vm is empty", "Is all of the framework there?") }
     out
 }
 
