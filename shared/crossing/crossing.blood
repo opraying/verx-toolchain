@@ -12,7 +12,13 @@ namespace crossing
 
 /// The connection to the other side. `[u8]` parameters are passed in `beside`, so that the host reads them without a
 /// copy.
-pub shareable service Line { fn call(ask: [u8], beside: [u8]) -> Vec<u8> }
+pub shareable service Line {
+    fn call(ask: [u8], beside: [u8]) -> Vec<u8>
+    fn call_into(ask: [u8], beside: [u8], mut small: [u8]) -> (u64, Vec<u8>) {
+        let got = Line.call(ask, beside)
+        (got.len(), got)
+    }
+}
 
 /// An operation of a service. `id` is computed from the service, the name and all types, so an operation with changed
 /// types is a different one. A host refuses a guest that needs an operation it does not have.
@@ -38,10 +44,28 @@ pub fn ops_of_bytes(move bytes: Vec<u8>) -> Vec<Op> fails { Damaged } {
 /// types: then build both sides again.
 pub fn missing(needs: [Op], has: [Op]) -> Vec<str> { [if has.any({ h => h.name == n.name }) { "${n.name} (there is one, but with other types)" } else { n.name.clone() } for n in needs if !has.any({ h => h.id == n.id })] }
 
-pub fn begin(id: u64) -> Writer { let w = Writer {}; put(id, mut w); w }
-pub fn send(w: Writer) -> Reader needs { Line } { Reader.of(Line.call(w.bytes.view_of(), [])) }
-pub fn send_with(w: Writer, beside: [u8]) -> Reader needs { Line } { Reader.of(Line.call(w.bytes.view_of(), beside)) }
+priv fn send_raw(ask: [u8], beside: [u8]) -> Reader needs { Line } {
+    let small: [u8; 32] = [0u8; 32]
+    let (n, big) = Line.call_into(ask, beside, mut small[0..32])
+    if big.is_empty() && n <= 32 { Reader.of_small(small, n) } else { Reader.of(move big) }
+}
+/// Begins a question with the number of its operation.
+pub fn begin(id: u64) -> Writer { let w = Writer { bytes: Vec.with_capacity(96) }; w.bytes.push_u64_le(id); w }
+/// Asks for an operation without parameters.
+pub fn send_id(id: u64) -> Reader needs { Line } {
+    let ask: [u8; 8] = [
+        (id & 255).to_u8(), ((id >> 8) & 255).to_u8(), ((id >> 16) & 255).to_u8(), ((id >> 24) & 255).to_u8(),
+        ((id >> 32) & 255).to_u8(), ((id >> 40) & 255).to_u8(), ((id >> 48) & 255).to_u8(), ((id >> 56) & 255).to_u8(),
+    ]
+    send_raw(ask[0..8], [])
+}
+pub fn send(w: Writer) -> Reader needs { Line } { send_raw(w.bytes.view_of(), []) }
+pub fn send_with(w: Writer, beside: [u8]) -> Reader needs { Line } { send_raw(w.bytes.view_of(), beside) }
 pub fn answer(well: bool) -> Writer { let w = Writer {}; put(well, mut w); w }
+/// As `answer`, into a writer that is there already.
+pub fn answer_into(well: bool, mut w: Writer) { put(well, mut w) }
+/// As `known`, into a writer that is there already.
+pub fn known_into(mut w: Writer) { w.bytes.push(4u8) }
 pub fn done(move w: Writer) -> Vec<u8> { w.bytes }
 /// Ends the guest because the answer of the host cannot be decoded.
 pub fn broken<T>() -> T { assert false; broken<T>() }
@@ -50,9 +74,9 @@ pub fn broken<T>() -> T { assert false; broken<T>() }
 /// `S`; `S.ops`, the list of operations; and `S.answers`, whether a call is for this service. For each operation there
 /// are also `S.Try.operation(…)`, which calls it if the host has it; `S.Has.operation()`, which returns whether it
 /// does; and `S.Tell.operation(…)`, which ignores the result and keeps the guest smaller.
-@deriver(derive_crosses, outputs: ["layer {T}.Far", "fn {T}.reply", "fn {T}.ops", "fn {T}.answers", "fn {T}.Has.{op}", "fn {T}.Try.{op}", "fn {T}.Tell.{op}"],
+@deriver(derive_crosses, outputs: ["layer {T}.Far", "fn {T}.reply", "fn {T}.reply_into", "fn {T}.ops", "fn {T}.answers", "fn {T}.Has.{op}", "fn {T}.Try.{op}", "fn {T}.Tell.{op}"],
     uses: [Damaged, Writer, Reader, put, take, put_many, take_many, put_count, put_count_of, take_count_of, put_tag, take_tag, empty, add, std.Vec, put_piece, take_bytes,
-        Line, Op, Offers, begin, send, send_with, answer, done, broken, offered, tried, tried_with, absent, some, none, far_away, only_looks, known, heard, std.Option])
+        Line, Op, Offers, begin, send, send_with, send_id, answer, answer_into, done, broken, offered, tried, tried_with, absent, some, none, far_away, only_looks, known, known_into, heard, std.Option])
 pub trait Crosses {}
 
 /// Which operations the host has. Use it if your guest may be newer than its host:
@@ -132,6 +156,6 @@ pub fn offered(asked: u64) -> bool needs { Offers } { Offers.has(asked) }
 pub fn far_away() -> bool needs { Offers } { Offers.is_far() }
 pub fn tried(w: Writer) -> Reader needs { Offers } { Reader.of(Offers.call(w.bytes.view_of(), [])) }
 pub fn tried_with(w: Writer, beside: [u8]) -> Reader needs { Offers } { Reader.of(Offers.call(w.bytes.view_of(), beside)) }
-pub fn absent(r: Reader) -> bool { r.bytes.len() == 1 && r.bytes[0] == 2 }
+pub fn absent(r: Reader) -> bool { r.data_len() == 1 && r.byte_at(0) == 2 }
 pub fn some<T>(move x: T) -> Option<T> { .Some(move x) }
 pub fn none<T>() -> Option<T> { .None }

@@ -464,6 +464,7 @@ pub fn derive_crosses(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
     let send_ = std.meta.declared_use(s, "crossing.send")?
     let send_with = std.meta.declared_use(s, "crossing.send_with")?
     let answer_ = std.meta.declared_use(s, "crossing.answer")?
+    let answer_into_ = std.meta.declared_use(s, "crossing.answer_into")?
     let done_ = std.meta.declared_use(s, "crossing.done")?
     let broken_ = std.meta.declared_use(s, "crossing.broken")?
     let tried_ = std.meta.declared_use(s, "crossing.tried")?
@@ -475,6 +476,7 @@ pub fn derive_crosses(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
     let option = std.meta.declared_use(s, "std.Option")?
     let only_looks_ = std.meta.declared_use(s, "crossing.only_looks")?
     let known_ = std.meta.declared_use(s, "crossing.known")?
+    let known_into_ = std.meta.declared_use(s, "crossing.known_into")?
     let heard_ = std.meta.declared_use(s, "crossing.heard")?
     let unit_ty = std.meta.push_ty(mut k.b, .Unit)
     let offered_ = std.meta.declared_use(s, "crossing.offered")?
@@ -493,8 +495,10 @@ pub fn derive_crosses(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
     let u64_ty = std.meta.u64_ty(mut k.b)
     let far: Vec<std.meta.ImplFn> = []
     let arms: Vec<std.meta.MatchArm> = []
+    let arms_into: Vec<std.meta.MatchArm> = []
     let mine: Vec<std.meta.MatchArm> = []
     let looked: Vec<std.meta.MatchArm> = []
+    let looked_into: Vec<std.meta.MatchArm> = []
     let listed: Vec<std.meta.ListItem> = []
     let has_it: Vec<std.meta.Item> = []
     for op in ops {
@@ -581,6 +585,42 @@ pub fn derive_crosses(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
         }
         let pat = std.meta.push_pat(mut k.b, .U64 { value: id })
         arms.push(std.meta.arm(mut k.b, pat, body))
+        // Zero-allocation host reply_into writing directly into Param(3): mut Writer.
+        let held_i: Vec<u64> = [k.local() for _ in sig.params]
+        let args_i: Vec<std.meta.CallArg> = []
+        for i in 0..sig.params.len() {
+            args_i.push(if beside == .Some(i) { read(std.meta.param(mut k.b, 2u32)) } else {
+                let v = at(mut k.b, .Local(held_i[i]))
+                if sig.params[i].convention is .Move { give(v) } else { read(v) }
+            })
+        }
+        let does_i = std.meta.push_expr(mut k.b, .Call { callee: s.target, type_args: [], has_member: true, member: sig.name.clone(), args: args_i })
+        let val_i = k.local()
+        let wrote_i = k.puts(sig.return_type, .Local(val_i), .Param(3))?
+        let done_i = k.answered_into(answer_into_, true, wrote_i)
+        let body_i = match failure {
+            .Some(e) => {
+                let run_i = k.sure(does_i)
+                let kept_i = k.hold(val_i, sig.return_type, run_i, done_i)
+                let wrong_i = k.local()
+                let said_i = k.puts(e, .Local(wrong_i), .Param(3))?
+                let told_i = k.answered_into(answer_into_, false, said_i)
+                let pat_i = k.bind(wrong_i)
+                let arm_i = std.meta.arm(mut k.b, pat_i, told_i)
+                std.meta.push_expr(mut k.b, .Try { body: kept_i, arms: [arm_i], pass_on: false })
+            }
+            .None => k.hold(val_i, sig.return_type, does_i, done_i)
+        }
+        let ii = sig.params.len()
+        while ii > 0 {
+            ii -= 1
+            if beside == .Some(ii) { continue }
+            let ty = match k.node(sig.params[ii].ty) { .Slice { elem } => std.meta.push_ty(mut k.b, .Named { def: k.n.vec, args: [elem] }), _ => sig.params[ii].ty }
+            let got_i = k.takes(ty, .Param(1))?
+            body_i = k.hold(held_i[ii], ty, got_i, body_i)
+        }
+        let pat_into = std.meta.push_pat(mut k.b, .U64 { value: id })
+        arms_into.push(std.meta.arm(mut k.b, pat_into, body_i))
         let pat2 = std.meta.push_pat(mut k.b, .U64 { value: id })
         let yes = std.meta.bool_lit(mut k.b, true)
         // A function for each, and not one with a parameter: so only what the app asks about is in a guest.
@@ -591,6 +631,10 @@ pub fn derive_crosses(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
         let pat3 = std.meta.push_pat(mut k.b, .U64 { value: id })
         let is_known = k.call(known_, [], [])
         looked.push(std.meta.arm(mut k.b, pat3, is_known))
+        let pat3_i = std.meta.push_pat(mut k.b, .U64 { value: id })
+        let out_p3 = std.meta.param(mut k.b, 3u32)
+        let is_known_i = k.call(known_into_, [], [change(out_p3)])
+        looked_into.push(std.meta.arm(mut k.b, pat3_i, is_known_i))
         let (name, number2) = (std.meta.str_lit(mut k.b, "${info.path}.${sig.name}"), std.meta.u64_lit(mut k.b, id))
         listed.push(.Value { expr: std.meta.push_expr(mut k.b, .StructInit { ty: op_def, type_args: [], fields: [std.meta.FieldInit { name: "name", value: name }, std.meta.FieldInit { name: "id", value: number2 }] }) })
     }
@@ -607,6 +651,14 @@ pub fn derive_crosses(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
     let from3 = std.meta.param(mut k.b, 1u32)
     let only = k.call(only_looks_, [], [read(from3)])
     let replies = std.meta.push_expr(mut k.b, .If { cond: only, then_branch: looks_, else_branch: does_it })
+    let rest_i = std.meta.push_pat(mut k.b, .Wildcard)
+    arms_into.push(std.meta.arm(mut k.b, rest_i, k.damaged()))
+    let does_into = std.meta.match_expr(mut k.b, std.meta.param(mut k.b, 0u32), arms_into)
+    let rest3_i = std.meta.push_pat(mut k.b, .Wildcard)
+    looked_into.push(std.meta.arm(mut k.b, rest3_i, k.damaged()))
+    let looks_into = std.meta.match_expr(mut k.b, std.meta.param(mut k.b, 0u32), looked_into)
+    let only_i = k.call(only_looks_, [], [read(std.meta.param(mut k.b, 1u32))])
+    let replies_into = std.meta.push_expr(mut k.b, .If { cond: only_i, then_branch: looks_into, else_branch: does_into })
     let rest2 = std.meta.push_pat(mut k.b, .Wildcard)
     let no = std.meta.bool_lit(mut k.b, false)
     mine.push(std.meta.arm(mut k.b, rest2, no))
@@ -616,6 +668,7 @@ pub fn derive_crosses(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
     let items: Vec<std.meta.Item> = [
         std.meta.Item.Layer { name: "${info.name}.Far", params: [], needs: [line_ty], ops: far, target: .None },
         std.meta.Item.Fn { name: "${info.name}.reply", params: [param_of("id", u64_ty, .Read), param_of("r", reader_ty, .Inout), param_of("beside", slice_ty, .Read)], return_type: bytes_ty, needs: [self_ty], overflow: .Default, body: replies },
+        std.meta.Item.Fn { name: "${info.name}.reply_into", params: [param_of("id", u64_ty, .Read), param_of("r", reader_ty, .Inout), param_of("beside", slice_ty, .Read), param_of("out", writer_ty, .Inout)], return_type: unit_ty, needs: [self_ty], overflow: .Default, body: replies_into },
         std.meta.Item.Fn { name: "${info.name}.ops", params: [], return_type: ops_ty, needs: [], overflow: .Default, body: all },
         std.meta.Item.Fn { name: "${info.name}.answers", params: [param_of("id", u64_ty, .Read)], return_type: bool_ty, needs: [], overflow: .Default, body: has },
     ]
@@ -638,4 +691,11 @@ priv fn Walk.answered(mut k: Walk, answer_: std.meta.Def, done_: std.meta.Def, w
     let flag = std.meta.bool_lit(mut k.b, well)
     let begun = k.call(answer_, [], [read(flag)])
     k.hold(out, writer_ty, begun, both)
+}
+
+priv fn Walk.answered_into(mut k: Walk, answer_into_: std.meta.Def, well: bool, wrote: std.meta.Expr) -> std.meta.Expr {
+    let flag = std.meta.bool_lit(mut k.b, well)
+    let out_p = std.meta.param(mut k.b, 3u32)
+    let begun = k.call(answer_into_, [], [read(flag), change(out_p)])
+    k.block([begun], wrote)
 }

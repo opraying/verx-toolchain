@@ -11,24 +11,57 @@ pub struct Writer { pub bytes: Vec<u8> = [] }
 
 /// Decodes bytes that can come from an untrusted sender. It never reads beyond the end and never allocates more than
 /// the input justifies.
-pub struct Reader { bytes: Vec<u8>, at: u64 = 0, looks: bool = false, held: u64 = 0 }
+pub struct Reader { bytes: Vec<u8>, small: [u8; 32] = [0u8; 32], len: u64 = 0, use_small: bool = false, at: u64 = 0, looks: bool = false, held: u64 = 0 }
 /// How much memory the lists of one message may take. What is a byte in it can be a hundred here.
 priv const MOST_HELD: u64 = 268_435_456
 /// Creates a reader for these bytes.
 pub fn Reader.of(move bytes: Vec<u8>) -> Reader { Reader { bytes } }
+/// Creates a reader backed by an inline buffer of 32 bytes (zero heap allocation).
+pub fn Reader.of_small(small: [u8; 32], len: u64) -> Reader { Reader { bytes: [], small, len, use_small: true } }
+pub fn Reader.of_slice_small(src: [u8]) -> Reader {
+    let small: [u8; 32] = [0u8; 32]
+    let n = src.len()
+    if n > 0 { let _ = std.slice.copy_bytes(mut small[0..n], src) }
+    Reader { bytes: [], small, len: n, use_small: true }
+}
+@inline fn Reader.data_len(r: Reader) -> u64 { if r.use_small { r.len } else { r.bytes.len() } }
+@inline fn Reader.view(r: Reader) -> [u8] { if r.use_small { r.small[0..r.len] } else { r.bytes.view_of() } }
+@inline fn Reader.byte_at(r: Reader, i: u64) -> u8 { if r.use_small { r.small[i] } else { r.bytes[i] } }
+/// Reuses this reader's buffer for new bytes, resetting its cursor and accounting.
+pub fn Reader.reset_from(mut r: Reader, src: [u8]) {
+    let n = src.len()
+    if n <= 32 {
+        if n > 0 { let _ = std.slice.copy_bytes(mut r.small[0..n], src) }
+        r.len = n
+        r.use_small = true
+    } else {
+        r.bytes.clear()
+        r.bytes.push_bytes(src)
+        r.len = 0
+        r.use_small = false
+    }
+    r.at = 0
+    r.looks = false
+    r.held = 0
+}
+/// Drops the backing buffer if it grew past `most` bytes, so one large message does not hold memory.
+pub fn Reader.trim(mut r: Reader, most: u64) {
+    if !r.use_small && r.bytes.len() > most { r.bytes = [] }
+}
 /// Returns whether everything was read.
-pub fn Reader.is_done(r: Reader) -> bool { r.at == r.bytes.len() }
+pub fn Reader.is_done(r: Reader) -> bool { r.at == r.data_len() }
 /// Returns the current position.
 pub fn Reader.place(r: Reader) -> u64 { r.at }
 /// Skips the next bytes if they are equal to `same`. Returns whether they were.
 pub fn Reader.goes_over(mut r: Reader, same: [u8]) -> bool {
-    if same.len() > r.bytes.len() - r.at || r.bytes[r.at..r.at + same.len()] != same { return false }
+    let d = r.view()
+    if same.len() > d.len() - r.at || d[r.at..r.at + same.len()] != same { return false }
     r.at += same.len()
     true
 }
 
 priv fn Reader.next(mut r: Reader, n: u64) -> u64 fails { Damaged } {
-    if n > r.bytes.len() - r.at { fail Damaged {} }
+    if n > r.data_len() - r.at { fail Damaged {} }
     let at = r.at
     r.at += n
     at
@@ -45,11 +78,11 @@ pub trait Wire {
 }
 
 /// Decodes a value.
-@inline(never) pub fn put<T: Wire>(v: T, mut w: Writer) { Wire.put(v, mut w) }
-@inline(never) pub fn take<T: Wire>(mut r: Reader) -> T fails { Damaged } { Wire.take(mut r)? }
+@inline pub fn put<T: Wire>(v: T, mut w: Writer) { Wire.put(v, mut w) }
+@inline pub fn take<T: Wire>(mut r: Reader) -> T fails { Damaged } { Wire.take(mut r)? }
 
-@inline(never) pub fn put_count<T>(v: Vec<T>, mut w: Writer) { w.bytes.push_u32_le(v.len().to_u32()) }
-@inline(never) pub fn put_count_of<T>(v: [T], mut w: Writer) { w.bytes.push_u32_le(v.len().to_u32()) }
+@inline pub fn put_count<T>(v: Vec<T>, mut w: Writer) { w.bytes.push_u32_le(v.len().to_u32()) }
+@inline pub fn put_count_of<T>(v: [T], mut w: Writer) { w.bytes.push_u32_le(v.len().to_u32()) }
 /// Reads the length of a list and checks that it is plausible.
 @inline(never) pub fn take_count_of<T>(mut r: Reader) -> u64 fails { Damaged } {
     let n = take_count(mut r)?
@@ -62,19 +95,19 @@ pub fn Reader.holds(mut r: Reader, bytes: u64) fails { Damaged } {
     r.held += bytes
 }
 /// Reads a length. Fails if it is larger than the number of remaining bytes.
-@inline(never) pub fn take_count(mut r: Reader) -> u64 fails { Damaged } {
+@inline pub fn take_count(mut r: Reader) -> u64 fails { Damaged } {
     let at = r.next(4)?
-    let n = std.bytes.load_u32_le(r.bytes.view_of(), at).to_u64()
-    if n > r.bytes.len() - r.at { fail Damaged {} }
+    let n = std.bytes.load_u32_le(r.view(), at).to_u64()
+    if n > r.data_len() - r.at { fail Damaged {} }
     n
 }
-@inline(never) pub fn put_tag(n: u64, mut w: Writer) { if n < 255 { w.bytes.push(n.to_u8()) } else { w.bytes.push(255); w.bytes.push_u32_le(n.to_u32()) } }
-@inline(never) pub fn take_tag(mut r: Reader) -> u64 fails { Damaged } {
+@inline pub fn put_tag(n: u64, mut w: Writer) { if n < 255 { w.bytes.push(n.to_u8()) } else { w.bytes.push(255); w.bytes.push_u32_le(n.to_u32()) } }
+@inline pub fn take_tag(mut r: Reader) -> u64 fails { Damaged } {
     let at = r.next(1)?
-    let n = r.bytes[at].to_u64()
+    let n = r.byte_at(at).to_u64()
     if n < 255 { return n }
     let more = r.next(4)?
-    std.bytes.load_u32_le(r.bytes.view_of(), more).to_u64()
+    std.bytes.load_u32_le(r.view(), more).to_u64()
 }
 pub fn empty<T>() -> Vec<T> { [] }
 pub fn add<T>(mut to: Vec<T>, move x: T) { to.push(move x) }
@@ -95,7 +128,7 @@ pub fn put_bytes(v: [u8], mut w: Writer) { w.bytes.push_u32_le(v.len().to_u32())
 @inline(never) pub fn take_bytes(mut r: Reader) -> Vec<u8> fails { Damaged } {
     let n = take_count(mut r)?
     let at = r.next(n)?
-    r.bytes.view_range(at, at + n).to_vec()
+    r.view()[at..at + n].to_vec()
 }
 
 /// Nothing. An app that has no commands or work of its own says so with this.
@@ -105,23 +138,23 @@ impl Wire for () {
 }
 impl Wire for bool {
     fn put(v: bool, mut w: Writer) { w.bytes.push(if v { 1 } else { 0 }) }
-    fn take(mut r: Reader) -> bool fails { Damaged } { let at = r.next(1)?; match r.bytes[at] { 0 => false, 1 => true, _ => fail Damaged {} } }
+    fn take(mut r: Reader) -> bool fails { Damaged } { let at = r.next(1)?; match r.byte_at(at) { 0 => false, 1 => true, _ => fail Damaged {} } }
 }
 impl Wire for u8 {
     fn put(v: u8, mut w: Writer) { w.bytes.push(v) }
-    fn take(mut r: Reader) -> u8 fails { Damaged } { let at = r.next(1)?; r.bytes[at] }
+    fn take(mut r: Reader) -> u8 fails { Damaged } { let at = r.next(1)?; r.byte_at(at) }
 }
 impl Wire for u16 {
     fn put(v: u16, mut w: Writer) { w.bytes.push((v & 255).to_u8()); w.bytes.push((v >> 8).to_u8()) }
-    fn take(mut r: Reader) -> u16 fails { Damaged } { let at = r.next(2)?; r.bytes[at].to_u16() | r.bytes[at + 1].to_u16() << 8 }
+    fn take(mut r: Reader) -> u16 fails { Damaged } { let at = r.next(2)?; r.byte_at(at).to_u16() | r.byte_at(at + 1).to_u16() << 8 }
 }
 impl Wire for u32 {
     fn put(v: u32, mut w: Writer) { w.bytes.push_u32_le(v) }
-    fn take(mut r: Reader) -> u32 fails { Damaged } { let at = r.next(4)?; std.bytes.load_u32_le(r.bytes.view_of(), at) }
+    fn take(mut r: Reader) -> u32 fails { Damaged } { let at = r.next(4)?; std.bytes.load_u32_le(r.view(), at) }
 }
 impl Wire for u64 {
     fn put(v: u64, mut w: Writer) { w.bytes.push_u64_le(v) }
-    fn take(mut r: Reader) -> u64 fails { Damaged } { let at = r.next(8)?; std.bytes.load_u64_le(r.bytes.view_of(), at) }
+    fn take(mut r: Reader) -> u64 fails { Damaged } { let at = r.next(8)?; std.bytes.load_u64_le(r.view(), at) }
 }
 impl Wire for i8 {
     @overflow(wrap) fn put(v: i8, mut w: Writer) { Wire.put(v.to_u8(), mut w) }
@@ -150,5 +183,10 @@ impl Wire for f64 {
 impl Wire for str {
     fn put(v: str, mut w: Writer) { put_bytes(std.bytes.of_str(v), mut w) }
     /// Bytes that are no text become signs that say so.
-    fn take(mut r: Reader) -> str fails { Damaged } { std.text.from_utf8_lossy(take_bytes(mut r)?.view_of()) }
+    fn take(mut r: Reader) -> str fails { Damaged } {
+        let n = take_count(mut r)?
+        let at = r.next(n)?
+        r.holds(n)?
+        std.text.from_utf8_lossy(r.view()[at..at + n])
+    }
 }
