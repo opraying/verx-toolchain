@@ -2,7 +2,7 @@
 /// and its earlier versions have. All that decides something is plain Blood over values; only `make.blood` and `known.blood` start programs and touch files.
 Package {
     name: "verx_guest"
-    version: "0.15.1"
+    version: "0.16.0"
     caps: [.Env, .Fs, .Process]
     deps: [
         Dep { name: "crossing" }
