@@ -1,7 +1,7 @@
 /// `verx_config`: what `verx.jsonc` says of an app, checked. Text in, a value out; it reads no files.
 Package {
     name: "verx_config"
-    version: "0.16.0"
+    version: "0.17.0"
     caps: []
     deps: [Dep { name: "updates" }]
 }
