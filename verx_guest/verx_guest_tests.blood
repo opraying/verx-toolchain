@@ -147,27 +147,31 @@ const FREE: [u8; 8] = [40u8, 2, 216, 15, 41, 3, 184, 17]
 const MALLOC: [u8; 7] = [65u8, 220, 15, 16, 1, 16, 5]
 const DROP: [u8; 18] = [40u8, 2, 136, 39, 41, 3, 144, 39, 65, 160, 39, 17, 2, 0, 45, 0, 160, 55]
 
-/// Which functions are found, and what the section says.
-fn around(functions: Vec<(str, Vec<u8>)>, table: str) -> (Vec<str>, Vec<u8>) fails { Trouble, Damaged } {
+/// Which functions are found, and what our two sections say; the second is empty if there is none.
+fn around(functions: Vec<(str, Vec<u8>)>, table: str) -> (Vec<str>, Vec<u8>, Vec<u8>) fails { Trouble, Damaged } {
     let whole = drawn(functions)
     let got = pack(whole.view_of(), Parts.read(whole.view_of())?, Natives.read(table)?)?
-    let all = sections(got.bytes.view_of())?
-    let ours = all[all.len() - 1]
-    (got.native.clone(), got.bytes.view_of()[ours.body + texted(ours.name).len()..ours.end].to_vec())
+    let (native, drops): (Vec<u8>, Vec<u8>) = ([], [])
+    for s in sections(got.bytes.view_of())? {
+        if s.kind != 0u8 { continue }
+        let said = got.bytes.view_of()[s.body + texted(s.name).len()..s.end].to_vec()
+        if s.name == "blood.native" { native = said } else if s.name == "blood.drops" { drops = said }
+    }
+    (got.native.clone(), native, drops)
 }
 
 test "what stands around the allocator, and what waits to be dropped" {
     let (alloc, free, malloc, drop) = (ALLOC.to_vec(), FREE.to_vec(), MALLOC.to_vec(), DROP.to_vec())
-    let (native, said) = around([("__blood_wasm_alloc", alloc.clone()), ("__blood_wasm_free", free.clone()), ("malloc", malloc.clone()), ("__blood_schedule_drop", drop.clone())], AROUND)?
+    let (native, said, place) = around([("__blood_wasm_alloc", alloc.clone()), ("__blood_wasm_free", free.clone()), ("malloc", malloc.clone()), ("__blood_schedule_drop", drop.clone())], AROUND)?
     assert native == ["__blood_wasm_alloc", "__blood_wasm_free", "malloc", "__blood_schedule_drop"]
-    // 2000 and 5000 at the end.
-    assert said == [4u8, 1, 3, 2, 4, 3, 8, 4, 13, 208, 15, 136, 39]
+    // 2000 at the end of the one, and 5000 in the other.
+    assert said == [4u8, 1, 3, 2, 4, 3, 8, 4, 13, 208, 15] && place == [136u8, 39]
     // Without the whole allocator nothing that works on its list, and the drops all the same.
-    let (alone, less) = around([("__blood_wasm_alloc", alloc.clone()), ("malloc", malloc.clone()), ("__blood_schedule_drop", drop.clone())], AROUND)?
-    assert alone == ["__blood_schedule_drop"] && less == [1u8, 3, 13, 0, 136, 39]
+    let (alone, less, place) = around([("__blood_wasm_alloc", alloc.clone()), ("malloc", malloc.clone()), ("__blood_schedule_drop", drop.clone())], AROUND)?
+    assert alone == ["__blood_schedule_drop"] && less == [1u8, 3, 13, 0] && place == [136u8, 39]
     // One that calls something else than the allocator, or keeps its drops otherwise, stays the guest's, and then no address is said.
-    let (others, end) = around([("other", alloc.clone()), ("__blood_wasm_alloc", alloc.clone()), ("__blood_wasm_free", free.clone()), ("malloc", malloc), ("__blood_schedule_drop", free)], AROUND)?
-    assert others == ["__blood_wasm_alloc", "__blood_wasm_free"] && end == [2u8, 2, 3, 3, 4, 208, 15]
+    let (others, end, place) = around([("other", alloc.clone()), ("__blood_wasm_alloc", alloc.clone()), ("__blood_wasm_free", free.clone()), ("malloc", malloc), ("__blood_schedule_drop", free)], AROUND)?
+    assert others == ["__blood_wasm_alloc", "__blood_wasm_free"] && end == [2u8, 2, 3, 3, 4, 208, 15] && place.is_empty()
     // The first format has none of the two.
     assert untold(AROUND) == "" && untold(AROUND.replace("format\t2", "format\t1")).contains("cannot be read")
 }

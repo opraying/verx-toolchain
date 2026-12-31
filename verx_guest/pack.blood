@@ -1,8 +1,8 @@
 /// What is done to a guest after the compiler, for our interpreter.
 ///
 /// Blood's runtime has functions whose meaning is fixed and which run very often. A build with symbols says which they are: their numbers go into a section of our own,
-/// `blood.native` (pairs of the number of a function and its place in `natives.tsv` of `guest_vm`, then where the allocator keeps its list and, if that function
-/// is among them, where what is still to be dropped waits), and the names are taken out again. The functions
+/// `blood.native` (pairs of the number of a function and its place in `natives.tsv` of `guest_vm`, then where the allocator keeps its list), in another,
+/// `blood.drops`, stands where what is still to be dropped waits, if we know the function for it, and the names are taken out again. The functions
 /// stay in the file, so any other engine runs it as before, and ours too, if it does not know the number.
 namespace verx_guest
 
@@ -221,10 +221,15 @@ pub fn pack(d: [u8], p: Parts, table: Natives) -> Packed fails { Damaged, Troubl
     put_number(found.len(), mut ours)
     ours.push_bytes(content.view_of())
     put_number(if whole { bases[0] } else { 0 }, mut ours)
-    if drops != 0 { put_number(drops, mut ours) }
     let out = d[0..HEAD].to_vec()
     for s in p.all { if s.kind != 0u8 { out.push_bytes(d[s.from..s.end]) } }
     put_section("blood.native", ours.view_of(), mut out)
+    // In a section of its own: an interpreter from before 0.17.0 refuses a `blood.native` with more in it than it knows.
+    if drops != 0 {
+        let place: Vec<u8> = []
+        put_number(drops, mut place)
+        put_section("blood.drops", place.view_of(), mut out)
+    }
     Packed { bytes: out, native: found, notes }
 }
 
