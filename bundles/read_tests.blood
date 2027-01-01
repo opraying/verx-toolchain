@@ -87,17 +87,39 @@ test "tar and zip pack, and we read it" {
     } }
 }
 
-test "a disk image of hdiutil is read, or it is said why not" {
+/// A disk image with one run of one piece, whose body is `disk` as it stands.
+fn image_of(kind: u64, disk: [u8]) -> Vec<u8> {
+    let m = Image { count: 1, sectors: disk.len / SECTOR, at: disk.len }
+    run(mut m.runs, kind, 0, m.sectors, 0, disk.len)
+    let out = disk.to_vec()
+    out.push_bytes(m.end())
+    out
+}
+
+test "of a disk image that cannot be read it is said why" {
+    let disk: Vec<u8> = []
+    zeros(mut disk, 4096)
+    assert refuses(image_of(1, disk), "dmg").contains("file system that is not known")
+    // As `hdiutil convert -format ULFO` marks its runs, and the others it knows.
+    for (kind, name) in [(0x80000004u64, "ADC"), (0x80000006, "bzip2"), (0x80000007, "LZFSE"), (0x80000008, "LZMA")] {
+        assert refuses(image_of(kind, disk), "dmg").contains("compressed with $name")
+    }
+    // As `hdiutil create -fs APFS` begins the part with the files.
+    let sign = b"NXSB"
+    for i in 0..4u64 { disk[32 + i] = sign[i] }
+    assert refuses(image_of(1, disk), "dmg").contains("APFS")
+}
+
+// One only: each takes `hdiutil` some seconds, more on a machine that has much to do, and a test has 30.
+test "a disk image of hdiutil is read" {
     if !(std.os.target() is .MacOs) { return }
     provide { std.sys.Host, std.os.Libc } { provide { Disk.Live } {
         let dir = std.os.temp_dir("tmp", "bundles-disk")?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let t = in_disk(dir)?
         t.write_to("$dir/disk")?
-        assert shell("cd \"$$1\"; hdiutil create -quiet -srcfolder disk -volname Notes -fs HFS+ -format UDZO a.dmg; hdiutil convert -quiet a.dmg -format ULFO -o b.dmg; hdiutil create -quiet -srcfolder disk -fs APFS -format UDZO c.dmg", dir) == ""
+        assert shell("cd \"$$1\"; hdiutil create -srcfolder disk -volname Notes -fs HFS+ -format UDZO a.dmg >said 2>&1 || cat said", dir) == ""
         let d = read_dmg(std.sys.Fs.read("$dir/a.dmg")?)?
         assert d.name == "Notes" && differs(t, d.files).is_empty()
-        assert refuses(std.sys.Fs.read("$dir/b.dmg")?, "dmg").contains("compressed with LZFSE")
-        assert refuses(std.sys.Fs.read("$dir/c.dmg")?, "dmg").contains("APFS")
     } }
 }
