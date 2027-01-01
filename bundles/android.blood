@@ -29,6 +29,9 @@ const MADE: [(str, str, str); 2] = [
 /// Other apps that a program may talk to by what they do. Android hides them from one that does not say so.
 const ASKED: [str; 2] = ["android.intent.action.TTS_SERVICE", "android.speech.RecognitionService"]
 
+const RESTARTED: str = "android.permission.RECEIVE_BOOT_COMPLETED"
+const AFTER_RESTART: [str; 4] = ["BOOT_COMPLETED", "MY_PACKAGE_REPLACED", "TIMEZONE_CHANGED", "TIME_SET"]
+
 const PERMISSION: str = "android.permission."
 const LASTING: str = "android.permission.FOREGROUND_SERVICE_"
 
@@ -96,7 +99,12 @@ pub fn AndroidInfo.manifest(i: AndroidInfo, program: [u8]) -> str {
     names.sort()
     let parts = ""
     if names_it(program, "blood.runtime.BloodFiles") { parts = "    <provider android:name=\"blood.runtime.BloodFiles\" android:authorities=\"${xml(i.id)}.files\" android:exported=\"false\" android:grantUriPermissions=\"true\"/>\n" }
-    if names_it(program, "blood.sub.android.content.BroadcastReceiver") { parts = "$parts    <receiver android:name=\"blood.sub.android.content.BroadcastReceiver\" android:exported=\"false\"/>\n" }
+    if names_it(program, "blood.sub.android.content.BroadcastReceiver") {
+        // An app that names this permission wants to be told when Android forgot its alarms or the clock shows another time.
+        let told: Vec<str> = if names.contains(RESTARTED) { ["        <action android:name=\"android.intent.action.$a\"/>\n" for a in AFTER_RESTART] } else { [] }
+        let filter = if told.is_empty() { "/>\n" } else { ">\n      <intent-filter>\n${std.text.join(told, "")}      </intent-filter>\n    </receiver>\n" }
+        parts = "$parts    <receiver android:name=\"blood.sub.android.content.BroadcastReceiver\" android:exported=\"false\"$filter"
+    }
     let kinds: Vec<str> = [kind_of(n[LASTING.len()..n.len()]) for n in names if n.starts_with(LASTING)]
     if !kinds.is_empty() && names_it(program, "blood.sub.android.app.Service") {
         parts = "$parts    <service android:name=\"blood.sub.android.app.Service\" android:exported=\"false\" android:foregroundServiceType=\"${std.text.join(kinds, "|")}\"/>\n"

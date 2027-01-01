@@ -30,3 +30,13 @@ test "the library of an apk lies where a phone with large pages can map it, and 
         assert at % 16384 == 0 && at < b.len()
     }
 }
+
+test "only an app that asks for it is told that the phone was restarted" {
+    let i = AndroidInfo { name: "Tea", id: "dev.example.tea", version: "1", build: 1, min_sdk: 28, target_sdk: 35 }
+    let receiver = "<receiver android:name=\"blood.sub.android.content.BroadcastReceiver\" android:exported=\"false\""
+    let plain = i.manifest(std.bytes.of_str("blood.sub.android.content.BroadcastReceiver\0android.permission.POST_NOTIFICATIONS\0").view_of())
+    assert plain.contains("$receiver/>") && !plain.contains("BOOT_COMPLETED")
+    let asks = i.manifest(std.bytes.of_str("blood.sub.android.content.BroadcastReceiver\0android.permission.RECEIVE_BOOT_COMPLETED\0").view_of())
+    assert asks.contains("$receiver>\n      <intent-filter>") && asks.contains("<uses-permission android:name=\"android.permission.RECEIVE_BOOT_COMPLETED\"/>")
+    for a in ["BOOT_COMPLETED", "MY_PACKAGE_REPLACED", "TIMEZONE_CHANGED", "TIME_SET"] { assert asks.contains("<action android:name=\"android.intent.action.$a\"/>") }
+}
