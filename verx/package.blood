@@ -1,7 +1,7 @@
 /// `verx`: one description of an app, and from it the app for every system.
 Package {
     name: "verx"
-    version: "0.17.0"
+    version: "0.17.1"
     entry: "verx.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
